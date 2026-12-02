@@ -23,6 +23,8 @@ Download from the [Releases](../../releases) page: `.deb`, `.rpm`, `.tar.gz` (wi
 (the AppImage needs `libwebkit2gtk-4.1` on the host and is for the GUI in proxy mode; for TUN mode install the `.deb`/`.rpm`/`.tar.gz`
 so Polkit can authorise the root-owned helper). Verify with `SHA256SUMS.txt`.
 
+> **Compatibility:** v0.1.0 is built on GitHub's `ubuntu-latest` (Ubuntu 24.04, glibc 2.39), so it needs glibc ≥ 2.38 — Ubuntu 24.04+, Debian 13, Fedora 39+, Arch and similar. Older distros (Debian 12, Ubuntu 22.04) need a build on an older base; this is on the roadmap together with aarch64.
+
 ```bash
 sudo apt install ./sepehr_0.1.0_amd64.deb          # Debian/Ubuntu
 sudo dnf install ./sepehr-0.1.0-1.x86_64.rpm       # Fedora
