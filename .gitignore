@@ -1,0 +1,5 @@
+target/
+dist/
+*.AppImage
+node_modules/
+.env

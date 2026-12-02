@@ -1,0 +1,11 @@
+[package]
+name = "sepehr-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sepehr-core.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+libc.workspace = true

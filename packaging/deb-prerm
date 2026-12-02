@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+if [ -x /usr/libexec/sepehr/sepehr-helper ]; then /usr/libexec/sepehr/sepehr-helper cleanup || true; fi
+if [ -d /run/systemd/system ]; then systemctl disable --now sepehr-helper.socket sepehr-helper.service >/dev/null 2>&1 || true; fi
+exit 0

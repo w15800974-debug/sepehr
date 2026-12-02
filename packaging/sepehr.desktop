@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Sepehr
+Name[fa]=سپهر
+GenericName=Anti-censorship client
+Comment=Aether + Psiphon client with system proxy and TUN modes
+Comment[fa]=کلاینت اتر + سایفون با حالت پروکسی سیستم و تونل کامل
+Exec=sepehr-desktop
+Icon=sepehr
+Terminal=false
+Categories=Network;
+StartupWMClass=sepehr-desktop

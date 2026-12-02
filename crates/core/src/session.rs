@@ -1,0 +1,1179 @@
+//! The session: brings the chain up, keeps it healthy, tears it down.
+//!
+//! ```text
+//!  1. stage 1  Aether   — Smart planner, fair parallel race, adaptive brain
+//!  2. stage 2  Psiphon  — only in chain mode, UpstreamProxyUrl → stage 1
+//!  3. bridge   HTTP+SOCKS5 with smart routes (+ TUN shim in TUN/chain)
+//!  4. gate     real HTTP + HTTPS request through the output port
+//!  5. routing  system proxy (no root)  or  TUN through sepehr-helper
+//!  ⇒  only now is the state "connected"
+//! ```
+use crate::bridge::{self, BridgeConfig, BridgeHandle, Stats};
+use crate::config::{Mode, Routing, Settings};
+use crate::engine::{self, Engine, EngineSpec, Failure};
+use crate::ipc::{self, Request};
+use crate::memory::{self, Memory};
+use crate::plan::{self, Context, Dpi, Knowledge, Quality, Tactic};
+use crate::psiphon::{self, Psiphon, PsiphonSpec};
+use crate::routes::RouteIndex;
+use crate::tunshim::{self, Shim};
+use crate::uplink::{self, Uplink};
+use crate::{
+    log, netwatch, paths, procguard, regions, sysproxy, FWMARK, SHIM_PORT, STAGE1_PORT, TUN_MTU,
+    TUN_NAME,
+};
+use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+const TAG: &str = "session";
+const STAGE1_DEADLINE: Duration = Duration::from_secs(240);
+const PSIPHON_LOCAL_PORT: u16 = 18270;
+const RACE_BASE_PORT: u16 = 18191;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    #[default]
+    Idle,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Error,
+    Disconnecting,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Status {
+    pub phase: Phase,
+    pub message: String,
+    pub mode: Mode,
+    pub routing: Routing,
+    pub region_selected: String,
+    pub region_connected: String,
+    pub tactic: String,
+    pub stage1: bool,
+    pub stage2: bool,
+    pub exit_ip: String,
+    pub exit_country: String,
+    pub colo: String,
+    pub ping_ms: f64,
+    pub jitter_ms: f64,
+    pub down_bps: f64,
+    pub up_bps: f64,
+    pub rx_total: u64,
+    pub tx_total: u64,
+    pub bridge: String,
+    pub lan_share: String,
+    pub tun: bool,
+    pub system_proxy: bool,
+    pub uptime_s: u64,
+    pub knowledge: String,
+    pub pid: u32,
+}
+
+pub struct Session {
+    status: watch::Receiver<Status>,
+    cancel: Arc<watch::Sender<bool>>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl Session {
+    pub fn start(settings: Settings) -> Session {
+        let settings = settings.sanitize();
+        let (stx, srx) = watch::channel(Status {
+            phase: Phase::Connecting,
+            mode: settings.mode,
+            routing: settings.routing,
+            region_selected: settings.region.clone(),
+            message: "starting".into(),
+            pid: std::process::id(),
+            ..Default::default()
+        });
+        let (ctx, _) = watch::channel(false);
+        let cancel = Arc::new(ctx);
+        let c2 = cancel.clone();
+        let join = tokio::spawn(async move { run(settings, stx, c2).await });
+        Session {
+            status: srx,
+            cancel,
+            join,
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        self.status.borrow().clone()
+    }
+    pub fn subscribe(&self) -> watch::Receiver<Status> {
+        self.status.clone()
+    }
+    pub fn cancel_handle(&self) -> Arc<watch::Sender<bool>> {
+        self.cancel.clone()
+    }
+    pub fn is_finished(&self) -> bool {
+        self.join.is_finished()
+    }
+
+    /// Disconnect and wait until everything (routes, proxy, children) is cleaned up.
+    pub async fn stop(self) {
+        let _ = self.cancel.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(20), self.join).await;
+    }
+
+    /// Wait for the session task to end (after `disconnect` from another place).
+    pub async fn wait(self) {
+        let _ = self.join.await;
+    }
+}
+
+// ------------------------------------------------------------------ live --
+
+#[allow(dead_code)]
+struct Live {
+    engine: Engine,
+    psiphon: Option<Psiphon>,
+    bridges: Vec<BridgeHandle>,
+    egress: Arc<RwLock<SocketAddr>>,
+    stats: Arc<Stats>,
+    uplink: Arc<Uplink>,
+    shim: Option<Arc<Shim>>,
+    helper: Option<ipc::Client>,
+    system_proxy: bool,
+    tun: bool,
+    stop_uplink: watch::Sender<bool>,
+    health: Arc<psiphon::Health>,
+}
+
+impl Live {
+    async fn teardown(mut self) {
+        let _ = self.stop_uplink.send(true);
+        // 1. routing first, so the user never has a dead proxy/route
+        if self.system_proxy {
+            let _ = sysproxy::restore();
+        }
+        if let Some(mut h) = self.helper.take() {
+            if self.tun {
+                let _ = h.request(&Request::Down).await;
+            }
+            let _ = h.request(&Request::UnblockUdp).await;
+            drop(h);
+        }
+        // 2. local listeners, 3. stage 2, 4. stage 1
+        for b in &self.bridges {
+            b.stop();
+        }
+        if let Some(mut p) = self.psiphon.take() {
+            p.stop().await;
+        }
+        self.engine.stop().await;
+        log::info(TAG, "torn down");
+    }
+}
+
+fn publish(tx: &watch::Sender<Status>, f: impl FnOnce(&mut Status)) {
+    tx.send_modify(f);
+}
+
+fn say(tx: &watch::Sender<Status>, phase: Phase, msg: &str) {
+    log::info(TAG, msg);
+    publish(tx, |s| {
+        s.phase = phase;
+        s.message = msg.to_string();
+    });
+}
+
+async fn cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+// ------------------------------------------------------------------- run --
+
+async fn run(settings: Settings, tx: watch::Sender<Status>, cancel: Arc<watch::Sender<bool>>) {
+    let mut crx = cancel.subscribe();
+    // an earlier crash may have left the system proxy on
+    sysproxy::recover(false);
+    let (nev_tx, mut nev_rx) = tokio::sync::mpsc::channel(8);
+    let nw = tokio::spawn(netwatch::watch(nev_tx));
+    let mut backoff = 3u64;
+    let mut first = true;
+    loop {
+        if *crx.borrow() {
+            break;
+        }
+        say(
+            &tx,
+            if first {
+                Phase::Connecting
+            } else {
+                Phase::Reconnecting
+            },
+            if first {
+                "connecting…"
+            } else {
+                "reconnecting…"
+            },
+        );
+        let started = Instant::now();
+        let attempt = tokio::select! {
+            _ = cancelled(&mut crx) => break,
+            r = establish(&settings, &tx) => r,
+        };
+        match attempt {
+            Ok(mut live) => {
+                first = false;
+                backoff = 3;
+                let reason =
+                    monitor(&settings, &mut live, &tx, &mut crx, &mut nev_rx, started).await;
+                say(&tx, Phase::Disconnecting, "disconnecting…");
+                live.teardown().await;
+                match reason {
+                    Exit::Stop => break,
+                    Exit::Reconnect(why) => {
+                        if !settings.auto_reconnect {
+                            publish(&tx, |s| {
+                                s.phase = Phase::Error;
+                                s.message = why.clone();
+                            });
+                            return finish(nw, &tx).await;
+                        }
+                        log::warn(TAG, &format!("reconnecting: {why}"));
+                    }
+                }
+            }
+            Err(e) => {
+                if *crx.borrow() {
+                    break;
+                }
+                let msg = format!("{e:#}");
+                log::error(TAG, &msg);
+                publish(&tx, |s| {
+                    s.phase = Phase::Error;
+                    s.message = msg.clone();
+                });
+                if !settings.auto_reconnect {
+                    return finish(nw, &tx).await;
+                }
+                tokio::select! {
+                    _ = cancelled(&mut crx) => break,
+                    _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                }
+                backoff = (backoff * 2).min(60);
+            }
+        }
+    }
+    finish(nw, &tx).await;
+}
+
+async fn finish(nw: tokio::task::JoinHandle<()>, tx: &watch::Sender<Status>) {
+    nw.abort();
+    sysproxy::recover(false);
+    publish(tx, |s| {
+        if s.phase != Phase::Error {
+            *s = Status {
+                phase: Phase::Idle,
+                message: "disconnected".into(),
+                mode: s.mode,
+                routing: s.routing,
+                pid: s.pid,
+                ..Default::default()
+            };
+        }
+    });
+}
+
+enum Exit {
+    Stop,
+    Reconnect(String),
+}
+
+async fn monitor(
+    _settings: &Settings,
+    live: &mut Live,
+    tx: &watch::Sender<Status>,
+    crx: &mut watch::Receiver<bool>,
+    nev: &mut tokio::sync::mpsc::Receiver<netwatch::Event>,
+    started: Instant,
+) -> Exit {
+    let t0 = Instant::now();
+    let (mut last_rx, mut last_tx) = (0u64, 0u64);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut n = 0u64;
+    let mut jitter = 0.0f64;
+    let mut prev_ping = f64::NAN;
+    let _ = started;
+    loop {
+        tokio::select! {
+            _ = cancelled(crx) => return Exit::Stop,
+            ev = nev.recv() => {
+                match ev {
+                    Some(netwatch::Event::NetworkChanged) => return Exit::Reconnect("network changed".into()),
+                    Some(netwatch::Event::Resumed) => return Exit::Reconnect("woke from sleep".into()),
+                    None => {}
+                }
+            }
+            _ = tick.tick() => {
+                n += 1;
+                let rx = live.stats.rx.load(Ordering::Relaxed);
+                let txb = live.stats.tx.load(Ordering::Relaxed);
+                let (d, u) = ((rx - last_rx) as f64, (txb - last_tx) as f64);
+                last_rx = rx; last_tx = txb;
+                if !live.engine.is_alive() {
+                    return Exit::Reconnect("Aether stopped unexpectedly".into());
+                }
+                if let Some(p) = live.psiphon.as_mut() {
+                    if !p.is_alive() {
+                        return Exit::Reconnect("Psiphon stopped unexpectedly".into());
+                    }
+                    if live.health.should_rotate() {
+                        // stage 2 only; stage 1 stays up
+                        match p.rotate().await {
+                            Ok(port) => {
+                                *live.egress.write().unwrap_or_else(|e| e.into_inner()) = SocketAddr::from(([127, 0, 0, 1], port));
+                                log::info(TAG, "stage 2 rotated");
+                            }
+                            Err(e) => return Exit::Reconnect(format!("Psiphon rotation failed: {e}")),
+                        }
+                    }
+                }
+                let mut ping = None;
+                if n % 5 == 1 {
+                    let eg = *live.egress.read().unwrap_or_else(|e| e.into_inner());
+                    ping = engine::ping_ms(eg).await;
+                    if let Some(p) = ping {
+                        if prev_ping.is_finite() { jitter = jitter * 0.8 + (p - prev_ping).abs() * 0.2; }
+                        prev_ping = p;
+                    }
+                }
+                let region = live.psiphon.as_ref().map(|p| p.connected_region()).unwrap_or_default();
+                publish(tx, |s| {
+                    s.down_bps = d; s.up_bps = u; s.rx_total = rx; s.tx_total = txb;
+                    s.uptime_s = t0.elapsed().as_secs();
+                    if let Some(p) = ping { s.ping_ms = p; s.jitter_ms = jitter; }
+                    if !region.is_empty() { s.region_connected = region.clone(); }
+                    s.stage1 = true;
+                });
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------- establish --
+
+fn locate(name: &str, what: &str) -> Result<std::path::PathBuf> {
+    paths::find_binary(name).ok_or_else(|| anyhow!("{what} binary '{name}' was not found (looked next to the app, in /usr/libexec/sepehr and in PATH)"))
+}
+
+async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Live> {
+    paths::ensure_dir(&paths::data_dir())?;
+    let tun = settings.routing == Routing::Tun;
+    let chain = settings.mode == Mode::Chain;
+    let aether_bin = locate(engine::EXE_NAME, "Aether")?;
+    let psiphon_bin = if chain {
+        Some(locate(psiphon::EXE_NAME, "Psiphon")?)
+    } else {
+        None
+    };
+
+    // stale listeners of ours from a crashed run
+    procguard::reclaim_port(STAGE1_PORT, &[engine::EXE_NAME]);
+    procguard::reclaim_port(settings.bridge_port, &["sepehr", "sepehr-desktop"]);
+
+    // TUN: get the privileged helper first (so the Polkit prompt is not at the end)
+    let mut helper = None;
+    let mut aether_bin = aether_bin;
+    if tun {
+        say(tx, Phase::Connecting, "requesting the privileged helper…");
+        let mut c = ipc::Client::connect_or_launch().await?;
+        c.call(&Request::Ping).await?;
+        aether_bin = ensure_mark_capability(&mut c, aether_bin).await?;
+        helper = Some(c);
+    } else if settings.anti_webrtc {
+        if let Ok(mut c) = ipc::Client::connect_or_launch().await {
+            // SAFETY: getuid has no preconditions.
+            let uid = unsafe { libc::getuid() };
+            if c.call(&Request::BlockUdp { uid }).await.is_ok() {
+                helper = Some(c);
+            }
+        }
+    }
+
+    // ---- stage 1 -----------------------------------------------------------
+    say(tx, Phase::Connecting, "stage 1: Aether (anti-DPI)…");
+    let (engine, tactic) = bring_up_stage1(settings, &aether_bin, tun, tx).await?;
+    publish(tx, |s| {
+        s.tactic = tactic.id.to_string();
+        s.stage1 = true;
+    });
+    let stage1: SocketAddr = ([127, 0, 0, 1], STAGE1_PORT).into();
+
+    // ---- stage 2 -----------------------------------------------------------
+    let mut psi = None;
+    let mut egress_addr = stage1;
+    let health;
+    if let Some(bin) = psiphon_bin {
+        say(
+            tx,
+            Phase::Connecting,
+            &format!(
+                "stage 2: Psiphon (exit {})…",
+                regions::name(&settings.region)
+            ),
+        );
+        let mut p = Psiphon::new(PsiphonSpec {
+            bin,
+            upstream: format!("socks5://127.0.0.1:{STAGE1_PORT}"),
+            local_port: PSIPHON_LOCAL_PORT,
+        });
+        health = p.health.clone();
+        let port = match p.start(&settings.region).await {
+            Ok(port) => port,
+            Err(e) => {
+                p.stop().await;
+                let mut engine = engine;
+                engine.stop().await;
+                return Err(e);
+            }
+        };
+        egress_addr = ([127, 0, 0, 1], port).into();
+        publish(tx, |s| {
+            s.stage2 = true;
+            s.region_selected = p.selected_region().to_string();
+        });
+        psi = Some(p);
+    } else {
+        health = Arc::new(psiphon::Health::default());
+    }
+
+    // build the rest; on any failure tear down what exists
+    let mut engine = engine;
+    let res = finish_establish(
+        settings,
+        tx,
+        &mut engine,
+        &mut psi,
+        egress_addr,
+        health.clone(),
+        tun,
+        chain,
+        &mut helper,
+    )
+    .await;
+    match res {
+        Ok((bridges, egress, stats, uplink_h, shim, system_proxy, stop_uplink)) => Ok(Live {
+            engine,
+            psiphon: psi,
+            bridges,
+            egress,
+            stats,
+            uplink: uplink_h,
+            shim,
+            helper,
+            system_proxy,
+            tun,
+            stop_uplink,
+            health,
+        }),
+        Err(e) => {
+            if let Some(mut h) = helper.take() {
+                let _ = h.request(&Request::Down).await;
+            }
+            let _ = sysproxy::restore();
+            if let Some(mut p) = psi.take() {
+                p.stop().await;
+            }
+            engine.stop().await;
+            Err(e)
+        }
+    }
+}
+
+type Built = (
+    Vec<BridgeHandle>,
+    Arc<RwLock<SocketAddr>>,
+    Arc<Stats>,
+    Arc<Uplink>,
+    Option<Arc<Shim>>,
+    bool,
+    watch::Sender<bool>,
+);
+
+async fn finish_establish(
+    settings: &Settings,
+    tx: &watch::Sender<Status>,
+    _engine: &mut Engine,
+    _psi: &mut Option<Psiphon>,
+    egress_addr: SocketAddr,
+    health: Arc<psiphon::Health>,
+    tun: bool,
+    chain: bool,
+    helper: &mut Option<ipc::Client>,
+) -> Result<Built> {
+    let egress = Arc::new(RwLock::new(egress_addr));
+    let stats = Arc::new(Stats::default());
+    let uplink_h = Uplink::new();
+    let routes = Arc::new(RouteIndex::load(settings.bypass_iran, settings.block_ads));
+    let health_opt = if chain { Some(health) } else { None };
+
+    let mut bridges = vec![];
+    bridges.push(
+        bridge::start(BridgeConfig {
+            listen: ([127, 0, 0, 1], settings.bridge_port).into(),
+            egress: egress.clone(),
+            routes: routes.clone(),
+            auth: None,
+            shim: None,
+            uplink: uplink_h.clone(),
+            stats: stats.clone(),
+            health: health_opt.clone(),
+        })
+        .await
+        .map_err(|e| {
+            anyhow!(
+                "cannot open the local bridge on port {}: {e}",
+                settings.bridge_port
+            )
+        })?,
+    );
+    let mut lan = String::new();
+    if settings.lan_share {
+        let port = settings.bridge_port.saturating_add(1);
+        let b = bridge::start(BridgeConfig {
+            listen: ([0, 0, 0, 0], port).into(),
+            egress: egress.clone(),
+            routes: routes.clone(),
+            auth: Some(("sepehr".into(), settings.lan_password.clone())),
+            shim: None,
+            uplink: uplink_h.clone(),
+            stats: stats.clone(),
+            health: health_opt.clone(),
+        })
+        .await?;
+        lan = format!("0.0.0.0:{} (user: sepehr)", b.addr.port());
+        bridges.push(b);
+    }
+    let mut shim = None;
+    if tun && chain {
+        let s = Shim::new(egress.clone(), routes.clone(), true);
+        bridges.push(
+            bridge::start(BridgeConfig {
+                listen: ([127, 0, 0, 1], SHIM_PORT).into(),
+                egress: egress.clone(),
+                routes: routes.clone(),
+                auth: None,
+                shim: Some(s.clone()),
+                uplink: uplink_h.clone(),
+                stats: stats.clone(),
+                health: health_opt.clone(),
+            })
+            .await?,
+        );
+        shim = Some(s);
+    }
+
+    // adaptive uplink controller
+    let (stop_uplink, srx) = watch::channel(false);
+    {
+        let eg = egress.clone();
+        let up = uplink_h.clone();
+        tokio::spawn(async move {
+            let probe = move || {
+                let a = *eg.read().unwrap_or_else(|e| e.into_inner());
+                async move { engine::ping_ms(a).await }
+            };
+            uplink::run_controller(up, probe, srx).await;
+        });
+    }
+
+    // ---- Smart Connection Gate ---------------------------------------------
+    say(
+        tx,
+        Phase::Connecting,
+        "checking the connection with a real request…",
+    );
+    let bridge_addr = bridges[0].addr;
+    let mut info = None;
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match engine::connection_gate(bridge_addr, Duration::from_secs(20)).await {
+            Ok(i) => {
+                info = Some(i);
+                break;
+            }
+            Err(e) => {
+                last_err = format!("{e:#}");
+                log::warn(
+                    TAG,
+                    &format!("gate attempt {} failed: {last_err}", attempt + 1),
+                );
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+    let info = info.ok_or_else(|| {
+        anyhow!("the tunnel is up but no real HTTP(S) response came back through it: {last_err}")
+    })?;
+
+    // ---- routing ------------------------------------------------------------
+    let mut system_proxy = false;
+    if tun {
+        say(tx, Phase::Connecting, "bringing up the TUN interface…");
+        let relay = if chain {
+            format!("127.0.0.1:{SHIM_PORT}")
+        } else {
+            format!("127.0.0.1:{STAGE1_PORT}")
+        };
+        let mut bypass: Vec<String> = [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        if settings.bypass_iran {
+            bypass.extend(RouteIndex::builtin_iran_cidrs());
+        }
+        bypass.extend(settings.split_bypass_cidrs.iter().cloned());
+        let params = ipc::UpParams {
+            relay_socks: relay,
+            mark: FWMARK,
+            mtu: TUN_MTU,
+            tun_name: TUN_NAME.into(),
+            dns_virtual: tunshim::VIRTUAL_DNS.to_string(),
+            chain,
+            kill_switch: settings.kill_switch,
+            bypass_cidrs: bypass,
+            bypass_uids: settings.split_bypass_uids.clone(),
+            hev_bin: paths::find_binary("hev-socks5-tunnel").map(|p| p.display().to_string()),
+            keep_direct: vec![],
+        };
+        let h = helper
+            .as_mut()
+            .ok_or_else(|| anyhow!("TUN mode needs the helper"))?;
+        h.call(&Request::Up(params))
+            .await
+            .map_err(|e| anyhow!("TUN setup failed: {e}"))?;
+    } else if settings.set_system_proxy {
+        match sysproxy::apply("127.0.0.1", settings.bridge_port, settings.bridge_port) {
+            Ok(how) => {
+                system_proxy = true;
+                log::info(TAG, &format!("system proxy enabled ({how})"));
+            }
+            Err(e) => log::warn(
+                TAG,
+                &format!("system proxy not set: {e}. Use `sepehr env`."),
+            ),
+        }
+    }
+
+    publish(tx, |s| {
+        s.phase = Phase::Connected;
+        s.message = "connected".into();
+        s.exit_ip = info.ip.clone();
+        s.exit_country = info.loc.clone();
+        s.colo = info.colo.clone();
+        s.ping_ms = info.rtt_ms as f64;
+        s.bridge = bridge_addr.to_string();
+        s.lan_share = lan.clone();
+        s.tun = tun;
+        s.system_proxy = system_proxy;
+    });
+    log::info(TAG, &format!("connected: exit {} ({})", info.ip, info.loc));
+    Ok((
+        bridges,
+        egress,
+        stats,
+        uplink_h,
+        shim,
+        system_proxy,
+        stop_uplink,
+    ))
+}
+
+// ----------------------------------------------------- mark capability -----
+
+/// `--mark` needs CAP_NET_ADMIN. Make sure the Aether binary we run has it,
+/// asking the helper to `setcap` a user-owned copy if needed.
+async fn ensure_mark_capability(
+    helper: &mut ipc::Client,
+    bin: std::path::PathBuf,
+) -> Result<std::path::PathBuf> {
+    let has_cap = |p: &std::path::Path| -> bool {
+        std::process::Command::new("getcap")
+            .arg(p)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("cap_net_admin"))
+            .unwrap_or(false)
+    };
+    if has_cap(&bin) {
+        return Ok(bin);
+    }
+    let dir = paths::data_dir().join("bin");
+    paths::ensure_dir(&dir)?;
+    let copy = dir.join(engine::EXE_NAME);
+    let same = matches!((std::fs::metadata(&copy), std::fs::metadata(&bin)), (Ok(a), Ok(b)) if a.len() == b.len());
+    if !same {
+        std::fs::copy(&bin, &copy)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755))?;
+    }
+    if !has_cap(&copy) {
+        helper
+            .call(&Request::GrantMarkCap {
+                path: copy.display().to_string(),
+            })
+            .await
+            .map_err(|e| anyhow!("could not grant CAP_NET_ADMIN to Aether for --mark: {e}"))?;
+    }
+    Ok(copy)
+}
+
+// ------------------------------------------------------------ stage 1 -----
+
+fn udp_probe() -> bool {
+    use std::net::UdpSocket;
+    let Ok(s) = UdpSocket::bind("0.0.0.0:0") else {
+        return true;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
+    let q = crate::dns::build_query(0x5E0A, "cloudflare.com", crate::dns::TYPE_A);
+    if s.send_to(&q, "1.1.1.1:53").is_err() {
+        return false;
+    }
+    let mut b = [0u8; 512];
+    s.recv_from(&mut b).is_ok()
+}
+
+fn race_ports(i: usize) -> u16 {
+    RACE_BASE_PORT + i as u16
+}
+
+/// Race lanes share the base `aether-race.toml`; the engine derives a separate
+/// identity file per protocol from it (`aether-race.toml` for WireGuard,
+/// `aether-race-masque.toml` for MASQUE), none of which is the session's
+/// `aether.toml`. A raced lane can therefore never collide with the session
+/// (the `connect-ip status 400` trap of reusing one identity too fast).
+fn identity_for(_t: &Tactic, race: bool) -> String {
+    if race {
+        "aether-race.toml".into()
+    } else {
+        "aether.toml".into()
+    }
+}
+
+fn spec_for(
+    t: &Tactic,
+    bin: &std::path::Path,
+    port: u16,
+    race: bool,
+    mark: Option<u32>,
+    settings: &Settings,
+) -> EngineSpec {
+    EngineSpec {
+        bin: bin.to_path_buf(),
+        tactic: t.clone(),
+        port,
+        identity: identity_for(t, race),
+        mark,
+        manual_ech: settings.ech.clone(),
+        scan: if race { "turbo" } else { "balanced" },
+    }
+}
+
+/// Run one candidate to readiness. Learns from its failure.
+async fn try_engine(
+    spec: EngineSpec,
+    knowledge: &mut Knowledge,
+    mem: &mut Memory,
+    net: &str,
+    tx: &watch::Sender<Status>,
+) -> Result<Engine, Failure> {
+    let t = spec.tactic.clone();
+    say(tx, Phase::Connecting, &format!("stage 1: trying {}", t.id));
+    let mut e = Engine::spawn(spec).await.map_err(|er| Failure {
+        reason: er.to_string(),
+        died: true,
+        alive_ms: 0,
+        signals: 0,
+        has_fatal: true,
+        abandoned: false,
+    })?;
+    let k = *knowledge;
+    let t2 = t.clone();
+    let r = e
+        .wait_ready(Duration::from_millis(t.budget_ms), move |ms, serving| {
+            plan::should_abandon(&t2, &k, ms, serving)
+        })
+        .await;
+    match r {
+        Ok(()) => Ok(e),
+        Err(f) => {
+            let verdict = plan::diagnose(
+                f.signals,
+                f.died,
+                f.alive_ms,
+                plan::rides_udp(&t),
+                f.has_fatal,
+            );
+            log::warn(
+                TAG,
+                &format!(
+                    "{} failed: {} → {:?} [{}]",
+                    t.id,
+                    f.reason,
+                    verdict,
+                    crate::signals::names(f.signals).join(",")
+                ),
+            );
+            *knowledge = knowledge.learn(verdict);
+            mem.record_failure(net, t.id);
+            e.stop().await;
+            Err(f)
+        }
+    }
+}
+
+async fn bring_up_stage1(
+    settings: &Settings,
+    bin: &std::path::Path,
+    tun: bool,
+    tx: &watch::Sender<Status>,
+) -> Result<(Engine, Tactic)> {
+    let deadline = Instant::now() + STAGE1_DEADLINE;
+    let mut mem = Memory::load();
+    let net = memory::network_key();
+    let udp_ok = tokio::task::spawn_blocking(udp_probe).await.unwrap_or(true);
+    let mut knowledge = Knowledge::initial(udp_ok, None);
+    if settings.fragment {
+        knowledge.tls_strikes = 1;
+    }
+    let dpi = if udp_ok { Dpi::Open } else { Dpi::UdpThrottled };
+    let ctx = Context {
+        dpi,
+        quic: None,
+        prefer_tcp: !udp_ok,
+    };
+    let lanes = plan::plan(ctx, mem.entry(&net), memory::now_secs());
+    log::info(
+        TAG,
+        &format!(
+            "network {net}: udp {} — {}",
+            if udp_ok { "ok" } else { "silent" },
+            knowledge.describe()
+        ),
+    );
+    let mut queues: Vec<VecDeque<Tactic>> = lanes.into_iter().map(|l| l.tactics.into()).collect();
+    let mark = if tun { Some(FWMARK) } else { None };
+    let mut last_err = String::from("no tactic worked");
+
+    loop {
+        if Instant::now() >= deadline {
+            break;
+        }
+        for q in queues.iter_mut() {
+            let v = plan::adapt(q.drain(..).collect(), &knowledge);
+            *q = v.into();
+        }
+        let mut cands: Vec<Tactic> = if settings.race {
+            queues.iter_mut().filter_map(|q| q.pop_front()).collect()
+        } else {
+            vec![]
+        };
+        if !settings.race {
+            for q in queues.iter_mut() {
+                if let Some(t) = q.pop_front() {
+                    cands.push(t);
+                    break;
+                }
+            }
+        }
+        if cands.is_empty() {
+            break;
+        }
+
+        let winner = if cands.len() > 1 {
+            race(
+                &cands,
+                bin,
+                mark,
+                settings,
+                &mut knowledge,
+                &mut mem,
+                &net,
+                tx,
+            )
+            .await
+        } else {
+            Some(cands[0].clone())
+        };
+        let Some(winner) = winner else {
+            last_err = "every raced lane failed".into();
+            mem.save();
+            continue;
+        };
+        if cands.len() > 1 {
+            engine::adopt_race_gateways(&paths::aether_dir());
+        }
+        // the confirming session runs on the main identity and port
+        let spec = spec_for(&winner, bin, STAGE1_PORT, false, mark, settings);
+        match try_engine(spec, &mut knowledge, &mut mem, &net, tx).await {
+            Ok(mut e) => {
+                match engine::connection_gate(
+                    ([127, 0, 0, 1], STAGE1_PORT).into(),
+                    Duration::from_secs(20),
+                )
+                .await
+                {
+                    Ok(info) => {
+                        log::info(
+                            TAG,
+                            &format!("stage 1 up via {} (exit {})", winner.id, info.loc),
+                        );
+                        mem.record_success(&net, winner.id);
+                        mem.save();
+                        publish(tx, |s| s.knowledge = knowledge.describe());
+                        return Ok((e, winner));
+                    }
+                    Err(er) => {
+                        last_err = format!("{} served but carried no traffic: {er:#}", winner.id);
+                        log::warn(TAG, &last_err);
+                        mem.record_failure(&net, winner.id);
+                        e.stop().await;
+                    }
+                }
+            }
+            Err(f) => last_err = f.reason,
+        }
+        mem.save();
+    }
+    mem.save();
+    bail!("Aether could not establish a tunnel: {last_err}")
+}
+
+/// Fair parallel race: all candidates start together on identities of their
+/// own; after the first is ready the others get a 2.5–3.5 s window; the best
+/// by latency and speed wins.
+async fn race(
+    cands: &[Tactic],
+    bin: &std::path::Path,
+    mark: Option<u32>,
+    settings: &Settings,
+    knowledge: &mut Knowledge,
+    mem: &mut Memory,
+    net: &str,
+    tx: &watch::Sender<Status>,
+) -> Option<Tactic> {
+    say(
+        tx,
+        Phase::Connecting,
+        &format!(
+            "stage 1: racing {}",
+            cands.iter().map(|c| c.id).collect::<Vec<_>>().join(" vs ")
+        ),
+    );
+    struct Lane {
+        t: Tactic,
+        e: Option<Engine>,
+        ready_at: Option<Instant>,
+        failed: Option<Failure>,
+    }
+    let start = Instant::now();
+    let mut lanes: Vec<Lane> = vec![];
+    for (i, t) in cands.iter().enumerate() {
+        procguard::reclaim_port(race_ports(i), &[engine::EXE_NAME]);
+        let spec = spec_for(t, bin, race_ports(i), true, mark, settings);
+        match Engine::spawn(spec).await {
+            Ok(e) => lanes.push(Lane {
+                t: t.clone(),
+                e: Some(e),
+                ready_at: None,
+                failed: None,
+            }),
+            Err(er) => lanes.push(Lane {
+                t: t.clone(),
+                e: None,
+                ready_at: None,
+                failed: Some(Failure {
+                    reason: er.to_string(),
+                    died: true,
+                    alive_ms: 0,
+                    signals: 0,
+                    has_fatal: true,
+                    abandoned: false,
+                }),
+            }),
+        }
+    }
+    let budget = cands.iter().map(|c| c.budget_ms).max().unwrap_or(20_000);
+    let mut window_end: Option<Instant> = None;
+    loop {
+        let mut pending = false;
+        for l in lanes.iter_mut() {
+            if l.ready_at.is_some() || l.failed.is_some() {
+                continue;
+            }
+            let Some(e) = l.e.as_mut() else { continue };
+            let elapsed = e.alive_ms();
+            if !e.is_alive() {
+                let fatal = e.ready.fatal_line();
+                l.failed = Some(Failure {
+                    reason: fatal.clone().unwrap_or_else(|| "exited".into()),
+                    died: true,
+                    alive_ms: elapsed,
+                    signals: e.ready.signals(),
+                    has_fatal: fatal.is_some(),
+                    abandoned: false,
+                });
+                continue;
+            }
+            if e.ready.is_serving()
+                && crate::socks::greeting_ok(e.addr(), Duration::from_millis(800)).await
+            {
+                l.ready_at = Some(Instant::now());
+                if window_end.is_none() {
+                    // window scales with how long the first lane needed, clamped to 2.5–3.5 s
+                    let w = (elapsed / 4)
+                        .clamp(plan::QUALITY_WINDOW_MIN_MS, plan::QUALITY_WINDOW_MAX_MS);
+                    window_end = Some(Instant::now() + Duration::from_millis(w));
+                }
+                continue;
+            }
+            if plan::should_abandon(&l.t, knowledge, elapsed, e.ready.is_serving())
+                || elapsed > l.t.budget_ms
+            {
+                l.failed = Some(Failure {
+                    reason: "abandoned".into(),
+                    died: false,
+                    alive_ms: elapsed,
+                    signals: e.ready.signals(),
+                    has_fatal: false,
+                    abandoned: true,
+                });
+                continue;
+            }
+            pending = true;
+        }
+        let all_done = !pending;
+        let window_over = window_end.map(|w| Instant::now() >= w).unwrap_or(false);
+        if all_done || window_over || start.elapsed() > Duration::from_millis(budget + 2_000) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    // learn from the losers/failures
+    for l in lanes.iter_mut() {
+        // a lane that is merely slower than the winner is not a failure: only
+        // lanes that died, timed out or were abandoned teach the brain anything
+        if l.ready_at.is_none() && l.failed.is_none() {
+            log::info(
+                TAG,
+                &format!("race: {} was still scanning when the window closed", l.t.id),
+            );
+            continue;
+        }
+        if l.ready_at.is_none() {
+            let (sig, died, alive, fatal) = match (&l.failed, l.e.as_ref()) {
+                (Some(f), _) => (f.signals, f.died, f.alive_ms, f.has_fatal),
+                (None, Some(e)) => (e.ready.signals(), false, e.alive_ms(), false),
+                _ => (0, true, 0, false),
+            };
+            let v = plan::diagnose(sig, died, alive, plan::rides_udp(&l.t), fatal);
+            *knowledge = knowledge.learn(v);
+            mem.record_failure(net, l.t.id);
+            log::info(TAG, &format!("race: {} did not make it ({:?})", l.t.id, v));
+        }
+    }
+
+    // measure the ready lanes at the same time
+    let mut set = tokio::task::JoinSet::new();
+    for (i, l) in lanes.iter().enumerate() {
+        if l.ready_at.is_some() {
+            if let Some(e) = &l.e {
+                let addr = e.addr();
+                set.spawn(async move {
+                    (
+                        i,
+                        engine::measure_quality(
+                            addr,
+                            Duration::from_millis(plan::QUALITY_WINDOW_MS),
+                        )
+                        .await,
+                    )
+                });
+            }
+        }
+    }
+    let mut measured: Vec<(Tactic, Option<Quality>)> = vec![];
+    let mut qs: Vec<(usize, Option<Quality>)> = vec![];
+    while let Some(r) = set.join_next().await {
+        if let Ok(x) = r {
+            qs.push(x);
+        }
+    }
+    for (i, q) in qs {
+        log::info(TAG, &format!("race: {} → {:?}", lanes[i].t.id, q));
+        measured.push((lanes[i].t.clone(), q));
+    }
+    // a lane that served but could not carry a request is not a winner
+    let ranked = plan::rank(measured.into_iter().filter(|(_, q)| q.is_some()).collect());
+    for l in lanes.iter_mut() {
+        if let Some(mut e) = l.e.take() {
+            e.stop().await;
+        }
+    }
+    // let the edge forget the race sessions before the real one starts
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    ranked.into_iter().next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn race_identity_is_never_the_session_identity() {
+        let w = &plan::tactics(plan::Family::Warp, Context::new(Dpi::Open))[0];
+        let m = &plan::tactics(plan::Family::Masque, Context::new(Dpi::Open))[0];
+        assert_eq!(
+            identity_for(w, true),
+            identity_for(m, true),
+            "same base, the engine derives per-protocol files"
+        );
+        assert!(identity_for(w, true).starts_with("aether-race"));
+        assert_ne!(identity_for(w, true), identity_for(w, false));
+        assert_eq!(identity_for(w, false), "aether.toml");
+        assert_ne!(race_ports(0), race_ports(1));
+    }
+
+    #[test]
+    fn race_never_uses_the_main_port() {
+        for i in 0..4 {
+            assert_ne!(race_ports(i), STAGE1_PORT);
+        }
+    }
+
+    #[test]
+    fn status_serializes_lowercase_phase() {
+        let s = Status {
+            phase: Phase::Connected,
+            ..Default::default()
+        };
+        assert!(serde_json::to_string(&s)
+            .unwrap()
+            .contains("\"phase\":\"connected\""));
+    }
+}

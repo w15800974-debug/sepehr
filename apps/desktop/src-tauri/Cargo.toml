@@ -1,0 +1,25 @@
+[package]
+name = "sepehr-desktop"
+description = "Sepehr desktop GUI (Tauri v2): status card, mode/routing switches, exit country picker, tray."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "sepehr-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+sepehr-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[features]
+# enabled for release builds so the UI is embedded instead of loaded from a dev server
+custom-protocol = ["tauri/custom-protocol"]

@@ -1,0 +1,507 @@
+//! `sepehr` — command line client.
+//!
+//!   sepehr connect --mode chain --region DE --tun
+//!   sepehr status | regions | disconnect | diagnose | logs | env | settings
+use anyhow::{anyhow, bail, Result};
+use sepehr_core::config::{Mode, Routing, Settings};
+use sepehr_core::session::{Phase, Session, Status};
+use sepehr_core::{control, diagnose, paths, regions, sysproxy};
+use serde_json::json;
+use std::time::Duration;
+
+const HELP: &str = "\
+sepehr — Aether (+ Psiphon) client for Linux
+
+USAGE:
+  sepehr connect [OPTIONS]     bring the tunnel up (foreground; Ctrl-C disconnects)
+  sepehr status [--json]       show the live state of the running session
+  sepehr disconnect            stop the running session and restore all settings
+  sepehr regions [FILTER]      list the 56 Psiphon exit choices (Automatic + 55 countries)
+  sepehr diagnose              run the built-in troubleshooting checks
+  sepehr logs [N]              last N sanitised log lines of the running session
+  sepehr env                   print `export` lines for terminals / XFCE
+  sepehr settings              print the saved settings
+  sepehr version
+
+CONNECT OPTIONS:
+  --mode aether|chain          aether = Aether only; chain = Aether then Psiphon   [aether]
+  --region CC                  Psiphon exit country (e.g. DE); omit or 'auto' = automatic
+  --tun                        full-system TUN through sepehr-helper (needs install/Polkit)
+  --proxy                      system proxy mode, no root                          [default]
+  --port N                     local HTTP+SOCKS5 bridge port                       [18180]
+  --no-system-proxy            do not touch the desktop proxy settings
+  --lan-share                  also share the bridge on the LAN (random password, user 'sepehr')
+  --lan-password PASS          password for LAN sharing
+  --kill-switch                nftables kill switch (TUN mode)
+  --anti-webrtc                refuse STUN/TURN for your user (proxy mode, needs helper)
+  --no-iran-bypass             send Iranian sites through the tunnel as well
+  --block-ads                  block ad/tracker domains
+  --fragment                   force TLS ClientHello fragmentation from the start
+  --ech [auto|BASE64]          enable Encrypted Client Hello (manual choice only)
+  --split-uid N                (TUN) let this uid bypass the tunnel (repeatable)
+  --split-cidr CIDR            (TUN) let this destination bypass the tunnel (repeatable)
+  --no-race                    try tactics one by one instead of the parallel race
+  --no-reconnect               do not reconnect automatically
+  --detach                     run in the background and return once connected
+  --save                       save these options as the defaults
+";
+
+fn main() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let code = match rt.block_on(real_main()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("sepehr: {e:#}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+async fn real_main() -> Result<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    match cmd {
+        "connect" => connect(rest).await,
+        "status" => status(rest.iter().any(|a| a == "--json")).await,
+        "disconnect" => disconnect().await,
+        "regions" => {
+            regions_cmd(rest.first().map(|s| s.as_str()));
+            Ok(0)
+        }
+        "diagnose" => diagnose_cmd().await,
+        "logs" => logs(rest.first().and_then(|n| n.parse().ok()).unwrap_or(100)).await,
+        "env" => {
+            let port = Settings::load().bridge_port;
+            print!("{}", sysproxy::env_exports("127.0.0.1", port, port));
+            Ok(0)
+        }
+        "settings" => {
+            println!("{}", serde_json::to_string_pretty(&Settings::load())?);
+            Ok(0)
+        }
+        "version" | "--version" | "-V" => {
+            println!("sepehr {}", sepehr_core::VERSION);
+            Ok(0)
+        }
+        "help" | "--help" | "-h" => {
+            print!("{HELP}");
+            Ok(0)
+        }
+        other => {
+            eprint!("unknown command '{other}'\n\n{HELP}");
+            Ok(2)
+        }
+    }
+}
+
+fn parse_connect(args: &[String]) -> Result<(Settings, bool, bool)> {
+    let mut s = Settings::load();
+    let (mut detach, mut save) = (false, false);
+    let mut i = 0;
+    let val = |i: &mut usize, name: &str| -> Result<String> {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| anyhow!("{name} needs a value"))
+    };
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => {
+                s.mode = match val(&mut i, "--mode")?.as_str() {
+                    "aether" | "aether-only" => Mode::Aether,
+                    "chain" | "aether+psiphon" => Mode::Chain,
+                    m => bail!("unknown mode '{m}' (use aether or chain)"),
+                }
+            }
+            "--region" => {
+                let r = val(&mut i, "--region")?;
+                if r.eq_ignore_ascii_case("auto") {
+                    s.region.clear();
+                } else {
+                    let n = regions::normalize(&r);
+                    if n.is_empty() {
+                        bail!("unknown region '{r}' — see `sepehr regions`");
+                    }
+                    s.region = n;
+                }
+            }
+            "--tun" => s.routing = Routing::Tun,
+            "--proxy" => s.routing = Routing::Proxy,
+            "--port" => {
+                s.bridge_port = val(&mut i, "--port")?
+                    .parse()
+                    .map_err(|_| anyhow!("bad port"))?
+            }
+            "--no-system-proxy" => s.set_system_proxy = false,
+            "--lan-share" => s.lan_share = true,
+            "--lan-password" => s.lan_password = val(&mut i, "--lan-password")?,
+            "--kill-switch" => s.kill_switch = true,
+            "--anti-webrtc" => s.anti_webrtc = true,
+            "--no-iran-bypass" => s.bypass_iran = false,
+            "--block-ads" => s.block_ads = true,
+            "--fragment" => s.fragment = true,
+            "--ech" => {
+                let next = args.get(i + 1).filter(|a| !a.starts_with("--")).cloned();
+                if next.is_some() {
+                    i += 1;
+                }
+                s.ech = Some(next.unwrap_or_else(|| "auto".into()));
+            }
+            "--split-uid" => s.split_bypass_uids.push(
+                val(&mut i, "--split-uid")?
+                    .parse()
+                    .map_err(|_| anyhow!("bad uid"))?,
+            ),
+            "--split-cidr" => s.split_bypass_cidrs.push(val(&mut i, "--split-cidr")?),
+            "--no-race" => s.race = false,
+            "--no-reconnect" => s.auto_reconnect = false,
+            "--detach" => detach = true,
+            "--save" => save = true,
+            "--foreground-child" => {}
+            other => bail!("unknown option '{other}' — see `sepehr help`"),
+        }
+        i += 1;
+    }
+    Ok((s.sanitize(), detach, save))
+}
+
+fn describe(st: &Status) -> String {
+    format!(
+        "{:?}: {}{}",
+        st.phase,
+        st.message,
+        if st.phase == Phase::Connected {
+            format!(
+                "  exit {} ({})  ping {:.0} ms",
+                st.exit_ip, st.exit_country, st.ping_ms
+            )
+        } else {
+            String::new()
+        }
+    )
+}
+
+async fn connect(args: &[String]) -> Result<i32> {
+    let (settings, detach, save) = parse_connect(args)?;
+    if control::is_running().await {
+        bail!("a session is already running — use `sepehr status` or `sepehr disconnect`");
+    }
+    if save {
+        settings.save()?;
+    }
+    if detach {
+        return detach_and_wait(args).await;
+    }
+    println!(
+        "sepehr {} — mode {:?}, routing {:?}, exit {}",
+        sepehr_core::VERSION,
+        settings.mode,
+        settings.routing,
+        regions::name(&settings.region)
+    );
+    if settings.lan_share {
+        println!(
+            "LAN share password: {}  (user: sepehr, port {})",
+            settings.lan_password,
+            settings.bridge_port + 1
+        );
+    }
+    let session = Session::start(settings.clone());
+    let _guard = control::serve(session.subscribe(), session.cancel_handle()).await?;
+    let mut rx = session.subscribe();
+    let cancel = session.cancel_handle();
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut last = String::new();
+    let mut announced = false;
+    loop {
+        tokio::select! {
+            _ = sigint.recv() => { println!("\ndisconnecting…"); let _ = cancel.send(true); break; }
+            _ = sigterm.recv() => { let _ = cancel.send(true); break; }
+            r = rx.changed() => {
+                if r.is_err() { break; }
+                let st = rx.borrow().clone();
+                let d = describe(&st);
+                if d != last { println!("{d}"); last = d; }
+                if st.phase == Phase::Connected && !announced {
+                    announced = true;
+                    println!("local bridge (HTTP + SOCKS5): {}", st.bridge);
+                    if st.system_proxy { println!("system proxy: enabled (restored automatically on disconnect)"); }
+                    else if !st.tun { print!("{}", sysproxy::env_exports("127.0.0.1", settings.bridge_port, settings.bridge_port)); }
+                    if st.tun { println!("TUN interface {} is up", sepehr_core::TUN_NAME); }
+                }
+                if st.phase == Phase::Idle && announced { break; }
+                if st.phase == Phase::Error && !settings.auto_reconnect { break; }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(500)), if session.is_finished() => break,
+        }
+    }
+    session.stop().await;
+    println!("disconnected");
+    Ok(0)
+}
+
+async fn detach_and_wait(args: &[String]) -> Result<i32> {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe()?;
+    let mut child_args: Vec<String> = vec!["connect".into()];
+    child_args.extend(args.iter().filter(|a| *a != "--detach").cloned());
+    paths::ensure_dir(&paths::data_dir())?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths::log_file())?;
+    let log2 = log.try_clone()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&child_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(log2)
+        .env("SEPEHR_LOG_STDERR", "1");
+    // SAFETY: setsid between fork and exec is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let child = cmd.spawn()?;
+    println!(
+        "started in the background (pid {}), waiting for the connection…",
+        child.id()
+    );
+    let mut last = String::new();
+    for _ in 0..600 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if let Ok(v) = control::request(json!({"cmd": "status"})).await {
+            if let Ok(st) = serde_json::from_value::<Status>(v["status"].clone()) {
+                let d = describe(&st);
+                if d != last {
+                    println!("{d}");
+                    last = d;
+                }
+                match st.phase {
+                    Phase::Connected => return Ok(0),
+                    Phase::Error => return Ok(1),
+                    _ => {}
+                }
+            }
+        }
+    }
+    bail!("timed out; see {}", paths::log_file().display())
+}
+
+async fn status(json_out: bool) -> Result<i32> {
+    match control::request(json!({"cmd": "status"})).await {
+        Ok(v) => {
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&v["status"])?);
+                return Ok(0);
+            }
+            let st: Status = serde_json::from_value(v["status"].clone())?;
+            println!("state      : {:?} — {}", st.phase, st.message);
+            println!("mode       : {:?} / {:?}", st.mode, st.routing);
+            if st.phase == Phase::Connected {
+                println!(
+                    "chain      : stage1 {}{}",
+                    if st.stage1 { "up" } else { "down" },
+                    if st.mode == Mode::Chain {
+                        format!(" → stage2 {}", if st.stage2 { "up" } else { "down" })
+                    } else {
+                        String::new()
+                    }
+                );
+                println!("tactic     : {}", st.tactic);
+                println!(
+                    "exit       : {} ({}) {}",
+                    st.exit_ip, st.exit_country, st.colo
+                );
+                if st.mode == Mode::Chain {
+                    println!(
+                        "psiphon    : selected {} / connected {}",
+                        if st.region_selected.is_empty() {
+                            "auto"
+                        } else {
+                            &st.region_selected
+                        },
+                        if st.region_connected.is_empty() {
+                            "?"
+                        } else {
+                            &st.region_connected
+                        }
+                    );
+                }
+                println!("ping/jitter: {:.0} ms / {:.0} ms", st.ping_ms, st.jitter_ms);
+                println!(
+                    "speed      : ↓ {}  ↑ {}",
+                    human(st.down_bps),
+                    human(st.up_bps)
+                );
+                println!(
+                    "transferred: ↓ {}  ↑ {}",
+                    human(st.rx_total as f64).replace("/s", ""),
+                    human(st.tx_total as f64).replace("/s", "")
+                );
+                println!(
+                    "bridge     : {}  (HTTP + SOCKS5){}",
+                    st.bridge,
+                    if st.lan_share.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  LAN: {}", st.lan_share)
+                    }
+                );
+                println!(
+                    "routing    : {}",
+                    if st.tun {
+                        "TUN (sepehr0)"
+                    } else if st.system_proxy {
+                        "system proxy"
+                    } else {
+                        "manual proxy (see `sepehr env`)"
+                    }
+                );
+                println!("uptime     : {} s", st.uptime_s);
+            }
+            Ok(0)
+        }
+        Err(_) => {
+            println!("state      : Idle — no session is running");
+            Ok(3)
+        }
+    }
+}
+
+fn human(b: f64) -> String {
+    const U: [&str; 4] = ["B/s", "KB/s", "MB/s", "GB/s"];
+    let (mut v, mut i) = (b, 0);
+    while v >= 1024.0 && i < 3 {
+        v /= 1024.0;
+        i += 1;
+    }
+    format!("{v:.1} {}", U[i])
+}
+
+async fn disconnect() -> Result<i32> {
+    match control::request(json!({"cmd": "disconnect"})).await {
+        Ok(_) => {
+            for _ in 0..60 {
+                if !control::is_running().await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            println!("disconnected");
+        }
+        Err(_) => {
+            // no live session: make sure a crashed one left nothing behind
+            let fixed = sysproxy::recover(false);
+            println!(
+                "{}",
+                if fixed {
+                    "no session was running; the leftover system proxy was restored"
+                } else {
+                    "no session is running"
+                }
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn regions_cmd(filter: Option<&str>) {
+    let f = filter.map(|s| s.to_ascii_lowercase());
+    for (code, name, flag) in regions::all() {
+        if let Some(f) = &f {
+            if !code.to_ascii_lowercase().contains(f) && !name.to_ascii_lowercase().contains(f) {
+                continue;
+            }
+        }
+        println!(
+            "{:<5}{} {}",
+            if code.is_empty() { "auto" } else { code },
+            flag,
+            name
+        );
+    }
+}
+
+async fn diagnose_cmd() -> Result<i32> {
+    let bridge = match control::request(json!({"cmd": "status"})).await {
+        Ok(v) => serde_json::from_value::<Status>(v["status"].clone())
+            .ok()
+            .filter(|s| s.phase == Phase::Connected)
+            .and_then(|s| s.bridge.parse().ok()),
+        Err(_) => None,
+    };
+    let r = diagnose::run(bridge).await;
+    for c in &r.checks {
+        println!(
+            "[{}] {:<26} {}",
+            if c.ok { " ok " } else { "FAIL" },
+            c.name,
+            c.detail
+        );
+    }
+    Ok(if r.all_ok() { 0 } else { 1 })
+}
+
+async fn logs(n: usize) -> Result<i32> {
+    let v = control::request(json!({"cmd": "logs", "n": n})).await?;
+    for l in v["logs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l.as_str())
+    {
+        println!("{l}");
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_documented_example_parses() {
+        let (s, detach, _) =
+            parse_connect(&a(&["--mode", "chain", "--region", "de", "--tun"])).unwrap();
+        assert_eq!(s.mode, Mode::Chain);
+        assert_eq!(s.region, "DE");
+        assert_eq!(s.routing, Routing::Tun);
+        assert!(!detach);
+    }
+
+    #[test]
+    fn bad_input_is_rejected() {
+        assert!(parse_connect(&a(&["--region", "XX"])).is_err());
+        assert!(parse_connect(&a(&["--mode", "tor"])).is_err());
+        assert!(parse_connect(&a(&["--bogus"])).is_err());
+        assert!(parse_connect(&a(&["--port"])).is_err());
+    }
+
+    #[test]
+    fn ech_is_opt_in() {
+        let (s, _, _) = parse_connect(&a(&[])).unwrap();
+        assert!(s.ech.is_none());
+        let (s, _, _) = parse_connect(&a(&["--ech", "--tun"])).unwrap();
+        assert_eq!(s.ech.as_deref(), Some("auto"));
+        assert_eq!(s.routing, Routing::Tun);
+    }
+
+    #[test]
+    fn human_units() {
+        assert_eq!(human(512.0), "512.0 B/s");
+        assert_eq!(human(2048.0), "2.0 KB/s");
+    }
+}

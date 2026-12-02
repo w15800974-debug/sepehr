@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+getent group sepehr >/dev/null || groupadd -r sepehr || true
+if command -v setcap >/dev/null 2>&1; then setcap cap_net_admin+ep /usr/libexec/sepehr/aether || true; fi
+if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+exit 0

@@ -1,0 +1,16 @@
+[package]
+name = "sepehr-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sepehr"
+path = "src/main.rs"
+
+[dependencies]
+sepehr-core.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+libc.workspace = true

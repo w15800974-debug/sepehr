@@ -1,0 +1,595 @@
+//! Everything privileged: TUN relay, policy routing, DNS, nftables.
+//!
+//! Every argument that reaches a command line is validated first; nothing is
+//! ever passed through a shell.
+use anyhow::{anyhow, bail, Context, Result};
+use sepehr_core::ipc::UpParams;
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const RUN_DIR: &str = "/run/sepehr";
+pub const TABLE: u32 = 7777;
+const PRIO_BYPASS: u32 = 90;
+const PRIO_UID: u32 = 95;
+const PRIO_MARK: u32 = 100;
+const PRIO_TUN: u32 = 120;
+// bypass rules must sort before the mark rule so LAN/Iran stay direct
+const _: () = assert!(PRIO_BYPASS < PRIO_UID && PRIO_UID < PRIO_MARK && PRIO_MARK < PRIO_TUN);
+const NFT_MAIN: &str = "sepehr";
+const NFT_KS: &str = "sepehr_ks";
+const NFT_UDP: &str = "sepehr_udp";
+
+pub struct Tun {
+    hev: Child,
+    name: String,
+    resolver: Resolver,
+}
+
+enum Resolver {
+    Resolved,
+    File {
+        backup: PathBuf,
+        was_link: Option<PathBuf>,
+    },
+}
+
+fn run(cmd: &str, args: &[&str]) -> Result<String> {
+    let out = Command::new(cmd)
+        .args(args)
+        .output()
+        .with_context(|| format!("cannot run {cmd}"))?;
+    if !out.status.success() {
+        bail!(
+            "{cmd} {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn run_stdin(cmd: &str, args: &[&str], input: &str) -> Result<()> {
+    use std::io::Write;
+    let mut c = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("cannot run {cmd}"))?;
+    c.stdin
+        .take()
+        .ok_or_else(|| anyhow!("no stdin"))?
+        .write_all(input.as_bytes())?;
+    let out = c.wait_with_output()?;
+    if !out.status.success() {
+        bail!(
+            "{cmd} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------- validation --
+
+pub fn valid_ifname(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 15
+        && n.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+pub fn valid_cidr(c: &str) -> bool {
+    sepehr_core::config::valid_cidr(c)
+}
+
+pub fn validate(p: &UpParams) -> Result<(SocketAddr, Ipv4Addr)> {
+    if !valid_ifname(&p.tun_name) {
+        bail!("invalid interface name");
+    }
+    if !(576..=1500).contains(&p.mtu) {
+        bail!("invalid MTU");
+    }
+    if p.mark == 0 || p.mark > 0xffff {
+        bail!("invalid fwmark");
+    }
+    let relay: SocketAddr = p
+        .relay_socks
+        .parse()
+        .map_err(|_| anyhow!("invalid relay address"))?;
+    if !relay.ip().is_loopback() {
+        bail!("the relay must be a loopback address");
+    }
+    let dns: Ipv4Addr = p
+        .dns_virtual
+        .parse()
+        .map_err(|_| anyhow!("invalid virtual DNS"))?;
+    if !(p.bypass_cidrs.iter().chain(p.keep_direct.iter())).all(|c| valid_cidr(c)) {
+        bail!("invalid CIDR in bypass list");
+    }
+    if p.bypass_cidrs.len() > 20_000 {
+        bail!("too many bypass rules");
+    }
+    Ok((relay, dns))
+}
+
+/// The hev-socks5-tunnel YAML.
+pub fn hev_config(p: &UpParams, relay: SocketAddr) -> String {
+    format!(
+        "tunnel:\n  name: {name}\n  mtu: {mtu}\n  multi-queue: false\n  ipv4: 198.18.0.1\nsocks5:\n  port: {port}\n  address: 127.0.0.1\n  udp: 'udp'\nmisc:\n  task-stack-size: 24576\n  tcp-buffer-size: 65536\n  connect-timeout: 8000\n  read-write-timeout: 60000\n  log-file: stderr\n  log-level: warn\n",
+        name = p.tun_name,
+        mtu = p.mtu,
+        port = relay.port()
+    )
+}
+
+/// `ip -batch` lines that install the policy routing.
+pub fn route_batch(p: &UpParams, add: bool) -> String {
+    let verb = if add { "add" } else { "del" };
+    let mut b = String::new();
+    b.push_str(&format!(
+        "rule {verb} priority {PRIO_MARK} fwmark 0x{:x} lookup main\n",
+        p.mark
+    ));
+    b.push_str(&format!("rule {verb} priority {PRIO_TUN} lookup {TABLE}\n"));
+    for u in &p.bypass_uids {
+        b.push_str(&format!(
+            "rule {verb} priority {PRIO_UID} uidrange {u}-{u} lookup main\n"
+        ));
+    }
+    for c in p.bypass_cidrs.iter().chain(p.keep_direct.iter()) {
+        b.push_str(&format!(
+            "rule {verb} priority {PRIO_BYPASS} to {c} lookup main\n"
+        ));
+    }
+    b
+}
+
+/// The nftables ruleset: IPv6/QUIC rejection, DNS-leak guard, optional kill switch.
+pub fn nft_main(p: &UpParams) -> String {
+    let name = &p.tun_name;
+    let mut s = format!("table inet {NFT_MAIN} {{\n  chain out {{\n    type filter hook output priority -5; policy accept;\n");
+    // IPv6 is not carried by the tunnel: fail fast so Happy Eyeballs picks IPv4
+    s.push_str("    meta nfproto ipv6 oifname != \"lo\" reject with icmpv6 type no-route\n");
+    // any DNS that tries to leave outside the tunnel (router, ISP) is refused; marked engine traffic is exempt
+    s.push_str(&format!(
+        "    meta mark != 0x{:x} oifname != \"lo\" oifname != \"{name}\" udp dport 53 reject\n",
+        p.mark
+    ));
+    s.push_str(&format!(
+        "    meta mark != 0x{:x} oifname != \"lo\" oifname != \"{name}\" tcp dport 53 reject\n",
+        p.mark
+    ));
+    if p.chain {
+        // Psiphon cannot carry UDP: reject QUIC at once so browsers fall back to TCP/HTTPS
+        s.push_str(&format!("    oifname \"{name}\" udp dport 443 reject\n"));
+    }
+    s.push_str("  }\n}\n");
+    s
+}
+
+pub fn nft_killswitch(p: &UpParams) -> String {
+    let name = &p.tun_name;
+    let mut s = format!("table inet {NFT_KS} {{\n  chain out {{\n    type filter hook output priority 10; policy accept;\n    oifname \"lo\" accept\n    oifname \"{name}\" accept\n    meta mark 0x{:x} accept\n", p.mark);
+    s.push_str("    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } accept\n");
+    s.push_str("    udp sport 68 udp dport 67 accept\n");
+    if !p.bypass_uids.is_empty() {
+        let ids: Vec<String> = p.bypass_uids.iter().map(|u| u.to_string()).collect();
+        s.push_str(&format!("    meta skuid {{ {} }} accept\n", ids.join(", ")));
+    }
+    s.push_str("    drop\n  }\n}\n");
+    s
+}
+
+/// Anti-WebRTC in proxy mode: STUN/TURN discovery ports are refused for this user.
+pub fn nft_block_udp(uid: u32) -> String {
+    format!(
+        "table inet {NFT_UDP} {{\n  chain out {{\n    type filter hook output priority 0; policy accept;\n    meta skuid {uid} udp dport {{ 3478, 3479, 5349, 5350, 19302-19309 }} drop\n    meta skuid {uid} tcp dport {{ 3478, 3479, 5349, 5350 }} reject with tcp reset\n  }}\n}}\n"
+    )
+}
+
+// -------------------------------------------------------------- bring up/down --
+
+pub fn find_trusted_binary(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let mut dirs: Vec<PathBuf> = vec![
+        "/usr/libexec/sepehr".into(),
+        "/usr/lib/sepehr".into(),
+        "/usr/local/libexec/sepehr".into(),
+        "/opt/sepehr".into(),
+    ];
+    if let Ok(me) = std::env::current_exe() {
+        if let Some(d) = me.parent() {
+            dirs.insert(0, d.to_path_buf());
+        }
+    }
+    for d in dirs {
+        let p = d.join(name);
+        if let Ok(m) = fs::metadata(&p) {
+            if m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0 {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn have(cmd: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
+        .unwrap_or(false)
+        || ["/usr/sbin", "/sbin", "/usr/bin", "/bin"]
+            .iter()
+            .any(|d| Path::new(d).join(cmd).is_file())
+}
+
+fn resolved_active() -> bool {
+    have("resolvectl")
+        && Command::new("systemctl")
+            .args(["is-active", "--quiet", "systemd-resolved"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+}
+
+fn set_dns(name: &str, dns: Ipv4Addr) -> Result<Resolver> {
+    if resolved_active() {
+        let d = dns.to_string();
+        run("resolvectl", &["dns", name, &d])?;
+        run("resolvectl", &["domain", name, "~."])?;
+        let _ = run("resolvectl", &["default-route", name, "yes"]);
+        let _ = run("resolvectl", &["flush-caches"]);
+        return Ok(Resolver::Resolved);
+    }
+    // fallback: NetworkManager / plain resolv.conf
+    let conf = Path::new("/etc/resolv.conf");
+    let backup = Path::new(RUN_DIR).join("resolv.conf.bak");
+    let was_link = fs::read_link(conf).ok();
+    if let Some(target) = &was_link {
+        fs::write(
+            Path::new(RUN_DIR).join("resolv.conf.link"),
+            target.to_string_lossy().as_bytes(),
+        )?;
+    }
+    fs::copy(conf, &backup).ok();
+    let tmp = Path::new("/etc/resolv.conf.sepehr");
+    fs::write(
+        tmp,
+        format!("# managed by sepehr-helper; restored on disconnect\nnameserver {dns}\n"),
+    )?;
+    fs::rename(tmp, conf)?;
+    Ok(Resolver::File { backup, was_link })
+}
+
+fn restore_dns(r: &Resolver, name: &str) {
+    match r {
+        Resolver::Resolved => {
+            let _ = run("resolvectl", &["revert", name]);
+            let _ = run("resolvectl", &["flush-caches"]);
+        }
+        Resolver::File { backup, was_link } => restore_resolv_conf(backup, was_link.as_deref()),
+    }
+}
+
+fn restore_resolv_conf(backup: &Path, link: Option<&Path>) {
+    let conf = Path::new("/etc/resolv.conf");
+    let _ = fs::remove_file(conf);
+    if let Some(l) = link {
+        let _ = std::os::unix::fs::symlink(l, conf);
+    } else if backup.exists() {
+        let _ = fs::copy(backup, conf);
+    }
+    let _ = fs::remove_file(backup);
+    let _ = fs::remove_file(Path::new(RUN_DIR).join("resolv.conf.link"));
+}
+
+fn nft_apply(rules: &str) -> Result<()> {
+    run_stdin("nft", &["-f", "-"], rules)
+}
+
+fn nft_drop(table: &str) {
+    let _ = Command::new("nft")
+        .args(["delete", "table", "inet", table])
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn ip_batch(batch: &str, force: bool) -> Result<()> {
+    let path = Path::new(RUN_DIR).join(if force { "down.batch" } else { "up.batch" });
+    fs::write(&path, batch)?;
+    let mut args = vec![];
+    if force {
+        args.push("-force");
+    }
+    args.extend(["-4", "-batch", path.to_str().unwrap_or("")]);
+    run("ip", &args).map(|_| ())
+}
+
+pub fn up(p: &UpParams) -> Result<Tun> {
+    let (relay, dns) = validate(p)?;
+    for c in ["ip", "nft"] {
+        if !have(c) {
+            bail!("'{c}' is required for TUN mode (install iproute2 and nftables)");
+        }
+    }
+    fs::create_dir_all(RUN_DIR)?;
+    cleanup_stale(); // never stack on top of leftovers
+    let hev_bin = find_trusted_binary("hev-socks5-tunnel").ok_or_else(|| {
+        anyhow!(
+            "hev-socks5-tunnel is not installed in a root-owned directory (/usr/libexec/sepehr)"
+        )
+    })?;
+    let cfg = Path::new(RUN_DIR).join("hev.yml");
+    fs::write(&cfg, hev_config(p, relay))?;
+    let mut cmd = Command::new(&hev_bin);
+    cmd.arg(&cfg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    sepehr_core::procguard::configure_std(&mut cmd);
+    let mut hev = cmd.spawn().context("cannot start hev-socks5-tunnel")?;
+
+    let name = p.tun_name.clone();
+    let result = (|| -> Result<Resolver> {
+        // wait for the device
+        let t = Instant::now();
+        while !Path::new(&format!("/sys/class/net/{name}")).exists() {
+            if let Ok(Some(st)) = hev.try_wait() {
+                bail!("hev-socks5-tunnel exited early ({st})");
+            }
+            if t.elapsed() > Duration::from_secs(6) {
+                bail!("the TUN device did not appear");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mtu = p.mtu.to_string();
+        run("ip", &["link", "set", "dev", &name, "mtu", &mtu, "up"])?;
+        run("ip", &["addr", "replace", "198.18.0.1/15", "dev", &name])?;
+        run(
+            "ip",
+            &[
+                "route",
+                "replace",
+                "default",
+                "dev",
+                &name,
+                "table",
+                &TABLE.to_string(),
+            ],
+        )?;
+        ip_batch(&route_batch(p, true), false)?;
+        nft_apply(&nft_main(p))?;
+        if p.kill_switch {
+            nft_apply(&nft_killswitch(p))?;
+        }
+        set_dns(&name, dns)
+    })();
+    match result {
+        Ok(resolver) => {
+            let _ = fs::write(
+                Path::new(RUN_DIR).join("state.json"),
+                serde_json::json!({"tun": name, "batch": route_batch(p, false)}).to_string(),
+            );
+            Ok(Tun {
+                hev,
+                name,
+                resolver,
+            })
+        }
+        Err(e) => {
+            let _ = hev.kill();
+            let _ = hev.wait();
+            teardown_system(&name, Some(&route_batch(p, false)));
+            Err(e)
+        }
+    }
+}
+
+fn teardown_system(name: &str, batch: Option<&str>) {
+    nft_drop(NFT_KS);
+    nft_drop(NFT_MAIN);
+    if let Some(b) = batch {
+        let _ = ip_batch(b, true);
+    }
+    let _ = Command::new("ip")
+        .args(["-4", "route", "flush", "table", &TABLE.to_string()])
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("ip")
+        .args(["link", "del", name])
+        .stderr(Stdio::null())
+        .status();
+}
+
+impl Tun {
+    pub fn pid(&self) -> u32 {
+        self.hev.id()
+    }
+
+    pub fn alive(&mut self) -> bool {
+        matches!(self.hev.try_wait(), Ok(None))
+    }
+
+    /// Idempotent full teardown.
+    pub fn down(mut self, p: &UpParams) {
+        restore_dns(&self.resolver, &self.name);
+        let _ = self.hev.kill();
+        let _ = self.hev.wait();
+        teardown_system(&self.name, Some(&route_batch(p, false)));
+        let _ = fs::remove_file(Path::new(RUN_DIR).join("state.json"));
+    }
+}
+
+/// Undo whatever a crashed helper left behind.
+pub fn cleanup_stale() {
+    let state = Path::new(RUN_DIR).join("state.json");
+    let (name, batch) = fs::read_to_string(&state)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .map(|v| {
+            (
+                v["tun"].as_str().unwrap_or("sepehr0").to_string(),
+                v["batch"].as_str().map(|s| s.to_string()),
+            )
+        })
+        .unwrap_or_else(|| ("sepehr0".into(), None));
+    if !valid_ifname(&name) {
+        return;
+    }
+    let had = state.exists() || Path::new(&format!("/sys/class/net/{name}")).exists();
+    if had {
+        let _ = Command::new("resolvectl")
+            .args(["revert", &name])
+            .stderr(Stdio::null())
+            .status();
+        let bak = Path::new(RUN_DIR).join("resolv.conf.bak");
+        if bak.exists() {
+            let link = fs::read_to_string(Path::new(RUN_DIR).join("resolv.conf.link"))
+                .ok()
+                .map(PathBuf::from);
+            restore_resolv_conf(&bak, link.as_deref());
+        }
+        teardown_system(&name, batch.as_deref());
+        let _ = fs::remove_file(&state);
+    }
+    nft_drop(NFT_UDP);
+}
+
+pub fn block_udp(uid: u32) -> Result<()> {
+    nft_drop(NFT_UDP);
+    nft_apply(&nft_block_udp(uid))
+}
+
+pub fn unblock_udp() {
+    nft_drop(NFT_UDP);
+}
+
+/// `setcap cap_net_admin+ep` on a user copy of Aether (needed for `--mark`).
+pub fn grant_mark_cap(path: &str, peer_uid: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let p = fs::canonicalize(path).context("no such file")?;
+    if p.file_name().and_then(|n| n.to_str()) != Some("aether") {
+        bail!("only the aether binary can be granted this capability");
+    }
+    let m = fs::metadata(&p)?;
+    if !m.is_file() {
+        bail!("not a regular file");
+    }
+    let mut magic = [0u8; 4];
+    use std::io::Read;
+    fs::File::open(&p)?.read_exact(&mut magic)?;
+    if &magic != b"\x7fELF" {
+        bail!("not an ELF executable");
+    }
+    let root_owned = m.uid() == 0 && m.mode() & 0o022 == 0;
+    let in_users_dir = m.uid() == peer_uid && p.to_string_lossy().contains("/sepehr/bin/");
+    if !(root_owned || in_users_dir) {
+        bail!("refusing to grant capabilities to this location");
+    }
+    run(
+        "setcap",
+        &[
+            "cap_net_admin+ep",
+            p.to_str().ok_or_else(|| anyhow!("bad path"))?,
+        ],
+    )
+    .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params() -> UpParams {
+        UpParams {
+            relay_socks: "127.0.0.1:18181".into(),
+            mark: 0xff,
+            mtu: 1280,
+            tun_name: "sepehr0".into(),
+            dns_virtual: "198.18.0.2".into(),
+            chain: true,
+            kill_switch: true,
+            bypass_cidrs: vec!["10.0.0.0/8".into(), "5.22.0.0/17".into()],
+            bypass_uids: vec![1000],
+            hev_bin: Some("/evil".into()),
+            keep_direct: vec![],
+        }
+    }
+
+    #[test]
+    fn validation_rejects_dangerous_input() {
+        assert!(validate(&params()).is_ok());
+        let mut p = params();
+        p.tun_name = "x; reboot".into();
+        assert!(validate(&p).is_err());
+        let mut p = params();
+        p.relay_socks = "8.8.8.8:1080".into();
+        assert!(validate(&p).is_err(), "relay must be loopback");
+        let mut p = params();
+        p.bypass_cidrs.push("1.2.3.4/8; id".into());
+        assert!(validate(&p).is_err());
+        let mut p = params();
+        p.mtu = 99999;
+        assert!(validate(&p).is_err());
+        let mut p = params();
+        p.mark = 0;
+        assert!(validate(&p).is_err());
+    }
+
+    #[test]
+    fn client_supplied_binary_path_is_never_used() {
+        // hev is located by find_trusted_binary only; the field exists for logging compatibility
+        assert!(find_trusted_binary("definitely-not-installed").is_none());
+    }
+
+    #[test]
+    fn hev_config_is_mtu_1280_udp_and_named() {
+        let c = hev_config(&params(), "127.0.0.1:18181".parse().unwrap());
+        assert!(
+            c.contains("name: sepehr0")
+                && c.contains("mtu: 1280")
+                && c.contains("udp: 'udp'")
+                && c.contains("port: 18181")
+        );
+    }
+
+    #[test]
+    fn route_batch_has_fwmark_rule_and_is_symmetric() {
+        let up = route_batch(&params(), true);
+        let down = route_batch(&params(), false);
+        assert!(up.contains("rule add priority 100 fwmark 0xff lookup main"));
+        assert!(up.contains("rule add priority 120 lookup 7777"));
+        assert!(up.contains("uidrange 1000-1000"));
+        assert_eq!(up.lines().count(), down.lines().count());
+        assert!(down.lines().all(|l| l.starts_with("rule del")));
+        // bypass rules must sort before the mark rule so LAN/Iran stay direct
+    }
+
+    #[test]
+    fn nft_rules_cover_ipv6_quic_dns_and_killswitch() {
+        let m = nft_main(&params());
+        assert!(
+            m.contains("nfproto ipv6")
+                && m.contains("udp dport 443 reject")
+                && m.contains("udp dport 53 reject")
+        );
+        let mut p = params();
+        p.chain = false;
+        assert!(
+            !nft_main(&p).contains("dport 443"),
+            "QUIC is only rejected in chain mode"
+        );
+        let k = nft_killswitch(&params());
+        assert!(
+            k.contains("meta mark 0xff accept")
+                && k.trim_end().ends_with('}')
+                && k.contains("drop")
+        );
+        assert!(k.contains("meta skuid { 1000 } accept"));
+        assert!(nft_block_udp(1000).contains("19302-19309"));
+    }
+}

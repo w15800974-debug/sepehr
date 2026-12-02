@@ -1,0 +1,20 @@
+[Unit]
+Description=Sepehr network helper (TUN, routes, DNS, nftables)
+Documentation=https://github.com/w15800974-debug/sepehr
+Requires=sepehr-helper.socket
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/sepehr/sepehr-helper serve
+ExecStopPost=-/usr/libexec/sepehr/sepehr-helper cleanup
+# Only what a TUN/route/DNS/firewall helper needs (CAP_SETFCAP is for granting Aether --mark).
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_SETFCAP
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_SETFCAP
+NoNewPrivileges=yes
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+Restart=on-failure

@@ -1,0 +1,200 @@
+//! Orphan-process protection.
+//!
+//! * every child dies with us: `PR_SET_PDEATHSIG(SIGKILL)` + its own process group
+//! * `kill_group` takes the whole tree down
+//! * `reclaim_port` finds a stale listener of ours from a previous crash by
+//!   walking `/proc/net/tcp*` → socket inode → `/proc/<pid>/fd` → `/proc/<pid>/exe`
+//!   and only kills it when the executable name is one we own.
+use std::path::Path;
+
+/// Configure a tokio command so the child cannot outlive us.
+pub fn configure(cmd: &mut tokio::process::Command) {
+    cmd.kill_on_drop(true);
+    // SAFETY: only async-signal-safe libc calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0,
+                0,
+                0,
+            );
+            // the parent may already be gone between fork and prctl
+            if libc::getppid() == 1 {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Same for `std::process::Command` (used by the helper).
+pub fn configure_std(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: see above.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0,
+                0,
+                0,
+            );
+            Ok(())
+        });
+    }
+}
+
+pub fn kill_group(pid: u32) {
+    if pid > 1 {
+        // SAFETY: plain signal delivery to a process group we created.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+}
+
+pub fn terminate_group(pid: u32) {
+    if pid > 1 {
+        // SAFETY: as above.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGTERM);
+        }
+    }
+}
+
+/// Socket inodes LISTENing on `port` in a `/proc/net/tcp`-formatted text.
+pub fn parse_proc_net_tcp(text: &str, port: u16) -> Vec<u64> {
+    let mut out = vec![];
+    for line in text.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 10 {
+            continue;
+        }
+        // f[1] = local_address "0100007F:0717", f[3] = st (0A = LISTEN), f[9] = inode
+        let Some((_, p)) = f[1].rsplit_once(':') else {
+            continue;
+        };
+        if u16::from_str_radix(p, 16).ok() != Some(port) || f[3] != "0A" {
+            continue;
+        }
+        if let Ok(i) = f[9].parse::<u64>() {
+            if i != 0 {
+                out.push(i);
+            }
+        }
+    }
+    out
+}
+
+pub fn listener_inodes(port: u16) -> Vec<u64> {
+    let mut v = vec![];
+    for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(t) = std::fs::read_to_string(f) {
+            v.extend(parse_proc_net_tcp(&t, port));
+        }
+    }
+    v
+}
+
+fn pids_with_inode(inode: u64) -> Vec<u32> {
+    let needle = format!("socket:[{inode}]");
+    let mut pids = vec![];
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    for e in rd.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(fds) = std::fs::read_dir(e.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(l) = std::fs::read_link(fd.path()) {
+                if l.to_string_lossy() == needle {
+                    pids.push(pid);
+                    break;
+                }
+            }
+        }
+    }
+    pids
+}
+
+/// File name of `/proc/<pid>/exe` (None if unreadable).
+pub fn exe_name(pid: u32) -> Option<String> {
+    let p = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let s = p
+        .to_string_lossy()
+        .trim_end_matches(" (deleted)")
+        .to_string();
+    Path::new(&s)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+}
+
+/// Kill stale listeners of ours on `port`. Foreign programs are never touched.
+/// Returns the pids that were killed.
+pub fn reclaim_port(port: u16, owned_exes: &[&str]) -> Vec<u32> {
+    let mut killed = vec![];
+    for inode in listener_inodes(port) {
+        for pid in pids_with_inode(inode) {
+            if pid == std::process::id() {
+                continue;
+            }
+            if exe_name(pid)
+                .map(|n| owned_exes.contains(&n.as_str()))
+                .unwrap_or(false)
+            {
+                kill_group(pid);
+                killed.push(pid);
+            }
+        }
+    }
+    if !killed.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    killed
+}
+
+/// Is the port free to bind right now?
+pub fn port_is_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:0723 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 424242 1 0000000000000000 100 0 0 10 0\n   1: 0100007F:1F90 0100007F:D000 01 00000000:00000000 00:00000000 00000000  1000        0 555 1 0000000000000000 100 0 0 10 0\n";
+
+    #[test]
+    fn parses_listening_socket_only() {
+        assert_eq!(parse_proc_net_tcp(SAMPLE, 0x0723), vec![424242]);
+        assert!(
+            parse_proc_net_tcp(SAMPLE, 0x1F90).is_empty(),
+            "ESTABLISHED is not LISTEN"
+        );
+        assert!(parse_proc_net_tcp(SAMPLE, 9).is_empty());
+    }
+
+    #[test]
+    fn own_exe_name_resolves() {
+        assert!(exe_name(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn reclaim_never_kills_foreign_or_self() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        // we are the listener, and our exe name is not in the allow-list
+        assert!(reclaim_port(port, &["aether"]).is_empty());
+        assert!(!port_is_free(port));
+    }
+}

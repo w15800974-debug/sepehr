@@ -1,0 +1,214 @@
+//! Protocol and client for `sepehr-helper`, the small privileged daemon.
+//!
+//! The GUI/CLI never run as root. All they do is send one JSON line per
+//! request over a Unix socket. The connection itself is a **lease**: when it
+//! closes (clean exit *or* crash) the helper tears the TUN, routes, DNS and
+//! firewall rules down again.
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+pub const HELPER_SOCKET: &str = "/run/sepehr/helper.sock";
+pub const HELPER_BIN: &str = "sepehr-helper";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UpParams {
+    /// SOCKS5 endpoint the TUN relay talks to (the shim in chain mode, Aether otherwise).
+    pub relay_socks: String,
+    pub mark: u32,
+    pub mtu: u32,
+    pub tun_name: String,
+    pub dns_virtual: String,
+    /// Chain mode: reject IPv6 and UDP/443 (QUIC) inside the TUN.
+    pub chain: bool,
+    pub kill_switch: bool,
+    /// Destinations that skip the tunnel (Iran CIDRs, LAN, user split rules).
+    pub bypass_cidrs: Vec<String>,
+    /// Users whose traffic skips the tunnel (split tunnelling).
+    pub bypass_uids: Vec<u32>,
+    pub hev_bin: Option<String>,
+    /// IPs of the physical carrier that must never be routed into the TUN (optional).
+    pub keep_direct: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Request {
+    Ping,
+    Up(UpParams),
+    Down,
+    Status,
+    BlockUdp {
+        uid: u32,
+    },
+    UnblockUdp,
+    /// `setcap cap_net_admin+ep` on a user-owned copy of the Aether binary (for `--mark`).
+    GrantMarkCap {
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Response {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
+}
+
+impl Response {
+    pub fn ok() -> Self {
+        Self {
+            ok: true,
+            ..Default::default()
+        }
+    }
+    pub fn data(v: serde_json::Value) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            data: Some(v),
+        }
+    }
+    pub fn err(e: impl ToString) -> Self {
+        Self {
+            ok: false,
+            error: Some(e.to_string()),
+            data: None,
+        }
+    }
+}
+
+pub struct Client {
+    r: BufReader<tokio::net::unix::OwnedReadHalf>,
+    w: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl Client {
+    pub async fn connect_to(path: &Path) -> Result<Client> {
+        let s = UnixStream::connect(path).await?;
+        let (r, w) = s.into_split();
+        Ok(Client {
+            r: BufReader::new(r),
+            w,
+        })
+    }
+
+    /// Connect to a running helper (systemd socket activation or an earlier
+    /// pkexec launch); otherwise ask Polkit to start one for this user.
+    pub async fn connect_or_launch() -> Result<Client> {
+        let sock = Path::new(HELPER_SOCKET);
+        if let Ok(c) = Self::connect_to(sock).await {
+            return Ok(c);
+        }
+        // Polkit only authorises the installed, root-owned path - never a copy inside an AppImage
+        let system = [
+            "/usr/libexec/sepehr",
+            "/usr/lib/sepehr",
+            "/usr/local/libexec/sepehr",
+            "/opt/sepehr",
+        ]
+        .iter()
+        .map(|d| Path::new(d).join(HELPER_BIN))
+        .find(|p| p.is_file());
+        let bin = system.or_else(|| crate::paths::find_binary(HELPER_BIN)).ok_or_else(|| {
+            anyhow!("sepehr-helper is not installed (run install.sh or install the .deb/.rpm; TUN mode needs it)")
+        })?;
+        let bin = std::fs::canonicalize(&bin).unwrap_or(bin);
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        crate::log::info("helper", "starting sepehr-helper through pkexec");
+        let mut cmd = tokio::process::Command::new("pkexec");
+        cmd.arg(&bin)
+            .arg("serve")
+            .arg("--once")
+            .arg("--allow-uid")
+            .arg(uid.to_string());
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| anyhow!("pkexec is not available: {e}"))?;
+        for _ in 0..240 {
+            if let Ok(c) = Self::connect_to(sock).await {
+                return Ok(c);
+            }
+            if let Ok(Some(st)) = child.try_wait() {
+                if !st.success() {
+                    return Err(anyhow!(
+                        "authorization was refused or the helper failed ({st})"
+                    ));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        Err(anyhow!("timed out waiting for sepehr-helper"))
+    }
+
+    pub async fn request(&mut self, req: &Request) -> Result<Response> {
+        let mut line = serde_json::to_vec(req)?;
+        line.push(b'\n');
+        self.w.write_all(&line).await?;
+        let mut resp = String::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            self.r.read_line(&mut resp),
+        )
+        .await
+        .map_err(|_| anyhow!("helper did not answer"))??;
+        if n == 0 {
+            return Err(anyhow!("helper closed the connection"));
+        }
+        Ok(serde_json::from_str(&resp)?)
+    }
+
+    pub async fn call(&mut self, req: &Request) -> Result<Option<serde_json::Value>> {
+        let r = self.request(req).await?;
+        if r.ok {
+            Ok(r.data)
+        } else {
+            Err(anyhow!(r.error.unwrap_or_else(|| "helper error".into())))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_use_snake_case_tags() {
+        let j = serde_json::to_string(&Request::BlockUdp { uid: 1000 }).unwrap();
+        assert_eq!(j, r#"{"cmd":"block_udp","uid":1000}"#);
+        let back: Request = serde_json::from_str(r#"{"cmd":"down"}"#).unwrap();
+        assert_eq!(back, Request::Down);
+    }
+
+    #[tokio::test]
+    async fn client_talks_json_lines() {
+        let dir = std::env::temp_dir().join(format!("sepehr-ipc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("h.sock");
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r);
+            let mut line = String::new();
+            r.read_line(&mut line).await.unwrap();
+            let req: Request = serde_json::from_str(&line).unwrap();
+            assert_eq!(req, Request::Ping);
+            w.write_all(b"{\"ok\":true,\"data\":{\"pong\":1}}\n")
+                .await
+                .unwrap();
+        });
+        let mut c = Client::connect_to(&sock).await.unwrap();
+        let d = c.call(&Request::Ping).await.unwrap().unwrap();
+        assert_eq!(d["pong"], 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+}

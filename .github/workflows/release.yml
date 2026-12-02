@@ -1,0 +1,64 @@
+name: release
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake clang git curl \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev \
+            rpm dpkg-dev fakeroot file python3 libfuse2t64 desktop-file-utils
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+      - uses: Swatinem/rust-cache@v2
+      - name: Test (the release is only cut from green code)
+        run: cargo test --workspace --locked
+      - name: Build Aether, Psiphon and hev-socks5-tunnel from source
+        run: scripts/build-engines.sh
+      - name: Build sepehr, sepehr-helper and the desktop app
+        run: |
+          cargo build --release --locked -p sepehr-cli -p sepehr-helper
+          cargo build --release --locked -p sepehr-desktop --features custom-protocol
+          mkdir -p dist-in
+          for b in sepehr sepehr-helper sepehr-desktop; do install -m755 "target/release/$b" "dist-in/$b"; done
+      - name: Package (.tar.gz, .deb, .rpm, .AppImage, checksums, notices)
+        run: scripts/package.sh "${GITHUB_REF_NAME:-v0.0.0-dev}"
+      - name: Smoke test the packages
+        run: |
+          dpkg-deb -I dist/*.deb | head -20
+          dpkg-deb -c dist/*.deb | grep -E "libexec/sepehr/(aether|psiphon-tunnel-core|hev-socks5-tunnel|sepehr-helper)"
+          rpm -qpl dist/*.rpm | grep -E "libexec/sepehr"
+          tar -tzf dist/*.tar.gz | grep -E "install.sh|uninstall.sh"
+          ./dist-in/sepehr version
+          ./dist-in/aether help | head -3
+          ./dist-in/hev-socks5-tunnel --help 2>&1 | head -3 || true
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: |
+            dist/*.AppImage
+            dist/*.deb
+            dist/*.rpm
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+            dist/THIRD_PARTY_NOTICES.md
+          generate_release_notes: true
+      - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          name: sepehr-linux-x86_64
+          path: dist/*

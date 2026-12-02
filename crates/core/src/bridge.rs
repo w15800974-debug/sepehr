@@ -1,0 +1,639 @@
+//! The local bridge: one port that speaks **both** HTTP (CONNECT / absolute-form)
+//! and SOCKS5 (first byte `0x05` selects SOCKS), in front of the chain.
+//!
+//! * smart routes: ad block + Iran bypass decided here, before Psiphon sees anything
+//! * optional LAN sharing with username/password (never open without a password)
+//! * counts bytes for the live status card and feeds the adaptive uplink limiter
+//! * reports SOCKS5 reply codes of stage 2 to [`psiphon::Health`]
+//! * SOCKS5 UDP ASSOCIATE is served by [`tunshim`] when TUN mode asks for it
+use crate::psiphon::Health;
+use crate::routes::{RouteIndex, Verdict};
+use crate::socks::{self, SocksError, Target};
+use crate::tunshim::{self, Shim};
+use crate::uplink::Uplink;
+use base64::Engine as _;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Debug, Default)]
+pub struct Stats {
+    pub rx: AtomicU64,
+    pub tx: AtomicU64,
+    pub conns: AtomicU64,
+    pub active: AtomicU64,
+    pub blocked: AtomicU64,
+    pub direct: AtomicU64,
+}
+
+pub struct BridgeConfig {
+    pub listen: SocketAddr,
+    /// Where proxied traffic goes (stage 2 in chain mode, stage 1 otherwise).
+    pub egress: Arc<RwLock<SocketAddr>>,
+    pub routes: Arc<RouteIndex>,
+    /// Required (user, password) — mandatory when `listen` is not loopback.
+    pub auth: Option<(String, String)>,
+    pub shim: Option<Arc<Shim>>,
+    pub uplink: Arc<Uplink>,
+    pub stats: Arc<Stats>,
+    pub health: Option<Arc<Health>>,
+}
+
+pub struct BridgeHandle {
+    pub addr: SocketAddr,
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+impl BridgeHandle {
+    pub fn stop(&self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+impl Drop for BridgeHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct Ctx {
+    cfg: BridgeConfig,
+}
+
+/// Bind and serve. Refuses a non-loopback listener without a password.
+pub async fn start(cfg: BridgeConfig) -> anyhow::Result<BridgeHandle> {
+    if !cfg.listen.ip().is_loopback() && cfg.auth.is_none() {
+        anyhow::bail!(
+            "refusing to share the bridge on {} without a password",
+            cfg.listen
+        );
+    }
+    let listener = TcpListener::bind(cfg.listen).await?;
+    let addr = listener.local_addr()?;
+    let (tx, mut rx) = tokio::sync::watch::channel(false);
+    let ctx = Arc::new(Ctx { cfg });
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = rx.changed() => return,
+                r = listener.accept() => {
+                    let Ok((s, peer)) = r else { continue };
+                    s.set_nodelay(true).ok();
+                    let ctx = ctx.clone();
+                    tokio::spawn(async move { handle(ctx, s, peer).await; });
+                }
+            }
+        }
+    });
+    Ok(BridgeHandle { addr, stop: tx })
+}
+
+fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            v.is_private() || v.is_loopback() || v.is_link_local() || v.is_unspecified()
+        }
+        IpAddr::V6(v) => {
+            v.is_loopback() || v.is_unspecified() || (v.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+async fn handle(ctx: Arc<Ctx>, s: TcpStream, peer: SocketAddr) {
+    ctx.cfg.stats.conns.fetch_add(1, Ordering::Relaxed);
+    ctx.cfg.stats.active.fetch_add(1, Ordering::Relaxed);
+    let mut first = [0u8; 1];
+    let r = match tokio::time::timeout(Duration::from_secs(10), s.peek(&mut first)).await {
+        Ok(Ok(1)) => {
+            if first[0] == 0x05 {
+                socks5(&ctx, s, peer).await
+            } else {
+                http(&ctx, s, peer).await
+            }
+        }
+        _ => Ok(()),
+    };
+    let _ = r;
+    ctx.cfg.stats.active.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Decide and connect. Err(rep) is a SOCKS5 reply code.
+async fn open(ctx: &Ctx, target: &Target, from_lan: bool) -> Result<TcpStream, u8> {
+    let routes = &ctx.cfg.routes;
+    let mut verdict = match target {
+        Target::Domain(d, _) => routes.judge_host(d),
+        Target::Ip(a) => routes.judge_ip(a.ip()),
+    };
+    // Private destinations connect directly, but never on behalf of LAN guests (SSRF).
+    if let Target::Ip(a) = target {
+        if is_private(a.ip()) {
+            if from_lan {
+                return Err(0x02);
+            }
+            verdict = Verdict::Direct;
+        }
+    }
+    match verdict {
+        Verdict::Block => {
+            ctx.cfg.stats.blocked.fetch_add(1, Ordering::Relaxed);
+            Err(0x02)
+        }
+        Verdict::Direct => {
+            ctx.cfg.stats.direct.fetch_add(1, Ordering::Relaxed);
+            let addr = match target {
+                Target::Ip(a) => *a,
+                Target::Domain(d, p) => {
+                    let mut it = tokio::net::lookup_host((d.as_str(), *p))
+                        .await
+                        .map_err(|_| 0x04u8)?;
+                    it.find(|a| a.is_ipv4()).ok_or(0x04u8)?
+                }
+            };
+            match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr)).await {
+                Ok(Ok(s)) => Ok(s),
+                Ok(Err(_)) => Err(0x05),
+                Err(_) => Err(0x06),
+            }
+        }
+        Verdict::Proxy => {
+            let egress = *ctx.cfg.egress.read().unwrap_or_else(|e| e.into_inner());
+            match socks::connect_via(egress, target, Duration::from_secs(25)).await {
+                Ok(s) => {
+                    if let Some(h) = &ctx.cfg.health {
+                        h.on_ok();
+                    }
+                    Ok(s)
+                }
+                Err(SocksError::Rep(r)) => {
+                    if let Some(h) = &ctx.cfg.health {
+                        h.on_reply(r);
+                    }
+                    Err(r)
+                }
+                Err(SocksError::Timeout) => Err(0x06),
+                Err(_) => Err(0x01),
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------- piping --
+
+async fn copy_dir<R, W>(mut r: R, mut w: W, ctx: &Ctx, upload: bool)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = match r.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if upload {
+            ctx.cfg.stats.tx.fetch_add(n as u64, Ordering::Relaxed);
+            ctx.cfg.uplink.account(n);
+            let d = ctx.cfg.uplink.delay_for(n);
+            if !d.is_zero() {
+                tokio::time::sleep(d).await;
+            }
+        } else {
+            ctx.cfg.stats.rx.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        if w.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+    }
+    let _ = w.shutdown().await;
+}
+
+async fn pipe(ctx: &Ctx, client: TcpStream, upstream: TcpStream) {
+    let (cr, cw) = client.into_split();
+    let (ur, uw) = upstream.into_split();
+    tokio::join!(copy_dir(cr, uw, ctx, true), copy_dir(ur, cw, ctx, false));
+}
+
+// ----------------------------------------------------------------- socks5 --
+
+async fn socks5(ctx: &Ctx, mut s: TcpStream, peer: SocketAddr) -> std::io::Result<()> {
+    let from_lan = !peer.ip().is_loopback();
+    let ver = s.read_u8().await?;
+    let n = s.read_u8().await? as usize;
+    let mut methods = vec![0u8; n];
+    s.read_exact(&mut methods).await?;
+    if ver != 5 {
+        return Ok(());
+    }
+    match &ctx.cfg.auth {
+        Some((user, pass)) => {
+            if !methods.contains(&0x02) {
+                s.write_all(&[5, 0xff]).await?;
+                return Ok(());
+            }
+            s.write_all(&[5, 0x02]).await?;
+            let _v = s.read_u8().await?;
+            let ul = s.read_u8().await? as usize;
+            let mut u = vec![0u8; ul];
+            s.read_exact(&mut u).await?;
+            let pl = s.read_u8().await? as usize;
+            let mut p = vec![0u8; pl];
+            s.read_exact(&mut p).await?;
+            if u != user.as_bytes() || !ct_eq(&p, pass.as_bytes()) {
+                s.write_all(&[1, 1]).await?;
+                return Ok(());
+            }
+            s.write_all(&[1, 0]).await?;
+        }
+        None => {
+            if !methods.contains(&0x00) {
+                s.write_all(&[5, 0xff]).await?;
+                return Ok(());
+            }
+            s.write_all(&[5, 0x00]).await?;
+        }
+    }
+    let mut h = [0u8; 3];
+    s.read_exact(&mut h).await?;
+    let target = match socks::read_target(&mut s).await {
+        Ok(t) => t,
+        Err(_) => {
+            s.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            return Ok(());
+        }
+    };
+    match h[1] {
+        0x01 => match open(ctx, &target, from_lan).await {
+            Ok(up) => {
+                s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+                pipe(ctx, s, up).await;
+            }
+            Err(rep) => {
+                s.write_all(&[5, rep, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            }
+        },
+        0x03 => match (&ctx.cfg.shim, from_lan) {
+            (Some(shim), false) => tunshim::serve_udp_associate(s, shim.clone()).await,
+            _ => {
+                s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            }
+        },
+        _ => {
+            s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Constant-time comparison for passwords.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+// ------------------------------------------------------------------- http --
+
+async fn read_head(s: &mut TcpStream) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(15), s.read(&mut tmp))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "head"))??;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(i) = find(&buf, b"\r\n\r\n") {
+            let rest = buf.split_off(i + 4);
+            return Ok((buf, rest));
+        }
+        if buf.len() > 32 * 1024 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    }
+}
+
+fn find(h: &[u8], n: &[u8]) -> Option<usize> {
+    h.windows(n.len()).position(|w| w == n)
+}
+
+fn split_host_port(hp: &str, default: u16) -> Option<(String, u16)> {
+    if let Some(rest) = hp.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']')?;
+        let p = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(default);
+        return Some((h.to_string(), p));
+    }
+    match hp.rsplit_once(':') {
+        Some((h, p)) => Some((h.to_string(), p.parse().ok()?)),
+        None => Some((hp.to_string(), default)),
+    }
+}
+
+fn target_of(host: String, port: u16) -> Target {
+    match host.parse::<IpAddr>() {
+        Ok(ip) => Target::Ip(SocketAddr::new(ip, port)),
+        Err(_) => Target::Domain(host, port),
+    }
+}
+
+async fn http(ctx: &Ctx, mut s: TcpStream, peer: SocketAddr) -> std::io::Result<()> {
+    let from_lan = !peer.ip().is_loopback();
+    let (head, rest) = read_head(&mut s).await?;
+    let text = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = text.split("\r\n");
+    let req = lines.next().unwrap_or("");
+    let mut parts = req.split_whitespace();
+    let (method, uri, version) = (
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or("HTTP/1.1"),
+    );
+    let headers: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
+
+    if let Some((user, pass)) = &ctx.cfg.auth {
+        let ok = headers
+            .iter()
+            .find_map(|h| {
+                let (k, v) = h.split_once(':')?;
+                k.eq_ignore_ascii_case("proxy-authorization")
+                    .then(|| v.trim().to_string())
+            })
+            .and_then(|v| v.strip_prefix("Basic ").map(|b| b.trim().to_string()))
+            .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+            .map(|d| ct_eq(&d, format!("{user}:{pass}").as_bytes()))
+            .unwrap_or(false);
+        if !ok {
+            s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"sepehr\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+            return Ok(());
+        }
+    }
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let Some((host, port)) = split_host_port(uri, 443) else {
+            s.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            return Ok(());
+        };
+        match open(ctx, &target_of(host, port), from_lan).await {
+            Ok(mut up) => {
+                s.write_all(format!("{version} 200 Connection Established\r\n\r\n").as_bytes())
+                    .await?;
+                if !rest.is_empty() {
+                    up.write_all(&rest).await?;
+                }
+                pipe(ctx, s, up).await;
+            }
+            Err(rep) => {
+                let code = if rep == 0x02 {
+                    "403 Forbidden"
+                } else {
+                    "502 Bad Gateway"
+                };
+                s.write_all(
+                    format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await?;
+            }
+        }
+        return Ok(());
+    }
+
+    // plain HTTP, absolute-form
+    let Some(after) = uri.strip_prefix("http://") else {
+        s.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        return Ok(());
+    };
+    let (hostport, path) = match after.find('/') {
+        Some(i) => (&after[..i], &after[i..]),
+        None => (after, "/"),
+    };
+    let Some((host, port)) = split_host_port(hostport, 80) else {
+        s.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        return Ok(());
+    };
+    match open(ctx, &target_of(host, port), from_lan).await {
+        Ok(mut up) => {
+            let mut out = format!("{method} {path} {version}\r\n");
+            for h in headers {
+                let k = h.split(':').next().unwrap_or("").to_ascii_lowercase();
+                if matches!(
+                    k.as_str(),
+                    "proxy-connection" | "proxy-authorization" | "connection"
+                ) {
+                    continue;
+                }
+                out.push_str(h);
+                out.push_str("\r\n");
+            }
+            out.push_str("Connection: close\r\n\r\n");
+            up.write_all(out.as_bytes()).await?;
+            if !rest.is_empty() {
+                up.write_all(&rest).await?;
+            }
+            pipe(ctx, s, up).await;
+        }
+        Err(rep) => {
+            let code = if rep == 0x02 {
+                "403 Forbidden"
+            } else {
+                "502 Bad Gateway"
+            };
+            s.write_all(
+                format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fake stage-2: SOCKS5 server that answers CONNECT with `rep`, and on
+    /// success echoes bytes back.
+    async fn fake_egress(rep: u8) -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut g = [0u8; 3];
+                    if s.read_exact(&mut g).await.is_err() {
+                        return;
+                    }
+                    s.write_all(&[5, 0]).await.ok();
+                    let mut h = [0u8; 3];
+                    s.read_exact(&mut h).await.ok();
+                    let _ = socks::read_target(&mut s).await;
+                    s.write_all(&[5, rep, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok();
+                    if rep == 0 {
+                        let mut b = [0u8; 1024];
+                        while let Ok(n) = s.read(&mut b).await {
+                            if n == 0 || s.write_all(&b[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    async fn bridge(
+        egress: SocketAddr,
+        auth: Option<(String, String)>,
+        health: Option<Arc<Health>>,
+    ) -> BridgeHandle {
+        start(BridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            egress: Arc::new(RwLock::new(egress)),
+            routes: Arc::new(RouteIndex::load(false, false)),
+            auth,
+            shim: None,
+            uplink: Uplink::new(),
+            stats: Arc::new(Stats::default()),
+            health,
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn socks5_and_http_connect_share_one_port() {
+        let eg = fake_egress(0).await;
+        let b = bridge(eg, None, None).await;
+        // SOCKS5
+        let mut s = socks::connect_via(
+            b.addr,
+            &Target::Domain("example.com".into(), 80),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        s.write_all(b"ping").await.unwrap();
+        let mut r = [0u8; 4];
+        s.read_exact(&mut r).await.unwrap();
+        assert_eq!(&r, b"ping");
+        // HTTP CONNECT
+        let mut h = TcpStream::connect(b.addr).await.unwrap();
+        h.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 39];
+        h.read_exact(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200"));
+        h.write_all(b"xyz").await.unwrap();
+        let mut r = [0u8; 3];
+        h.read_exact(&mut r).await.unwrap();
+        assert_eq!(&r, b"xyz");
+    }
+
+    #[tokio::test]
+    async fn rep_0x02_from_stage2_is_reported_to_health() {
+        let eg = fake_egress(2).await;
+        let health = Arc::new(Health::new(2, Duration::from_secs(10)));
+        let b = bridge(eg, None, Some(health.clone())).await;
+        for _ in 0..2 {
+            let r = socks::connect_via(
+                b.addr,
+                &Target::Domain("example.com".into(), 80),
+                Duration::from_secs(3),
+            )
+            .await;
+            assert!(matches!(r, Err(SocksError::Rep(2))));
+        }
+        assert!(health.should_rotate());
+    }
+
+    #[tokio::test]
+    async fn ads_are_refused_locally() {
+        let eg = fake_egress(0).await;
+        let mut routes = RouteIndex::load(false, true);
+        routes.ads = crate::routes::DomainSet::parse("ads.example\n");
+        let b = start(BridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            egress: Arc::new(RwLock::new(eg)),
+            routes: Arc::new(routes),
+            auth: None,
+            shim: None,
+            uplink: Uplink::new(),
+            stats: Arc::new(Stats::default()),
+            health: None,
+        })
+        .await
+        .unwrap();
+        let r = socks::connect_via(
+            b.addr,
+            &Target::Domain("x.ads.example".into(), 80),
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(matches!(r, Err(SocksError::Rep(2))));
+    }
+
+    #[tokio::test]
+    async fn lan_listener_requires_password() {
+        let eg = fake_egress(0).await;
+        let r = start(BridgeConfig {
+            listen: "0.0.0.0:0".parse().unwrap(),
+            egress: Arc::new(RwLock::new(eg)),
+            routes: Arc::new(RouteIndex::default()),
+            auth: None,
+            shim: None,
+            uplink: Uplink::new(),
+            stats: Arc::new(Stats::default()),
+            health: None,
+        })
+        .await;
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn http_proxy_auth_is_enforced() {
+        let eg = fake_egress(0).await;
+        let b = bridge(eg, Some(("u".into(), "p".into())), None).await;
+        let mut h = TcpStream::connect(b.addr).await.unwrap();
+        h.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 64];
+        let n = h.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 407"));
+        let mut h = TcpStream::connect(b.addr).await.unwrap();
+        let tok = base64::engine::general_purpose::STANDARD.encode("u:p");
+        h.write_all(
+            format!("CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {tok}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let n = h.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn host_port_split() {
+        assert_eq!(
+            split_host_port("a.com:8080", 80),
+            Some(("a.com".into(), 8080))
+        );
+        assert_eq!(split_host_port("a.com", 80), Some(("a.com".into(), 80)));
+        assert_eq!(split_host_port("[::1]:99", 80), Some(("::1".into(), 99)));
+    }
+}
