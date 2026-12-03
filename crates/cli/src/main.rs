@@ -17,6 +17,10 @@ USAGE:
   sepehr connect [OPTIONS]     bring the tunnel up (foreground; Ctrl-C disconnects)
   sepehr status [--json]       show the live state of the running session
   sepehr disconnect            stop the running session and restore all settings
+  sepehr mode aether|chain     switch a running session LIVE (Aether is never dropped)
+  sepehr rotate                new Psiphon server / IP (Aether + Psiphon only, Aether stays up)
+  sepehr update [--install]    check GitHub Releases; --install downloads, verifies SHA-256, installs
+  sepehr reset-memory [--warp] wipe the smart memory (memory.json); --warp also resets the WARP identity
   sepehr regions [FILTER]      list the 56 Psiphon exit choices (Automatic + 55 countries)
   sepehr diagnose              run the built-in troubleshooting checks
   sepehr logs [N]              last N sanitised log lines of the running session
@@ -42,6 +46,9 @@ CONNECT OPTIONS:
   --ech [auto|BASE64]          enable Encrypted Client Hello (manual choice only)
   --split-uid N                (TUN) let this uid bypass the tunnel (repeatable)
   --split-cidr CIDR            (TUN) let this destination bypass the tunnel (repeatable)
+  --direct-domain DOMAIN       always connect to this domain (and subdomains) directly (repeatable)
+  --block-domain DOMAIN        always refuse this domain (and subdomains) (repeatable)
+  --dns IPV4                   (TUN) resolver for the virtual DNS, e.g. 1.1.1.1 (repeatable, max 4)
   --no-race                    try tactics one by one instead of the parallel race
   --no-reconnect               do not reconnect automatically
   --detach                     run in the background and return once connected
@@ -71,6 +78,10 @@ async fn real_main() -> Result<i32> {
         "connect" => connect(rest).await,
         "status" => status(rest.iter().any(|a| a == "--json")).await,
         "disconnect" => disconnect().await,
+        "mode" => mode_cmd(rest.first().map(|s| s.as_str())).await,
+        "rotate" => rotate_cmd().await,
+        "update" => update_cmd(rest.iter().any(|a| a == "--install")).await,
+        "reset-memory" => reset_memory_cmd(rest.iter().any(|a| a == "--warp")).await,
         "regions" => {
             regions_cmd(rest.first().map(|s| s.as_str()));
             Ok(0)
@@ -218,6 +229,9 @@ fn parse_connect(args: &[String]) -> Result<(Settings, bool, bool)> {
                     .map_err(|_| anyhow!("bad uid"))?,
             ),
             "--split-cidr" => s.split_bypass_cidrs.push(val(&mut i, "--split-cidr")?),
+            "--direct-domain" => s.split_direct_domains.push(val(&mut i, "--direct-domain")?),
+            "--block-domain" => s.split_block_domains.push(val(&mut i, "--block-domain")?),
+            "--dns" => s.dns_servers.push(val(&mut i, "--dns")?),
             "--no-race" => s.race = false,
             "--no-reconnect" => s.auto_reconnect = false,
             "--detach" => detach = true,
@@ -272,7 +286,12 @@ async fn connect(args: &[String]) -> Result<i32> {
         );
     }
     let session = Session::start(settings.clone());
-    let _guard = control::serve(session.subscribe(), session.cancel_handle()).await?;
+    let _guard = control::serve(
+        session.subscribe(),
+        session.cancel_handle(),
+        session.commands(),
+    )
+    .await?;
     let mut rx = session.subscribe();
     let cancel = session.cancel_handle();
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -445,6 +464,70 @@ fn human(b: f64) -> String {
         i += 1;
     }
     format!("{v:.1} {}", U[i])
+}
+
+async fn mode_cmd(m: Option<&str>) -> Result<i32> {
+    let m = match m {
+        Some(m @ ("aether" | "chain")) => m,
+        _ => bail!("usage: sepehr mode aether|chain"),
+    };
+    let r = control::request(json!({"cmd": "mode", "mode": m})).await?;
+    if r["ok"] == true {
+        println!("switching to {m} (live) - watch it with `sepehr status`");
+        Ok(0)
+    } else {
+        bail!("{}", r["error"].as_str().unwrap_or("the session refused"))
+    }
+}
+
+async fn rotate_cmd() -> Result<i32> {
+    let r = control::request(json!({"cmd": "rotate"})).await?;
+    if r["ok"] == true {
+        println!("rotating Psiphon (Aether stays up)");
+        Ok(0)
+    } else {
+        bail!("{}", r["error"].as_str().unwrap_or("the session refused"))
+    }
+}
+
+async fn update_cmd(install: bool) -> Result<i32> {
+    // through the live bridge when connected, so it works under filtering
+    let proxy = match control::attached_status().await {
+        Some(st) if st.phase == Phase::Connected => st.bridge.parse().ok(),
+        _ => None,
+    };
+    let info = sepehr_core::updater::check(proxy).await?;
+    println!("current {}  latest {}", info.current, info.latest);
+    if !info.newer {
+        println!("you are up to date");
+        return Ok(0);
+    }
+    println!("{}\n{}", info.html_url, info.notes);
+    if !install {
+        println!("run `sepehr update --install` to download, verify (SHA-256) and install");
+        return Ok(0);
+    }
+    println!(
+        "{}",
+        sepehr_core::updater::download_and_install(&info, proxy).await?
+    );
+    Ok(0)
+}
+
+async fn reset_memory_cmd(warp: bool) -> Result<i32> {
+    if control::is_running().await {
+        bail!("disconnect first (`sepehr disconnect`)");
+    }
+    let gone = sepehr_core::memory::reset(warp)?;
+    println!(
+        "removed: {}",
+        if gone.is_empty() {
+            "nothing".into()
+        } else {
+            gone.join(", ")
+        }
+    );
+    Ok(0)
 }
 
 async fn disconnect() -> Result<i32> {

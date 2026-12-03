@@ -23,3 +23,42 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: UI syntax and product-rule checks
+        run: |
+          node --check apps/desktop/ui/app.js
+          node --check apps/desktop/ui/i18n.js
+          node apps/desktop/ui/check.js
+
+  nftables:
+    # every ruleset the helper can generate must parse on a real Linux kernel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: nftables
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables
+          nft --version
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the helper (no GUI libraries needed)
+        run: cargo build --locked -p sepehr-helper
+      - name: nft -c -f on every generated ruleset (both modes)
+        run: |
+          set -euo pipefail
+          for flag in "" "--chain"; do
+            for name in route main main-replace killswitch block-udp; do
+              ./target/debug/sepehr-helper print-nft $flag "$name" > "/tmp/$name.nft"
+              test -s "/tmp/$name.nft"
+              echo "== nft -c: $name ${flag:-(aether-only)}"
+              sudo unshare -n nft -c -f "/tmp/$name.nft"
+            done
+          done

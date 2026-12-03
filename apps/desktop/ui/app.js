@@ -16,12 +16,65 @@
   let tab = "home";
   let logLevel = "ALL";
   let envText = "";
+  let flagCode = null; // exit country currently drawn in #s-flag
+  let lastNoticeSeq = 0;
+  let lanSig = "";
   const hist = { down: [], up: [] };
   const SPARK_N = 60;
 
   const t = (k) => (window.I18N[lang] && window.I18N[lang][k]) || k;
   const norm = (s) => String(s).toLowerCase().replace(/ي/g, "ی").replace(/ك/g, "ک").replace(/[\u200c\u200f]/g, "");
   const faName = (code) => window.FA_COUNTRIES[code] || code;
+
+  // Only touch the DOM when the value really changed (no needless relayout/repaint).
+  function setT(id, v) {
+    const e = $(id);
+    if (e.textContent !== v) e.textContent = v;
+  }
+
+  // ---- Persian status / error messages (the core speaks English) ----------
+  const MSG_FA = [
+    [/^starting$/, "در حال شروع…"],
+    [/^connecting…$/, "در حال اتصال…"],
+    [/^reconnecting…$/, "در حال اتصال مجدد…"],
+    [/^disconnecting…$/, "در حال قطع اتصال…"],
+    [/^requesting the privileged helper…$/, "درخواست دسترسی helper (ممکن است تأیید رمز لازم شود)…"],
+    [/^stage 1: Aether/, "مرحله ۱: اتر (ضد DPI)…"],
+    [/^stage 2: Psiphon \(exit (.*)\)…$/, (m) => "مرحله ۲: سایفون (خروج: " + (window.FA_COUNTRIES[m[1]] || m[1]) + ")…"],
+    [/^checking the connection with a real request/, "آزمایش اتصال با یک درخواست واقعی…"],
+    [/^bringing up the TUN interface/, "راه‌اندازی رابط TUN…"],
+    [/^network changed$/, "شبکه تغییر کرد؛ اتصال مجدد…"],
+    [/^woke from sleep$/, "سیستم از خواب بیدار شد؛ اتصال مجدد…"],
+    [/Aether stopped unexpectedly/, "اتر ناگهان متوقف شد؛ اتصال مجدد…"],
+    [/Psiphon stopped unexpectedly/, "سایفون ناگهان متوقف شد؛ اتصال مجدد…"],
+    [/Psiphon rotation failed/, "تعویض سرور سایفون ناموفق بود؛ اتصال مجدد…"],
+    [/hev-socks5-tunnel \(TUN relay\) stopped/, "رله TUN (hev-socks5-tunnel) متوقف شد؛ اتصال مجدد…"],
+    [/TUN interface was torn down/, "رابط TUN از بین رفت؛ اتصال مجدد…"],
+    [/lost sepehr-helper|sepehr-helper did not answer|sent no status/, "ارتباط با sepehr-helper قطع شد؛ اتصال مجدد…"],
+    [/cannot open the local bridge on port (\d+)/, (m) => "پورت پل " + m[1] + " در دسترس نیست؛ در تنظیمات پیشرفته پورت دیگری بدهید."],
+    [/binary '([^']+)' was not found/, (m) => "فایل «" + m[1] + "» پیدا نشد؛ بسته را دوباره نصب کنید."],
+    [/the tunnel is up but no real HTTP\(S\) response/, "تونل برقرار شد اما پاسخ واقعی از اینترنت نرسید (فیلترینگ یا قطعی شبکه)."],
+    [/authorization was refused/, "دسترسی مدیر رد شد؛ برای حالت TUN تأیید لازم است."],
+    [/timed out waiting for sepehr-helper/, "زمان انتظار برای sepehr-helper تمام شد."],
+    [/pkexec is not available/, "pkexec روی سیستم نیست؛ بستهٔ polkit را نصب کنید."],
+    [/TUN setup failed/, "راه‌اندازی TUN ناموفق بود."],
+    [/another sepehr session/, "یک نشست دیگر سپهر (CLI) در حال اجراست؛ ابتدا قطعش کنید."],
+    [/disconnect first/, "ابتدا اتصال را قطع کنید."],
+    [/live switch failed, staying on Aether only/, "سوییچ زنده ناموفق بود؛ روی «اتر خالی» ماندید."],
+    [/no Psiphon stage is running/, "مرحلهٔ سایفون در حال اجرا نیست."],
+    [/SHA-256 mismatch/, "هش SHA-256 فایل با فهرست ریلیز نمی‌خواند؛ نصب انجام نشد."],
+    [/not listed in SHA256SUMS/, "فایل در SHA256SUMS.txt نیست؛ نصب انجام نشد."],
+    [/cannot reach GitHub/, "دسترسی به GitHub ممکن نیست (اینترنت یا فیلترینگ)."],
+    [/cancelled or failed \(pkexec/, "نصب لغو شد یا ناموفق بود (pkexec)."],
+  ];
+  function msgFa(m) {
+    if (lang !== "fa" || !m) return m;
+    for (const [re, to] of MSG_FA) {
+      const x = re.exec(m);
+      if (x) return typeof to === "function" ? to(x) : to;
+    }
+    return m;
+  }
 
   // ---------------------------------------------------------------- helpers --
   function el(tag, props, ...kids) {
@@ -56,7 +109,7 @@
   let toastTimer = 0;
   function toast(msg, bad) {
     const e = $("toast");
-    e.textContent = msg;
+    e.textContent = msgFa(String(msg));
     e.className = "toast" + (bad ? " bad" : "");
     e.hidden = false;
     clearTimeout(toastTimer);
@@ -129,6 +182,166 @@
   function syncVisibility() {
     $("row-ech").hidden = !(S.ech !== null && S.ech !== undefined);
     $("row-lanpw").hidden = !S.lan_share;
+    $("lan-card").hidden = !S.lan_share;
+    if (S.lan_share) refreshLan();
+  }
+
+  // ------------------------------------------------------- region quick chip --
+  function renderChip() {
+    const c = $("chip-region");
+    c.hidden = !(S && S.mode === "chain");
+    if (c.hidden) return;
+    const code = S.region || "";
+    const name = code ? (lang === "fa" ? faName(code) : (regions.find((r) => r.code === code) || {}).name || code) : t("auto");
+    const key = code + "|" + lang;
+    if (c.dataset.k === key) return;
+    c.dataset.k = key;
+    c.replaceChildren(flagEl(code), el("span", { text: t("chip_region") + ": " + name }));
+  }
+
+  // -------------------------------------------------------------- LAN + QR --
+  function copyBtn(text) {
+    return el("button", { class: "btn small ghost", onclick: () => copyText(text) }, icon("copy", "mini"));
+  }
+  async function refreshLan() {
+    if (!S || !S.lan_share) return;
+    let info;
+    try { info = await invoke("lan_info"); } catch (_) { return; }
+    const sig = JSON.stringify(info) + lang;
+    if (sig === lanSig) return;
+    lanSig = sig;
+    const box = $("lan-box");
+    if (!info.ip) { box.replaceChildren(el("div", { class: "sub", text: t("lan_noip") })); return; }
+    const addr = info.ip + ":" + info.port;
+    const row = (k, v) => el("div", {}, el("span", { class: "sub", text: k }), el("code", { text: v }), copyBtn(v));
+    const kids = [el("div", { class: "kv" }, row(t("lan_addr"), addr), row(t("lan_user_l"), info.user), row(t("lan_pass_l"), info.password), row("URL", info.url))];
+    if (info.qr_svg) {
+      const qr = el("div", { class: "qr" });
+      const doc = new DOMParser().parseFromString(info.qr_svg, "image/svg+xml").documentElement;
+      if (doc && doc.nodeName === "svg") qr.append(document.importNode(doc, true));
+      kids.unshift(qr);
+    }
+    box.replaceChildren(...kids);
+  }
+
+  // ------------------------------------------------- split tunnelling + DNS --
+  const IPV4 = /^(\d{1,3})(\.\d{1,3}){3}(\/(\d|[12]\d|3[0-2]))?$/;
+  const DOMAIN = /^(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]*[a-z0-9])?$/i;
+  function validIp(v) {
+    return IPV4.test(v) && v.split("/")[0].split(".").every((n) => +n <= 255);
+  }
+  function renderSplit() {
+    if (!S) return;
+    const mk = (label, kind, list, key) => list.map((v) => el("span", { class: "tag" }, el("span", { text: kind + " · " + v }),
+      el("button", { title: "×", onclick: () => { S[key] = S[key].filter((x) => x !== v); persist(); renderSplit(); } }, "×")));
+    $("split-tags").replaceChildren(
+      ...mk("d", t("split_direct"), S.split_bypass_cidrs || [], "split_bypass_cidrs"),
+      ...mk("d", t("split_direct"), S.split_direct_domains || [], "split_direct_domains"),
+      ...mk("b", t("split_block"), S.split_block_domains || [], "split_block_domains"));
+  }
+  function addSplit() {
+    const v = $("split-in").value.trim().toLowerCase();
+    const kind = $("split-kind").value;
+    if (!v) return;
+    if (validIp(v)) {
+      if (kind === "block") return toast(t("split_block_ip"), true);
+      const c = v.includes("/") ? v : v + "/32";
+      if (!S.split_bypass_cidrs.includes(c)) S.split_bypass_cidrs.push(c);
+    } else if (DOMAIN.test(v) && v.includes(".")) {
+      const d = v.replace(/^\*\./, "");
+      const key = kind === "block" ? "split_block_domains" : "split_direct_domains";
+      if (!S[key].includes(d)) S[key].push(d);
+    } else {
+      return toast(t("split_bad"), true);
+    }
+    $("split-in").value = "";
+    persist();
+    renderSplit();
+  }
+  function renderDns() {
+    const cur = (S.dns_servers || []).join(",");
+    const sel = $("dns-sel");
+    const known = [...sel.options].some((o) => o.value === cur && o.value !== "custom");
+    sel.value = cur === "" ? "" : known ? cur : "custom";
+    $("dns-custom").hidden = sel.value !== "custom";
+    if (sel.value === "custom") $("dns-custom").value = cur;
+  }
+  function dnsChanged() {
+    const sel = $("dns-sel");
+    $("dns-custom").hidden = sel.value !== "custom";
+    if (sel.value === "custom") return;
+    S.dns_servers = sel.value ? sel.value.split(",") : [];
+    persist();
+  }
+  function dnsCustom() {
+    const list = $("dns-custom").value.split(/[\s,;]+/).filter(Boolean);
+    if (list.length && !list.every(validIp) || list.some((x) => x.includes("/"))) return toast(t("dns_bad"), true);
+    S.dns_servers = list.slice(0, 4);
+    persist();
+  }
+
+  // --------------------------------------------------------------- updater --
+  let updInfo = null;
+  async function checkUpdate() {
+    const btn = $("btn-upd-check"), box = $("upd-box");
+    btn.disabled = true;
+    box.hidden = false;
+    box.replaceChildren(el("span", { class: "sub", text: t("upd_checking") }));
+    try {
+      const i = await invoke("check_update");
+      updInfo = i;
+      if (!i.newer) {
+        box.replaceChildren(el("b", { text: t("upd_uptodate") + " (v" + i.current + ")" }));
+      } else {
+        const kids = [el("b", { text: t("upd_new").replace("{v}", i.latest) }), el("div", { class: "sub", text: t("upd_kind") + ": " + (i.kind || "?") })];
+        if (i.notes) kids.push(el("pre", { dir: "ltr", text: i.notes }));
+        if (i.kind !== "manual" && i.asset_url) {
+          kids.push(el("button", { class: "btn", id: "btn-upd-install", onclick: installUpdate, text: t("upd_install") }));
+        } else {
+          kids.push(el("div", { class: "sub", text: t("upd_manual") }));
+        }
+        if (i.manual_url) kids.push(" ", el("button", { class: "btn small ghost", onclick: () => copyText(i.manual_url), text: t("upd_copy_link") }));
+        box.replaceChildren(...kids);
+      }
+    } catch (e) {
+      box.replaceChildren(el("div", { class: "sub", text: msgFa(String(e)) }));
+    }
+    btn.disabled = false;
+  }
+  async function installUpdate() {
+    const b = $("btn-upd-install");
+    if (b) b.disabled = true;
+    $("upd-box").prepend(el("div", { class: "sub", text: t("upd_installing") }));
+    try {
+      await invoke("install_update");
+      toast(t("upd_installed"));
+    } catch (e) { toast(String(e), true); }
+    if (b) b.disabled = false;
+  }
+
+  // ---------------------------------------------------- smart memory reset --
+  function armed(btn, run) {
+    const label = btn.textContent;
+    let timer = 0, on = false;
+    btn.addEventListener("click", async () => {
+      if (!on) {
+        on = true;
+        btn.textContent = t("mem_confirm");
+        timer = setTimeout(() => { on = false; btn.textContent = t(btn.dataset.i18n); }, 4000);
+        return;
+      }
+      clearTimeout(timer);
+      on = false;
+      btn.textContent = t(btn.dataset.i18n);
+      await run();
+    });
+    return label;
+  }
+  async function resetMemory(warp) {
+    try {
+      const gone = await invoke("reset_memory", { warp });
+      toast(gone.length ? t("mem_done") + ": " + gone.join(", ") : t("mem_nothing"));
+    } catch (e) { toast(String(e), true); }
   }
   function setSeg(id, v) {
     document.querySelectorAll("#" + id + " button").forEach((b) => b.classList.toggle("on", b.dataset.v === v));
@@ -144,14 +357,25 @@
     $("in-lanpw").value = S.lan_password || "";
     $("in-ech").value = S.ech && S.ech !== "auto" ? S.ech : "";
     syncVisibility();
+    renderSplit();
+    renderDns();
+    renderChip();
     $("routing-hint").textContent = S.routing === "tun" ? t("hint_tun") : t("hint_proxy");
     $("region-hint").textContent = S.mode === "chain" ? t("region_hint_chain") : t("region_hint_aether");
     renderRegions();
     updateBanner();
   }
+  const SNAP_KEYS = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "lan_share", "race", "fragment", "ech", "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "dns_servers"];
   function snapshot() {
-    const keys = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "lan_share", "race", "fragment", "ech", "bridge_port"];
-    return JSON.stringify(keys.map((k) => S[k]));
+    return JSON.stringify(SNAP_KEYS.map((k) => S[k]));
+  }
+  // a live switch already applied the new mode: patch it into the running snapshot
+  function applyLiveMode(mode) {
+    if (applied) {
+      const a = JSON.parse(applied);
+      a[0] = mode;
+      applied = JSON.stringify(a);
+    }
   }
   let saveTimer = 0;
   function persist() {
@@ -161,6 +385,9 @@
       try {
         const saved = await invoke("save_settings", { settings: S });
         S = saved;
+        refreshLan();
+        renderSplit();
+        renderChip();
         $("region-hint").textContent = S.mode === "chain" ? t("region_hint_chain") : t("region_hint_aether");
         updateBanner();
       } catch (e) { toast(String(e), true); }
@@ -210,6 +437,7 @@
       S.region = r.code;
       persist();
       renderRegions();
+      renderChip();
     });
     return row;
   }
@@ -231,6 +459,8 @@
     const pts = pad.map((v, i) => [(i / (SPARK_N - 1)) * 120, 31 - (v / max) * 29]);
     const d = pts.map((p, i) => (i ? "L" : "M") + p[0].toFixed(1) + " " + p[1].toFixed(1)).join(" ");
     const svg = $(id);
+    if (svg.dataset.d === d) return;
+    svg.dataset.d = d;
     svg.querySelector(".line").setAttribute("d", d);
     svg.querySelector(".area").setAttribute("d", d + " L120 34 L0 34 Z");
   }
@@ -247,13 +477,21 @@
     $("ring").dataset.phase = phase;
     $("pill").dataset.phase = phase;
     const label = t("st_" + phase);
-    $("state").textContent = label;
-    $("pill-text").textContent = label;
-    $("msg").textContent = st && st.message && !["disconnected", "connected"].includes(st.message) ? st.message : "";
+    setT("state", label);
+    setT("pill-text", label);
+    const sw = st && st.switching ? t("sw_" + st.switching) : "";
+    setT("msg", sw || (st && st.message && !["disconnected", "connected"].includes(st.message) ? msgFa(st.message) : ""));
+    if (st && st.notice_seq && st.notice_seq !== lastNoticeSeq) {
+      if (lastNoticeSeq !== 0 || st.notice) toast(st.notice, true);
+      lastNoticeSeq = st.notice_seq;
+    }
+    const rb = $("btn-rotate");
+    rb.hidden = !(st && st.phase === "connected" && st.stage2 && st.mode === "chain");
+    rb.disabled = !!(st && st.switching);
     const on = phase !== "idle" && phase !== "error";
     $("btn-connect").setAttribute("aria-label", on ? t("btn_disconnect") : t("btn_connect"));
     $("btn-connect").title = on ? t("btn_disconnect") : t("btn_connect");
-    document.querySelectorAll("#seg-mode, #seg-routing").forEach((s) => s.classList.toggle("disabled", !!(st && st.attached)));
+    $("seg-routing").classList.toggle("disabled", !!(st && st.attached)); // mode can be switched live, even on a CLI session
 
     // chain diagram
     const chain = (st && st.mode ? st.mode : S && S.mode) === "chain";
@@ -266,34 +504,37 @@
     setFlow("f-1", connected ? "ok" : working ? "warn" : "");
     setFlow("f-2", connected ? "ok" : working && st && st.stage1 ? "warn" : "");
     setFlow("f-3", connected ? "ok" : "");
-    $("t-you").textContent = t("you");
-    $("t-net").textContent = lang === "fa" ? "وب" : "Web";
-    $("c-you").textContent = st && st.tun ? "TUN" : on ? "Proxy" : "";
-    $("c-s1").textContent = st && st.tactic ? st.tactic : "";
-    $("c-s2").textContent = chain ? (st && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : "") : "—";
-    $("c-net").textContent = connected && st.exit_country ? st.exit_country : "";
+    setT("t-you", t("you"));
+    setT("t-net", lang === "fa" ? "وب" : "Web");
+    setT("c-you", st && st.tun ? "TUN" : on ? "Proxy" : "");
+    setT("c-s1", st && st.tactic ? st.tactic : "");
+    setT("c-s2", chain ? (st && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : "") : "—");
+    setT("c-net", connected && st.exit_country ? st.exit_country : "");
 
     // stats
     const dash = "—";
-    $("s-ip").textContent = connected && st.exit_ip ? st.exit_ip : dash;
+    setT("s-ip", connected && st.exit_ip ? st.exit_ip : dash);
     const cc = $("s-cc");
     const code = connected ? (st.exit_country || "").toUpperCase() : "";
-    $("s-flag").replaceChildren(...(code.length === 2 ? [flagEl(code)] : []));
-    $("s-cc-t").textContent = code ? (lang === "fa" ? faName(code) : code) : dash;
+    if (code !== flagCode) { // rebuilt only when the country really changed
+      flagCode = code;
+      $("s-flag").replaceChildren(...(code.length === 2 ? [flagEl(code)] : []));
+    }
+    setT("s-cc-t", code ? (lang === "fa" ? faName(code) : code) : dash);
     cc.title = code;
-    $("s-ping").textContent = connected && st.ping_ms ? st.ping_ms.toFixed(0) + " ms / " + st.jitter_ms.toFixed(0) + " ms" : dash;
-    $("s-up-t").textContent = connected ? fmtTime(st.uptime_s) : dash;
-    $("s-tactic").textContent = connected && st.tactic ? st.tactic : dash;
-    $("s-down").textContent = connected ? fmtRate(st.down_bps) : dash;
-    $("s-upl").textContent = connected ? fmtRate(st.up_bps) : dash;
-    $("s-rx").textContent = connected ? "Σ " + fmtBytes(st.rx_total) : "";
-    $("s-tx").textContent = connected ? "Σ " + fmtBytes(st.tx_total) : "";
+    setT("s-ping", connected && st.ping_ms ? st.ping_ms.toFixed(0) + " ms / " + st.jitter_ms.toFixed(0) + " ms" : dash);
+    setT("s-up-t", connected ? fmtTime(st.uptime_s) : dash);
+    setT("s-tactic", connected && st.tactic ? st.tactic : dash);
+    setT("s-down", connected ? fmtRate(st.down_bps) : dash);
+    setT("s-upl", connected ? fmtRate(st.up_bps) : dash);
+    setT("s-rx", connected ? "Σ " + fmtBytes(st.rx_total) : "");
+    setT("s-tx", connected ? "Σ " + fmtBytes(st.tx_total) : "");
     const shim = $("shim");
     shim.hidden = !(connected && st.tun);
     if (!shim.hidden) {
-      $("sh-dns").textContent = st.dns_answered;
-      $("sh-ads").textContent = st.ads_blocked;
-      $("sh-quic").textContent = st.quic_rejected;
+      setT("sh-dns", st.dns_answered);
+      setT("sh-ads", st.ads_blocked);
+      setT("sh-quic", st.quic_rejected);
     }
     if (connected) {
       hist.down.push(st.down_bps); hist.up.push(st.up_bps);
@@ -411,23 +652,54 @@
   }
 
   // -------------------------------------------------------------------- wiring --
+  function showTab(name) {
+    tab = name;
+    document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("on", x.dataset.tab === name));
+    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
+    if (name === "diag") refreshLogs();
+  }
+  async function refreshEnv() {
+    const port = parseInt($("in-port").value, 10);
+    if (!(port >= 1024 && port <= 65535)) return;
+    try {
+      envText = await invoke("env_for", { port });
+      setT("env-box", envText);
+    } catch (_) { /* keep the old text */ }
+  }
+
   function wire() {
     $("btn-connect").addEventListener("click", () => {
       const on = last && last.phase !== "idle" && last.phase !== "error";
       on ? doDisconnect() : doConnect();
     });
     $("banner-btn").addEventListener("click", doConnect);
-    document.querySelectorAll("#tabs button").forEach((b) =>
-      b.addEventListener("click", () => {
-        tab = b.dataset.tab;
-        document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("on", x === b));
-        document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + tab));
-        if (tab === "diag") refreshLogs();
-      }));
+    document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+    $("chip-region").addEventListener("click", () => showTab("regions"));
+    $("btn-rotate").addEventListener("click", async () => {
+      $("btn-rotate").disabled = true;
+      try { await invoke("rotate_server"); } catch (e) { toast(String(e), true); }
+      await poll();
+    });
+    $("btn-upd-check").addEventListener("click", checkUpdate);
+    $("split-add").addEventListener("click", addSplit);
+    $("split-in").addEventListener("keydown", (e) => { if (e.key === "Enter") addSplit(); });
+    $("dns-sel").addEventListener("change", dnsChanged);
+    $("dns-custom").addEventListener("change", dnsCustom);
+    armed($("btn-mem"), () => resetMemory(false));
+    armed($("btn-mem-warp"), () => resetMemory(true));
     $("seg-mode").addEventListener("click", (e) => {
       const b = e.target.closest("button"); if (!b) return;
-      S.mode = b.dataset.v; setSeg("seg-mode", S.mode); persist(); renderStatus(last);
+      if (b.dataset.v === S.mode) return;
+      S.mode = b.dataset.v; setSeg("seg-mode", S.mode); renderChip();
       $("region-hint").textContent = S.mode === "chain" ? t("region_hint_chain") : t("region_hint_aether");
+      if (last && last.phase === "connected") {
+        // LIVE hot-switch: Aether stays connected, only Psiphon is added/removed
+        applyLiveMode(S.mode);
+        invoke("set_mode_live", { mode: S.mode }).catch((err) => toast(String(err), true)).finally(poll);
+      } else {
+        persist();
+      }
+      renderStatus(last);
     });
     $("seg-routing").addEventListener("click", (e) => {
       const b = e.target.closest("button"); if (!b) return;
@@ -442,7 +714,8 @@
       lang = b.dataset.v; S.lang = lang; persist(); applyLang();
     });
     $("region-search").addEventListener("input", renderRegions);
-    $("in-port").addEventListener("change", () => { S.bridge_port = parseInt($("in-port").value, 10) || 18180; persist(); });
+    $("in-port").addEventListener("input", refreshEnv); // the env box follows the typed port at once
+    $("in-port").addEventListener("change", () => { S.bridge_port = parseInt($("in-port").value, 10) || 18180; persist(); refreshEnv(); });
     $("in-lanpw").addEventListener("change", () => { S.lan_password = $("in-lanpw").value; persist(); });
     $("in-ech").addEventListener("change", () => { const v = $("in-ech").value.trim(); S.ech = v === "" ? "auto" : v; persist(); });
     $("btn-copy-env").addEventListener("click", () => copyText(envText));
@@ -457,11 +730,22 @@
     });
   }
 
+  let pollT = 0, logT = 0;
+  function startTimers() {
+    stopTimers();
+    pollT = setInterval(poll, 1000);
+    logT = setInterval(() => { if (tab === "diag") refreshLogs(); }, 2000);
+  }
+  function stopTimers() {
+    clearInterval(pollT);
+    clearInterval(logT);
+  }
+
   async function init() {
     wire();
     const boot = await invoke("bootstrap");
     S = boot.settings;
-    if (!Array.isArray(S.favorites)) S.favorites = [];
+    ["favorites", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "dns_servers"].forEach((k) => { if (!Array.isArray(S[k])) S[k] = []; });
     regions = boot.regions;
     lang = S.lang === "en" ? "en" : "fa";
     envText = boot.env;
@@ -469,14 +753,22 @@
     $("ver2").textContent = "v" + boot.version;
     $("env-box").textContent = envText;
     applyLang();
+    $("upd-ver").textContent = "v" + boot.version;
     await poll();
-    setInterval(poll, 1000);
-    setInterval(() => { if (tab === "diag") refreshLogs(); }, 2000);
+    startTimers();
+    // hidden / minimised: stop every timer and pause CSS animations (no CPU/GPU wake-ups)
+    document.addEventListener("visibilitychange", () => {
+      document.documentElement.classList.toggle("hidden-window", document.hidden);
+      if (document.hidden) stopTimers();
+      else { poll(); startTimers(); }
+    });
     if (TAURI.event && TAURI.event.listen) {
       TAURI.event.listen("settings-changed", async () => {
         const b = await invoke("bootstrap");
         S = b.settings;
+        if (!Array.isArray(S.favorites)) S.favorites = [];
         writeAll();
+        await poll();
       });
     }
   }

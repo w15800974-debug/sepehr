@@ -49,6 +49,11 @@ pub struct Settings {
     /// Split tunnelling (TUN): users whose traffic bypasses the tunnel.
     pub split_bypass_uids: Vec<u32>,
     pub split_bypass_cidrs: Vec<String>,
+    /// Domains that always connect directly / are always refused (suffix match).
+    pub split_direct_domains: Vec<String>,
+    pub split_block_domains: Vec<String>,
+    /// Resolvers the TUN shim asks (IPv4). Empty = built-in Cloudflare/Google/Quad9.
+    pub dns_servers: Vec<String>,
     pub lang: String,
     /// Pinned Psiphon exit countries (shown first in the picker).
     pub favorites: Vec<String>,
@@ -76,6 +81,9 @@ impl Default for Settings {
             race: true,
             split_bypass_uids: vec![],
             split_bypass_cidrs: vec![],
+            split_direct_domains: vec![],
+            split_block_domains: vec![],
+            dns_servers: vec![],
             lang: "fa".into(),
             favorites: vec![],
             theme: "dark".into(),
@@ -94,6 +102,12 @@ impl Settings {
             self.lan_password = random_password();
         }
         self.split_bypass_cidrs.retain(|c| valid_cidr(c));
+        self.split_direct_domains = clean_domains(&self.split_direct_domains);
+        self.split_block_domains = clean_domains(&self.split_block_domains);
+        let mut seen_dns = std::collections::HashSet::new();
+        self.dns_servers
+            .retain(|d| d.parse::<std::net::Ipv4Addr>().is_ok() && seen_dns.insert(d.clone()));
+        self.dns_servers.truncate(4);
         if let Some(e) = &self.ech {
             let t = e.trim();
             if !(t.is_empty()
@@ -140,6 +154,28 @@ impl Settings {
         )?;
         std::fs::rename(tmp, p)
     }
+}
+
+/// Lower-cased, de-duplicated, syntactically plausible domain rules.
+pub fn clean_domains(list: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    list.iter()
+        .map(|d| {
+            d.trim()
+                .trim_start_matches("*.")
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
+        .filter(|d| {
+            !d.is_empty()
+                && d.len() <= 253
+                && d.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+                && !d.starts_with('-')
+                && seen.insert(d.clone())
+        })
+        .collect()
 }
 
 pub fn valid_cidr(c: &str) -> bool {

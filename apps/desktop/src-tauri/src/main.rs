@@ -1,22 +1,27 @@
 //! Sepehr desktop: a thin Tauri v2 shell around `sepehr-core`.
 //!
 //! * The GUI never runs as root. TUN mode talks to `sepehr-helper` (Polkit/systemd).
-//! * Closing the window hides it into the tray — the tunnel keeps running. The only
-//!   way out is "Quit / خروج" in the tray menu.
+//! * Closing the window **destroys the WebView** (WebKitWebProcess and the GPU
+//!   compositor go away: zero GPU/RAM in the background) while the Rust backend
+//!   and the tray icon keep the tunnel alive. "Show" in the tray (or starting the
+//!   app again) rebuilds the window and re-attaches it to the live session. The
+//!   only way out is "Quit / خروج" in the tray menu.
+//! * Single instance: starting Sepehr again only brings the first window back.
 //! * If a session is already owned by the CLI, the GUI *attaches* to it through the
 //!   control socket: it shows the live status and can disconnect it.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use sepehr_core::config::{Mode, Settings};
-use sepehr_core::session::{Phase, Session, Status};
-use sepehr_core::{control, diagnose, regions, sysproxy};
+use sepehr_core::session::{Command, Phase, Session, Status};
+use sepehr_core::{control, diagnose, lan, memory, regions, sysproxy, updater};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 
 const TRAY_IDLE: &[u8] = include_bytes!("../icons/tray-idle.png");
 const TRAY_CONNECTING: &[u8] = include_bytes!("../icons/tray-connecting.png");
@@ -26,12 +31,24 @@ const TRAY_ERROR: &[u8] = include_bytes!("../icons/tray-error.png");
 #[derive(Default)]
 struct App {
     session: Mutex<Option<(Session, control::Guard)>>,
+    /// Settings live in memory; the tray loop never re-reads settings.json.
+    settings: Mutex<Option<Settings>>,
+}
+
+fn cached(app: &App) -> Settings {
+    let mut g = app.settings.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(Settings::load).clone()
+}
+
+fn store(app: &App, s: &Settings) {
+    *app.settings.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
 }
 
 struct TrayItems {
     toggle: MenuItem<tauri::Wry>,
     mode_aether: CheckMenuItem<tauri::Wry>,
     mode_chain: CheckMenuItem<tauri::Wry>,
+    rotate: MenuItem<tauri::Wry>,
 }
 
 /// Which tray icon belongs to a phase.
@@ -75,8 +92,9 @@ async fn current_status(app: &App) -> Status {
 }
 
 #[tauri::command]
-fn bootstrap() -> Value {
+fn bootstrap(app: State<'_, App>) -> Value {
     let settings = Settings::load();
+    store(&app, &settings);
     let list: Vec<Value> = regions::all()
         .into_iter()
         .map(|(code, name, _flag)| json!({"code": code, "name": name}))
@@ -95,9 +113,10 @@ async fn status(app: State<'_, App>) -> Result<Status, String> {
 }
 
 #[tauri::command]
-fn save_settings(settings: Settings) -> Result<Settings, String> {
+fn save_settings(app: State<'_, App>, settings: Settings) -> Result<Settings, String> {
     let s = settings.sanitize();
     s.save().map_err(|e| e.to_string())?;
+    store(&app, &s);
     Ok(s)
 }
 
@@ -105,6 +124,7 @@ fn save_settings(settings: Settings) -> Result<Settings, String> {
 async fn connect(app: State<'_, App>, settings: Settings) -> Result<(), String> {
     let s = settings.sanitize();
     s.save().map_err(|e| e.to_string())?;
+    store(&app, &s);
     let old = app.session.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some((old, guard)) = old {
         drop(guard);
@@ -117,9 +137,13 @@ async fn connect(app: State<'_, App>, settings: Settings) -> Result<(), String> 
         );
     }
     let session = Session::start(s);
-    let guard = control::serve(session.subscribe(), session.cancel_handle())
-        .await
-        .map_err(|e| e.to_string())?;
+    let guard = control::serve(
+        session.subscribe(),
+        session.cancel_handle(),
+        session.commands(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     *app.session.lock().unwrap_or_else(|e| e.into_inner()) = Some((session, guard));
     Ok(())
 }
@@ -139,6 +163,109 @@ async fn disconnect(app: State<'_, App>) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Live switch Aether-only <-> Aether + Psiphon on a running session (own or CLI-owned).
+async fn live_mode(app: &App, mode: Mode) -> Result<(), String> {
+    let mut s = cached(app);
+    s.mode = mode;
+    let _ = s.save();
+    store(app, &s);
+    let own = app
+        .session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(sess, _)| sess.commands());
+    if let Some(tx) = own {
+        return tx.send(Command::SetMode(mode)).map_err(|e| e.to_string());
+    }
+    if control::is_running().await {
+        let m = if mode == Mode::Chain {
+            "chain"
+        } else {
+            "aether"
+        };
+        control::request(json!({"cmd": "mode", "mode": m}))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_mode_live(app: State<'_, App>, handle: AppHandle, mode: String) -> Result<(), String> {
+    let m = if mode == "chain" {
+        Mode::Chain
+    } else {
+        Mode::Aether
+    };
+    live_mode(&app, m).await?;
+    let _ = handle.emit("settings-changed", ());
+    Ok(())
+}
+
+/// Replace only Psiphon (new server / IP); Aether stays connected.
+#[tauri::command]
+async fn rotate_server(app: State<'_, App>) -> Result<(), String> {
+    let own = app
+        .session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(sess, _)| sess.commands());
+    if let Some(tx) = own {
+        return tx.send(Command::Rotate).map_err(|e| e.to_string());
+    }
+    control::request(json!({"cmd": "rotate"}))
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Terminal `export` lines for a given bridge port (live-updates the env box).
+#[tauri::command]
+fn env_for(port: u16) -> String {
+    sysproxy::env_exports("127.0.0.1", port, port)
+}
+
+#[tauri::command]
+fn lan_info(app: State<'_, App>) -> lan::LanInfo {
+    let s = cached(&app);
+    lan::info(s.bridge_port, &s.lan_password)
+}
+
+/// The local bridge when a session is connected, so GitHub is reachable under filtering.
+async fn update_proxy(app: &App) -> Option<std::net::SocketAddr> {
+    let st = current_status(app).await;
+    (st.phase == Phase::Connected)
+        .then(|| st.bridge.parse().ok())
+        .flatten()
+}
+
+#[tauri::command]
+async fn check_update(app: State<'_, App>) -> Result<updater::UpdateInfo, String> {
+    let proxy = update_proxy(&app).await;
+    updater::check(proxy).await.map_err(|e| format!("{e:#}"))
+}
+
+/// Re-checks the release itself (the UI is never trusted for what gets installed).
+#[tauri::command]
+async fn install_update(app: State<'_, App>) -> Result<String, String> {
+    let proxy = update_proxy(&app).await;
+    let info = updater::check(proxy).await.map_err(|e| format!("{e:#}"))?;
+    updater::download_and_install(&info, proxy)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn reset_memory(app: State<'_, App>, warp: bool) -> Result<Vec<String>, String> {
+    let st = current_status(&app).await;
+    if !matches!(st.phase, Phase::Idle | Phase::Error) || st.attached {
+        return Err("disconnect first".into());
+    }
+    memory::reset(warp).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -181,14 +308,36 @@ fn shutdown(app: &AppHandle) {
         tauri::async_runtime::block_on(s.stop());
         drop(guard);
     }
-    sysproxy::recover(false);
+    // only clean up when NO session (GUI or CLI) is alive: a CLI session on the
+    // control socket owns the system proxy now
+    if !control::is_running_blocking() {
+        sysproxy::recover(false);
+    }
+}
+
+/// (Re)create the WebView window. Used at start-up, from the tray and from a
+/// second launch of the app.
+fn create_main(app: &AppHandle) {
+    sepehr_core::set_ui_visible(true);
+    let r = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("سپهر — Sepehr")
+        .inner_size(520.0, 840.0)
+        .min_inner_size(420.0, 620.0)
+        .resizable(true)
+        .build();
+    if let Err(e) = r {
+        sepehr_core::log::error("gui", &format!("cannot create the window: {e}"));
+    }
 }
 
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
+        sepehr_core::set_ui_visible(true);
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+    } else {
+        create_main(app);
     }
 }
 
@@ -197,42 +346,40 @@ async fn toggle(handle: &AppHandle) {
     let state = handle.state::<App>();
     let st = current_status(&state).await;
     if matches!(st.phase, Phase::Idle | Phase::Error) && !st.attached {
-        let _ = connect(state, Settings::load()).await;
+        let s = cached(&state);
+        let _ = connect(state, s).await;
     } else {
         let _ = disconnect(state).await;
     }
 }
 
-/// Tray action: pick the mode; reconnect right away when a session of ours is up.
+/// Tray action: pick the mode. With a running session this is a LIVE switch:
+/// Aether stays connected, only Psiphon is added or removed.
 async fn set_mode(handle: &AppHandle, mode: Mode) {
-    let mut s = Settings::load();
-    if s.mode == mode {
-        return;
-    }
-    s.mode = mode;
-    let _ = s.save();
     let state = handle.state::<App>();
-    let active = state
-        .session
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some();
-    if active {
-        let _ = connect(state, s).await;
-    }
+    let _ = live_mode(&state, mode).await;
     let _ = handle.emit("settings-changed", ());
 }
 
-/// Keeps the tray icon, tooltip and menu in step with the session.
+/// Keeps the tray icon, tooltip and menu in step with the session. Settings come
+/// from memory (no disk read); with the window closed it only wakes every 3 s.
 async fn tray_loop(handle: AppHandle) {
     let mut last = String::new();
     loop {
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let visible = handle.get_webview_window("main").is_some();
+        tokio::time::sleep(Duration::from_millis(if visible { 1000 } else { 3000 })).await;
         let state = handle.state::<App>();
         let st = current_status(&state).await;
-        let settings = Settings::load();
+        let mode = if matches!(st.phase, Phase::Idle | Phase::Error) {
+            cached(&state).mode
+        } else {
+            st.mode
+        };
         let kind = tray_kind(st.phase);
-        let key = format!("{kind}|{:?}|{}", settings.mode, st.attached);
+        let key = format!(
+            "{kind}|{mode:?}|{}|{}|{}",
+            st.attached, st.stage2, st.switching
+        );
         if key == last {
             continue;
         }
@@ -257,20 +404,33 @@ async fn tray_loop(handle: AppHandle) {
             } else {
                 "Connect — اتصال"
             });
-            let _ = items.mode_aether.set_checked(settings.mode == Mode::Aether);
-            let _ = items.mode_chain.set_checked(settings.mode == Mode::Chain);
+            let _ = items.mode_aether.set_checked(mode == Mode::Aether);
+            let _ = items.mode_chain.set_checked(mode == Mode::Chain);
+            let _ = items
+                .rotate
+                .set_enabled(st.phase == Phase::Connected && st.stage2);
         }
     }
 }
 
 fn main() {
-    sysproxy::recover(false); // a crashed run may have left the proxy on
     let app = tauri::Builder::default()
+        // must be the first plugin: a second launch only shows the first window
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app);
+        }))
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             status,
             save_settings,
+            set_mode_live,
+            rotate_server,
+            lan_info,
+            env_for,
+            check_update,
+            install_update,
+            reset_memory,
             connect,
             disconnect,
             run_diagnostics,
@@ -278,6 +438,12 @@ fn main() {
         ])
         .setup(|app| {
             let settings = Settings::load();
+            store(&app.state::<App>(), &settings);
+            // a crashed run may have left the proxy on - but never touch it while
+            // a session (GUI or CLI) is alive
+            if !control::is_running_blocking() {
+                sysproxy::recover(false);
+            }
             let show = MenuItem::with_id(app, "show", "Show / نمایش پنجره", true, None::<&str>)?;
             let toggle_item =
                 MenuItem::with_id(app, "toggle", "Connect — اتصال", true, None::<&str>)?;
@@ -297,6 +463,13 @@ fn main() {
                 settings.mode == Mode::Chain,
                 None::<&str>,
             )?;
+            let rotate_item = MenuItem::with_id(
+                app,
+                "rotate",
+                "Change server / تعویض سرور",
+                false,
+                None::<&str>,
+            )?;
             let quit = MenuItem::with_id(app, "quit", "Quit / خروج", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
@@ -308,6 +481,7 @@ fn main() {
                     &sep1,
                     &mode_aether,
                     &mode_chain,
+                    &rotate_item,
                     &sep2,
                     &quit,
                 ],
@@ -323,6 +497,13 @@ fn main() {
                 "toggle" => {
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move { toggle(&handle).await });
+                }
+                "rotate" => {
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let state = handle.state::<App>();
+                        let _ = rotate_server(state).await;
+                    });
                 }
                 "mode_aether" | "mode_chain" => {
                     let mode = if event.id.as_ref() == "mode_chain" {
@@ -344,22 +525,29 @@ fn main() {
                 toggle: toggle_item,
                 mode_aether,
                 mode_chain,
+                rotate: rotate_item,
             });
+            create_main(app.handle());
             tauri::async_runtime::spawn(tray_loop(app.handle().clone()));
             Ok(())
         })
-        .on_window_event(|window, event| {
-            // closing the window keeps the tunnel alive in the tray
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+        .on_window_event(|_window, event| {
+            // closing the window lets Tauri destroy the WebView (no hide): the
+            // tunnel lives on in the Rust backend and the tray
+            if let WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed = event {
+                sepehr_core::set_ui_visible(false);
             }
         })
         .build(tauri::generate_context!())
         .expect("error while building Sepehr");
-    app.run(|handle, event| {
-        if let RunEvent::Exit = event {
-            shutdown(handle);
+    app.run(|handle, event| match event {
+        // the last window closed: stay alive for the tray (explicit exits carry a code)
+        RunEvent::ExitRequested { code, api, .. } => {
+            if code.is_none() {
+                api.prevent_exit();
+            }
         }
+        RunEvent::Exit => shutdown(handle),
+        _ => {}
     });
 }

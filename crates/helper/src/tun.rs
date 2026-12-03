@@ -320,6 +320,47 @@ pub fn nft_main(p: &UpParams) -> String {
     s
 }
 
+/// Atomic replacement of the main table (one nft transaction): used by the
+/// live Aether <-> Aether + Psiphon switch to add/lift the QUIC reject rule.
+pub fn nft_main_replace(p: &UpParams) -> String {
+    format!(
+        "table inet {NFT_MAIN}\ndelete table inet {NFT_MAIN}\n{}",
+        nft_main(p)
+    )
+}
+
+/// Hot-switch: re-apply the main ruleset with the new `chain` flag.
+pub fn set_chain(p: &UpParams) -> Result<()> {
+    nft_apply(&nft_main_replace(p))
+}
+
+/// Every ruleset the helper can generate, for `nft -c` in CI (`print-nft`).
+/// Uses the real built-in Iran CIDR list so the interval set is exercised.
+pub fn print_all_rulesets(chain: bool) -> Vec<(&'static str, String)> {
+    let mut p = UpParams {
+        relay_socks: "127.0.0.1:18181".into(),
+        mark: 0xff,
+        mtu: 1280,
+        tun_name: "sepehr0".into(),
+        dns_virtual: "198.18.0.2".into(),
+        chain,
+        kill_switch: true,
+        bypass_cidrs: vec!["10.0.0.0/8".into(), "192.168.0.0/16".into()],
+        bypass_uids: vec![1000],
+        hev_bin: None,
+        keep_direct: vec![],
+    };
+    p.bypass_cidrs
+        .extend(sepehr_core::routes::RouteIndex::builtin_iran_cidrs());
+    vec![
+        ("route", nft_route(&p, Some(990))),
+        ("main", nft_main(&p)),
+        ("main-replace", nft_main_replace(&p)),
+        ("killswitch", nft_killswitch(&p)),
+        ("block-udp", nft_block_udp(1000)),
+    ]
+}
+
 pub fn nft_killswitch(p: &UpParams) -> String {
     let name = &p.tun_name;
     let mut s = format!("table inet {NFT_KS} {{\n  chain out {{\n    type filter hook output priority 10; policy accept;\n    oifname \"lo\" accept\n    oifname \"{name}\" accept\n    meta mark 0x{:x} accept\n    meta mark 0x{BYPASS_MARK:x} accept\n", p.mark);
@@ -741,6 +782,29 @@ mod tests {
             bypass_uids: vec![1000],
             hev_bin: Some("/evil".into()),
             keep_direct: vec![],
+        }
+    }
+
+    #[test]
+    fn hot_switch_replaces_the_table_atomically_and_toggles_quic() {
+        let mut p = params();
+        p.chain = true;
+        let on = nft_main_replace(&p);
+        assert!(on.starts_with("table inet sepehr\ndelete table inet sepehr\ntable inet sepehr {"));
+        assert!(on.contains("udp dport 443 reject"));
+        p.chain = false;
+        let off = nft_main_replace(&p);
+        assert!(!off.contains("udp dport 443"), "QUIC passes in Aether-only");
+        assert!(off.contains("udp dport 53 reject"), "DNS-leak guard stays");
+        assert!(off.contains("meta nfproto ipv6"), "IPv6 guard stays");
+    }
+
+    #[test]
+    fn every_ruleset_is_generated_for_ci() {
+        for chain in [false, true] {
+            let all = print_all_rulesets(chain);
+            assert_eq!(all.len(), 5);
+            assert!(all.iter().all(|(_, r)| r.contains("table ")));
         }
     }
 

@@ -1,61 +1,242 @@
 # Sepehr — سپهر
 
-A **native Linux client** for [Aether](https://github.com/CluvexStudio/Aether) with an optional
-[Psiphon](https://github.com/CluvexStudio/psiphon-tunnel-core) second hop. Rust workspace, no Electron, no simulator:
-everything here is real code that CI builds on `ubuntu-latest`.
+[فارسی](#فارسی) · [English](#english)
+
+---
+
+## فارسی
+
+**سپهر** یک کلاینت **بومی لینوکس** برای [Aether (اتر)](https://github.com/CluvexStudio/Aether) با گام دوم اختیاری
+[Psiphon (سایفون)](https://github.com/CluvexStudio/psiphon-tunnel-core) است. کل پروژه Rust + Tauri v2 است؛ بدون Electron و بدون شبیه‌ساز.
+همهٔ بسته‌ها (`.deb`، `.rpm`، `.AppImage`، `.tar.gz`) در GitHub Actions روی `ubuntu-latest` ساخته می‌شوند.
+
+```
+اتر خالی        شما ──► Aether (ضد DPI: MASQUE · WireGuard · gool · mim) ──► اینترنت
+اتر + سایفون    شما ──► Aether (گام ضد DPI) ──► Psiphon (IP خروجی تمیز، انتخاب کشور) ──► اینترنت
+```
+
+### امکانات
+
+- **دقیقاً دو حالت اتصال:** «اتر خالی» و «اتر + سایفون» با انتخابگر ۵۶ منطقهٔ خروجی (خودکار + ۵۵ کشور) و فال‌بک خودکار به «خودکار».
+- **دو روش مسیریابی (در هر دو حالت):** *پروکسی سیستم* (بدون root) و *تونل کامل لایهٔ ۳ (TUN / `sepehr0`)* از طریق `sepehr-helper` و `hev-socks5-tunnel`.
+- **سوییچ زندهٔ اتر ↔ سایفون (v0.3.0):** بدون قطع شدن Aether. فقط مرحلهٔ ۲ (سایفون) بالا می‌آید یا پایین می‌رود؛ خروجی (egress) پس از عبور از گیت اتصال جابه‌جا می‌شود. اگر سایفون بالا نیامد، روی «اتر خالی» می‌مانید. از صفحهٔ خانه، منوی Tray و CLI (`sepehr mode …`) کار می‌کند.
+- **تعویض سرور / تغییر IP:** فقط سایفون عوض می‌شود، Aether قطع نمی‌شود.
+- **به‌روزرسانی داخل برنامه:** بررسی آخرین ریلیز GitHub (در حال اتصال، از طریق پل محلی)، دانلود، **بررسی اجباری SHA-256** و نصب (`pkexec` برای deb/rpm، جایگزینی اتمی برای AppImage).
+- **اشتراک LAN:** IP واقعی شبکهٔ محلی، نام کاربری، گذرواژه و **QR Code آفلاین (SVG محلی)** برای گوشی.
+- **Split Tunneling و DNS:** IP/CIDR یا دامنهٔ مستقیم/مسدود؛ انتخاب DNS (Cloudflare، Google، Quad9، AdGuard یا سفارشی) در حالت TUN.
+- **مغز هوشمند ضد DPI:** مسابقهٔ موازی WireGuard و MASQUE، حافظهٔ هر شبکه، تشخیص `UDP_SILENT / TLS_RESET / …`، گیت اتصال واقعی HTTP/HTTPS پیش از «متصل».
+- **پس‌زمینه:** بستن پنجره اتصال را قطع نمی‌کند؛ WebView کاملاً نابود می‌شود (مصرف GPU/RAM پس‌زمینه ≈ صفر) و فقط بک‌اند Rust و آیکون Tray زنده می‌مانند. خروج کامل فقط از «خروج / Quit» در منوی Tray است.
+- **تک‌نمونه‌ای:** اجرای دوبارهٔ برنامه فقط پنجرهٔ نمونهٔ اول را نشان می‌دهد.
+- رابط فارسی (RTL) و انگلیسی (LTR)، تم تاریک/روشن، فونت Vazirmatn، عیب‌یابی یک‌کلیکی و لاگ زنده.
+
+> این پروژه عمداً **Tor، Xray/V2Ray، کانفیگ دستی، چت هوش مصنوعی، پروفایل‌های آماده و شروع خودکار هنگام بوت** ندارد.
+
+### نصب
+
+از صفحهٔ [Releases](../../releases) فایل مناسب را بگیرید و با `SHA256SUMS.txt` بررسی کنید.
+
+```bash
+# Debian / Ubuntu (پیشنهادی؛ شامل Polkit برای TUN)
+sudo apt install ./sepehr_0.3.0_amd64.deb
+
+# Fedora
+sudo dnf install ./sepehr-0.3.0-1.x86_64.rpm
+
+# tar.gz (با install.sh / uninstall.sh)
+tar xzf sepehr-0.3.0-linux-x86_64.tar.gz && cd sepehr-0.3.0-linux-x86_64 && sudo ./install.sh
+
+# AppImage (فقط GUI؛ نیازمند libwebkit2gtk-4.1 روی سیستم)
+chmod +x Sepehr-0.3.0-x86_64.AppImage && ./Sepehr-0.3.0-x86_64.AppImage
+```
+
+بسته‌ها `sepehr-helper.socket` را فعال می‌کنند و کاربر نصب‌کننده را به گروه `sepehr` اضافه می‌کنند (یک بار خارج و وارد شوید).
+برای حالت TUN، نصب `.deb`/`.rpm`/`.tar.gz` لازم است تا Polkit بتواند helper متعلق به root را تأیید کند؛ AppImage برای پروکسی سیستم مناسب است.
+
+> **سازگاری:** ریلیز روی Ubuntu 24.04 (glibc 2.39) ساخته می‌شود؛ یعنی glibc ≥ 2.38 لازم است (Ubuntu 24.04+، Debian 13، Fedora 39+، Arch).
+
+### پروکسی سیستم یا TUN؟
+
+| | پروکسی سیستم | تونل کامل (TUN) |
+|---|---|---|
+| نیاز به root | خیر | از طریق `sepehr-helper` (Polkit / systemd) |
+| پوشش | برنامه‌هایی که پروکسی سیستم را رعایت می‌کنند | همهٔ برنامه‌ها (لایهٔ ۳) |
+| DNS | برنامه‌های آگاه از پروکسی نام دامنه را به پل می‌دهند | ریزالور مجازی `198.18.0.2` داخل تونل، بدون نشت |
+| Kill Switch / UDP | ندارد | Kill Switch با nftables؛ در «اتر خالی» UDP/QUIC از Aether عبور می‌کند، در «اتر + سایفون» QUIC رد می‌شود تا مرورگر به TCP برگردد |
+| مناسب برای | استفادهٔ سبک، مرورگر | بازی/برنامه‌هایی که پروکسی را نادیده می‌گیرند |
+
+### سوییچ زندهٔ اتر ↔ سایفون
+
+- **اتر خالی → اتر + سایفون:** مرحلهٔ ۱ (Aether) دست‌نخورده می‌ماند؛ سایفون با `UpstreamProxyUrl socks5://127.0.0.1:1819` بالا می‌آید، گیت اتصال را رد می‌کند، سپس egress زنده جابه‌جا می‌شود. در TUN رلهٔ UDP خاموش و قانون `udp dport 443 reject` با فرمان `SetChain { chain: true }` در helper اضافه می‌شود. در صورت خطا همه‌چیز به اتر خالی برمی‌گردد.
+- **اتر + سایفون → اتر خالی:** فقط سایفون متوقف می‌شود، egress به Aether برمی‌گردد، رلهٔ UDP دوباره فعال و قانون QUIC برداشته می‌شود (`SetChain { chain: false }`).
+- در UI پیام‌های «در حال افزودن سایفون… / در حال بازگشت به اتر…» نمایش داده می‌شود.
+
+```bash
+sepehr mode chain      # اضافه کردن سایفون به نشست در حال اجرا
+sepehr mode aether     # بازگشت به اتر خالی
+sepehr rotate          # سرور/IP جدید سایفون (Aether قطع نمی‌شود)
+```
+
+### به‌روزرسانی خودکار
+
+تنظیمات ← «به‌روزرسانی برنامه» ← «بررسی نسخه جدید». نوع نصب (`.deb` / `.rpm` / AppImage) خودکار تشخیص داده می‌شود،
+فایل و `SHA256SUMS.txt` دانلود می‌شوند و **بدون تطابق SHA-256 هیچ نصبی انجام نمی‌شود**. دانلود فقط از آدرس‌های HTTPS خود GitHub مجاز است.
+برای نصب دستی لینک مستقیم دانلود قابل کپی است. در CLI: `sepehr update` و `sepehr update --install`.
+
+### دستورات CLI
+
+```bash
+sepehr connect --mode chain --region DE --tun      # اتر ← سایفون(آلمان)، کل سیستم از sepehr0
+sepehr connect --mode aether                       # اتر خالی، پروکسی سیستم
+sepehr connect --mode chain --detach               # اجرا در پس‌زمینه
+sepehr connect --direct-domain example.ir --block-domain ads.example.com --dns 1.1.1.1
+sepehr status [--json]      sepehr disconnect       sepehr logs [N]
+sepehr mode aether|chain    sepehr rotate           sepehr update [--install]
+sepehr regions [filter]     sepehr diagnose         sepehr env
+sepehr reset-memory [--warp]                        # پاک‌سازی حافظهٔ هوشمند (و هویت WARP)
+sepehr bypass firefox       # یک برنامه خارج از تونل
+sepehr settings             sepehr version
+```
+
+گزینه‌های `connect`: `--mode`, `--region`, `--tun`/`--proxy`, `--port`, `--no-system-proxy`, `--lan-share`, `--lan-password`,
+`--kill-switch`, `--anti-webrtc`, `--no-iran-bypass`, `--block-ads`, `--fragment`, `--ech`, `--split-uid`, `--split-cidr`,
+`--direct-domain`, `--block-domain`, `--dns`, `--no-race`, `--no-reconnect`, `--detach`, `--save`.
+
+### عیب‌یابی رایج
+
+| مشکل | راه‌حل |
+|---|---|
+| TUN وصل نمی‌شود: «authorization was refused» | تأیید Polkit را بپذیرید یا کاربر را به گروه `sepehr` اضافه کنید و دوباره وارد شوید. |
+| پورت پل اشغال است | در تنظیمات پیشرفته پورت دیگری بدهید؛ کادر env همان لحظه به‌روز می‌شود. |
+| بعد از قطع، اینترنت مستقیم بسته ماند | Kill Switch فعال بوده؛ `sepehr disconnect` یا `sudo sepehr-helper cleanup`. |
+| پروکسی سیستم پاک نشد | `sepehr disconnect` (پشتیبان پروکسی بازگردانده می‌شود). |
+| «اتصال برقرار شد ولی پاسخ نیامد» | شبکه فیلتر است؛ تب عیب‌یابی ← اجرای تست؛ در صورت نیاز «پاک‌سازی حافظهٔ هوشمند». |
+| AppImage باز نمی‌شود | `libwebkit2gtk-4.1` را نصب کنید. |
+
+### نکات امنیتی
+
+- GUI و CLI هرگز با root اجرا نمی‌شوند. `sepehr-helper` هر آرگومان را اعتبارسنجی می‌کند (بدون shell)، `hev-socks5-tunnel` را فقط از مسیرهای متعلق به root اجرا می‌کند و رلهٔ غیر loopback را رد می‌کند.
+- اتصال به helper یک «اجاره» است: با بسته شدن اتصال مالک (یا کرش)، TUN، nftables، مسیرها و DNS برگردانده می‌شوند. helper با `--once` تا وقتی اتصالی یا TUN فعالی هست خارج نمی‌شود.
+- اشتراک LAN فقط با نام کاربری و گذرواژه است. اگر گذرواژه کوتاه باشد یک گذرواژهٔ تصادفی ساخته می‌شود.
+- به‌روزرسانی: HTTPS فقط به GitHub، SHA-256 اجباری، فایل تأییدنشده حذف می‌شود.
+- CSP برنامه: `default-src 'self'`؛ بدون کد یا منبع از راه دور.
+
+### ساخت از سورس
+
+```bash
+cargo test --workspace
+node apps/desktop/ui/check.js
+scripts/build-engines.sh       # aether (Rust)، psiphon-tunnel-core (Go)، hev-socks5-tunnel (C)
+cargo build --release -p sepehr-cli -p sepehr-helper
+cargo build --release -p sepehr-desktop --features custom-protocol
+scripts/package.sh v0.3.0
+```
+
+---
+
+## English
+
+**Sepehr** is a **native Linux client** for [Aether](https://github.com/CluvexStudio/Aether) with an optional
+[Psiphon](https://github.com/CluvexStudio/psiphon-tunnel-core) second hop. Rust workspace + Tauri v2, no Electron, no simulator.
+Every package (`.deb`, `.rpm`, `.AppImage`, `.tar.gz`) is built by GitHub Actions on `ubuntu-latest`.
 
 ```
 Aether only        you ──► Aether (MASQUE h3/h2 · WireGuard · gool · mim, anti-DPI) ──► Internet
 Aether + Psiphon   you ──► Aether (anti-DPI hop) ──► Psiphon (clean exit IP, choose the country) ──► Internet
 ```
 
-* **Two routing modes** — *System proxy* (GNOME/Cinnamon via `gsettings`, KDE Plasma 5/6 via `kwriteconfig`, no root)
-  and *TUN* (a real layer-3 interface `sepehr0`, MTU 1280, through the small privileged `sepehr-helper`).
-* **Smart anti-DPI brain** — fair parallel race of a WireGuard and a MASQUE lane on separate identities, per-network memory,
-  `UDP_SILENT / TLS_RESET / SCAN_EMPTY / TCP_BLOCKED / API_BLOCKED / IDENTITY_DAMAGED` detection, automatic fragmentation on TLS reset,
-  early UDP abandon (~7 s), a real readiness gate (never "port open") and a real HTTP/HTTPS Smart Connection Gate before "connected".
-* **Psiphon exit country** — 56 choices (Automatic + 55 countries), validated, with automatic fallback to *Automatic*; always `UpstreamProxyUrl socks5://127.0.0.1:1819`.
-* **CLI** and **GUI** (Tauri v2): tabbed UI (Home · Regions · Settings · Diagnostics), glow-ring connect button, live chain diagram and
-  sparklines, 56 regions with SVG flags and favourites, dark/light theme, Persian RTL / English (bundled Vazirmatn font), dynamic tray icon.
-* **Background by design** — closing the window minimises to the tray and keeps the tunnel; *Quit* in the tray menu is the only exit.
-  The GUI also **attaches** to a session started by the CLI (live status, disconnect).
-* `sepehr bypass <command>` runs a single program outside the tunnel.
+### Features
 
-## Install
+- **Exactly two connection modes:** *Aether only* and *Aether + Psiphon* with a 56-region exit picker (Automatic + 55 countries) and automatic fallback to *Automatic*.
+- **Two routing methods (both modes):** *System proxy* (no root) and a *full layer-3 TUN tunnel* (`sepehr0`) through `sepehr-helper` and `hev-socks5-tunnel`.
+- **Live Aether ↔ Psiphon hot-switch (v0.3.0):** Aether is never dropped. Only stage 2 starts/stops and the egress moves once the connection gate passes. If Psiphon fails you stay on Aether only. Works from the Home switch, the tray menu and the CLI.
+- **Change server / IP:** rotates only Psiphon; Aether stays up.
+- **In-app updater:** checks GitHub Releases (through the local bridge while connected), downloads, **enforces SHA-256** and installs (`pkexec` for deb/rpm, atomic replace for AppImage).
+- **LAN sharing:** real LAN address, user, password and an **offline QR code** (locally generated SVG).
+- **Split tunnelling and DNS:** direct/blocked IPs, CIDRs and domains; DNS choice (Cloudflare, Google, Quad9, AdGuard, custom) in TUN mode.
+- **Smart anti-DPI brain:** parallel WireGuard/MASQUE race, per-network memory, failure classification, a real HTTP/HTTPS gate before "connected".
+- **Background by design:** closing the window **destroys the WebView** (≈ zero background GPU/RAM) while the Rust backend and tray keep the tunnel alive. *Quit* in the tray is the only exit.
+- **Single instance:** launching the app again just raises the first window.
+- Persian (RTL) and English (LTR) UI, dark/light theme, bundled Vazirmatn font, one-click diagnostics, live log.
 
-Download from the [Releases](../../releases) page: `.deb`, `.rpm`, `.tar.gz` (with `install.sh` / `uninstall.sh`) or `.AppImage`
-(the AppImage needs `libwebkit2gtk-4.1` on the host and is for the GUI in proxy mode; for TUN mode install the `.deb`/`.rpm`/`.tar.gz`
-so Polkit can authorise the root-owned helper). Verify with `SHA256SUMS.txt`.
-The packages enable `sepehr-helper.socket` and add the installing user to the group `sepehr` (log in again once), so TUN mode connects without a prompt.
+> By design there is **no Tor, Xray/V2Ray, manual config, AI chat, quick presets or auto-start on boot**.
 
-> **Compatibility:** v0.2.0 is built on GitHub's `ubuntu-latest` (Ubuntu 24.04, glibc 2.39), so it needs glibc ≥ 2.38 — Ubuntu 24.04+, Debian 13, Fedora 39+, Arch and similar. Older distros (Debian 12, Ubuntu 22.04) need a build on an older base; this is on the roadmap together with aarch64.
+### Install
 
-```bash
-sudo apt install ./sepehr_0.2.0_amd64.deb          # Debian/Ubuntu
-sudo dnf install ./sepehr-0.2.0-1.x86_64.rpm       # Fedora
-tar xzf sepehr-0.2.0-linux-x86_64.tar.gz && cd sepehr-0.2.0-linux-x86_64 && sudo ./install.sh
-```
-
-## CLI
+Download from [Releases](../../releases) and verify with `SHA256SUMS.txt`.
 
 ```bash
-sepehr connect --mode chain --region DE --tun      # Aether → Psiphon(DE), whole system through sepehr0
-sepehr connect --mode aether                       # Aether only, system proxy
-sepehr connect --mode chain --detach               # run in the background
-sepehr status [--json]    sepehr regions [filter]    sepehr disconnect
-sepehr diagnose           sepehr logs                sepehr env
-sepehr bypass firefox     # one program outside the tunnel (TUN: via group 'sepehr')
+sudo apt install ./sepehr_0.3.0_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
+sudo dnf install ./sepehr-0.3.0-1.x86_64.rpm               # Fedora
+tar xzf sepehr-0.3.0-linux-x86_64.tar.gz && cd sepehr-0.3.0-linux-x86_64 && sudo ./install.sh
+chmod +x Sepehr-0.3.0-x86_64.AppImage && ./Sepehr-0.3.0-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
 ```
 
-## Build from source
+The packages enable `sepehr-helper.socket` and add the installing user to the group `sepehr` (log in again once).
+TUN mode needs the `.deb`/`.rpm`/`.tar.gz` so Polkit can authorise the root-owned helper; the AppImage suits system-proxy mode.
+
+> **Compatibility:** built on Ubuntu 24.04 (glibc 2.39) → glibc ≥ 2.38 (Ubuntu 24.04+, Debian 13, Fedora 39+, Arch).
+
+### System proxy vs TUN
+
+| | System proxy | Full tunnel (TUN) |
+|---|---|---|
+| Root | no | via `sepehr-helper` (Polkit / systemd) |
+| Coverage | programs that honour the system proxy | every program (layer 3) |
+| DNS | proxy-aware apps hand domain names to the bridge | virtual resolver `198.18.0.2` inside the tunnel, no leak |
+| Kill switch / UDP | none | nftables kill switch; Aether-only relays UDP/QUIC through Aether, Aether + Psiphon rejects QUIC so browsers fall back to TCP |
+
+### Live hot-switch
+
+- **Aether → Aether + Psiphon:** stage 1 is untouched; Psiphon comes up with `UpstreamProxyUrl socks5://127.0.0.1:1819`, passes the connection gate, then the egress `Arc<RwLock<SocketAddr>>` is switched live. In TUN the shim's UDP relay is disabled and the helper adds `udp dport 443 reject` via `SetChain { chain: true }`. On any failure everything rolls back to Aether only.
+- **Aether + Psiphon → Aether:** only Psiphon stops, the egress returns to Aether, the UDP relay is re-enabled and the QUIC rule lifted (`SetChain { chain: false }`).
+
+### Auto-update
+
+Settings → *App updates* → *Check for updates*. The install type (`.deb` / `.rpm` / AppImage) is detected, the package and `SHA256SUMS.txt` are downloaded and **nothing is installed unless the SHA-256 matches**. Downloads are limited to GitHub's own HTTPS hosts. A direct download link is offered for manual installs. CLI: `sepehr update [--install]`.
+
+### CLI
+
+```bash
+sepehr connect --mode chain --region DE --tun
+sepehr connect --mode aether
+sepehr connect --mode chain --detach
+sepehr connect --direct-domain example.ir --block-domain ads.example.com --dns 1.1.1.1
+sepehr status [--json]   sepehr disconnect   sepehr logs [N]
+sepehr mode aether|chain sepehr rotate       sepehr update [--install]
+sepehr regions [filter]  sepehr diagnose     sepehr env
+sepehr reset-memory [--warp]                 sepehr bypass firefox
+sepehr settings          sepehr version
+```
+
+### Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| TUN: "authorization was refused" | Accept the Polkit prompt, or add your user to group `sepehr` and log in again. |
+| Bridge port busy | Choose another port in Advanced settings; the env box updates immediately. |
+| Direct internet stays closed after a crash | The kill switch was on: `sepehr disconnect` or `sudo sepehr-helper cleanup`. |
+| System proxy not restored | `sepehr disconnect` restores the backup. |
+| "Tunnel is up but no response" | The network is filtered; run the Diagnostics test, optionally clear the smart memory. |
+| AppImage does not start | Install `libwebkit2gtk-4.1`. |
+
+### Security notes
+
+- The GUI and CLI never run as root. `sepehr-helper` validates every argument (no shell), only runs `hev-socks5-tunnel` from root-owned directories and refuses non-loopback relays.
+- The helper connection is a lease: when the owner closes (or crashes) the TUN, nftables, routes and DNS are undone. A `--once` helper never exits while a connection or a TUN is alive.
+- LAN sharing always needs a username and password (a random one is generated if yours is short).
+- Updates: HTTPS to GitHub only, mandatory SHA-256, unverified files are deleted.
+- App CSP is `default-src 'self'`; no remote code or assets.
+
+### Build from source
 
 ```bash
 cargo test --workspace
-scripts/build-engines.sh       # aether (Rust), psiphon-tunnel-core (Go, CGO_ENABLED=0), hev-socks5-tunnel (C)
+node apps/desktop/ui/check.js
+scripts/build-engines.sh       # aether (Rust), psiphon-tunnel-core (Go), hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.2.0
+scripts/package.sh v0.3.0
 ```
 
-Linux x86_64 only for v0.2.0 (aarch64 is planned). See [ARCHITECTURE.md](ARCHITECTURE.md) for every design decision and
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (published with each release) for licenses. psiphon-tunnel-core is GPL-3.0 and runs as a separate process.
+See [ARCHITECTURE.md](ARCHITECTURE.md) and [CHANGELOG.md](CHANGELOG.md). Licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (published with each release);
+psiphon-tunnel-core is GPL-3.0 and runs as a separate process.

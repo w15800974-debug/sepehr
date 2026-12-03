@@ -216,12 +216,6 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
         );
     }
 
-    r.add(
-        "helper socket",
-        std::path::Path::new(crate::ipc::HELPER_SOCKET).exists(),
-        "sepehr-helper is started on demand through systemd or pkexec",
-    );
-
     // identity files
     let mut bad = vec![];
     if let Ok(rd) = std::fs::read_dir(paths::aether_dir()) {

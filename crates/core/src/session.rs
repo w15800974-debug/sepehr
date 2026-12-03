@@ -19,8 +19,8 @@ use crate::routes::RouteIndex;
 use crate::tunshim::{self, BypassMsg, Shim};
 use crate::uplink::{self, Uplink};
 use crate::{
-    log, netwatch, paths, procguard, regions, sysproxy, FWMARK, SHIM_PORT, STAGE1_PORT, TUN_MTU,
-    TUN_NAME,
+    log, netwatch, paths, probe_period, procguard, regions, sysproxy, FWMARK, SHIM_PORT,
+    STAGE1_PORT, TUN_MTU, TUN_NAME,
 };
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
@@ -29,12 +29,21 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 const TAG: &str = "session";
 const STAGE1_DEADLINE: Duration = Duration::from_secs(240);
 const PSIPHON_LOCAL_PORT: u16 = 18270;
 const RACE_BASE_PORT: u16 = 18191;
+
+/// Live commands for a running session (GUI, tray, CLI, control socket).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// Hot-switch Aether-only <-> Aether + Psiphon without dropping Aether.
+    SetMode(Mode),
+    /// Replace only stage 2 (new Psiphon server / IP); Aether stays up.
+    Rotate,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -84,12 +93,18 @@ pub struct Status {
     /// Set when this status comes from a session owned by another process (CLI).
     #[serde(default)]
     pub attached: bool,
+    /// Non-empty while a live switch runs: `to_chain`, `to_aether` or `rotating`.
+    pub switching: String,
+    /// One-shot message for the UI (e.g. why a live switch was rolled back).
+    pub notice: String,
+    pub notice_seq: u64,
 }
 
 pub struct Session {
     status: watch::Receiver<Status>,
     cancel: Arc<watch::Sender<bool>>,
     join: tokio::task::JoinHandle<()>,
+    cmd: mpsc::UnboundedSender<Command>,
 }
 
 impl Session {
@@ -107,11 +122,13 @@ impl Session {
         let (ctx, _) = watch::channel(false);
         let cancel = Arc::new(ctx);
         let c2 = cancel.clone();
-        let join = tokio::spawn(async move { run(settings, stx, c2).await });
+        let (cmd, cmd_rx) = mpsc::unbounded_channel();
+        let join = tokio::spawn(async move { run(settings, stx, c2, cmd_rx).await });
         Session {
             status: srx,
             cancel,
             join,
+            cmd,
         }
     }
 
@@ -123,6 +140,10 @@ impl Session {
     }
     pub fn cancel_handle(&self) -> Arc<watch::Sender<bool>> {
         self.cancel.clone()
+    }
+    /// Sender for live commands (hot-switch, rotate).
+    pub fn commands(&self) -> mpsc::UnboundedSender<Command> {
+        self.cmd.clone()
     }
     pub fn is_finished(&self) -> bool {
         self.join.is_finished()
@@ -156,6 +177,9 @@ struct Live {
     tun: bool,
     stop_uplink: watch::Sender<bool>,
     health: Arc<psiphon::Health>,
+    /// Currently running as Aether + Psiphon (changes with a hot-switch).
+    chain: bool,
+    stage1: SocketAddr,
 }
 
 impl Live {
@@ -209,7 +233,13 @@ async fn cancelled(rx: &mut watch::Receiver<bool>) {
 
 // ------------------------------------------------------------------- run --
 
-async fn run(settings: Settings, tx: watch::Sender<Status>, cancel: Arc<watch::Sender<bool>>) {
+async fn run(
+    settings: Settings,
+    tx: watch::Sender<Status>,
+    cancel: Arc<watch::Sender<bool>>,
+    mut cmd_rx: mpsc::UnboundedReceiver<Command>,
+) {
+    let mut settings = settings;
     let mut crx = cancel.subscribe();
     // an earlier crash may have left the system proxy on
     sysproxy::recover(false);
@@ -243,8 +273,16 @@ async fn run(settings: Settings, tx: watch::Sender<Status>, cancel: Arc<watch::S
             Ok(mut live) => {
                 first = false;
                 backoff = 3;
-                let reason =
-                    monitor(&settings, &mut live, &tx, &mut crx, &mut nev_rx, started).await;
+                let reason = monitor(
+                    &mut settings,
+                    &mut live,
+                    &tx,
+                    &mut crx,
+                    &mut nev_rx,
+                    &mut cmd_rx,
+                    started,
+                )
+                .await;
                 say(&tx, Phase::Disconnecting, "disconnecting…");
                 live.teardown().await;
                 match reason {
@@ -307,12 +345,213 @@ enum Exit {
     Reconnect(String),
 }
 
+async fn next_cmd(rx: &mut mpsc::UnboundedReceiver<Command>) -> Command {
+    match rx.recv().await {
+        Some(c) => c,
+        None => std::future::pending().await, // no sender left: never fire
+    }
+}
+
+fn notice(tx: &watch::Sender<Status>, msg: String) {
+    log::warn(TAG, &msg);
+    publish(tx, |s| {
+        s.notice = msg;
+        s.notice_seq += 1;
+    });
+}
+
+/// Pure decision used by the TUN health check (unit-tested).
+pub fn tun_health_verdict(data: Option<&serde_json::Value>) -> Result<(), &'static str> {
+    let d = data.ok_or("sepehr-helper sent no status")?;
+    if d["tun"].as_bool() != Some(true) {
+        return Err("the TUN interface was torn down");
+    }
+    if d["relay_alive"].as_bool() != Some(true) {
+        return Err("hev-socks5-tunnel (TUN relay) stopped unexpectedly");
+    }
+    Ok(())
+}
+
+/// Replace only stage 2 and point the egress at the new port.
+async fn rotate_stage2(live: &mut Live, tx: &watch::Sender<Status>) -> Result<()> {
+    let bridge_addr = live.bridges[0].addr;
+    let p = live
+        .psiphon
+        .as_mut()
+        .ok_or_else(|| anyhow!("Psiphon is not running"))?;
+    let port = p.rotate().await?;
+    *live.egress.write().unwrap_or_else(|e| e.into_inner()) =
+        SocketAddr::from(([127, 0, 0, 1], port));
+    log::info(TAG, "stage 2 rotated");
+    if let Ok(i) = engine::connection_gate(bridge_addr, Duration::from_secs(20)).await {
+        publish(tx, |s| {
+            s.exit_ip = i.ip.clone();
+            s.exit_country = i.loc.clone();
+            s.colo = i.colo.clone();
+        });
+    }
+    Ok(())
+}
+
+/// Aether-only -> Aether + Psiphon, live. Aether (stage 1) is never touched:
+/// stage 2 comes up on its own port, passes the connection gate, and only then
+/// does the egress move. Any failure rolls back to Aether-only.
+async fn hot_add_psiphon(
+    settings: &mut Settings,
+    live: &mut Live,
+    tx: &watch::Sender<Status>,
+) -> Result<()> {
+    let bin = locate(psiphon::EXE_NAME, "Psiphon")?;
+    let bridge_addr = live.bridges[0].addr;
+    live.health.reset();
+    let mut p = Psiphon::new(PsiphonSpec {
+        bin,
+        upstream: format!("socks5://127.0.0.1:{STAGE1_PORT}"),
+        local_port: PSIPHON_LOCAL_PORT,
+    })
+    .with_health(live.health.clone());
+    let port = match p.start(&settings.region).await {
+        Ok(port) => port,
+        Err(e) => {
+            p.stop().await;
+            return Err(e);
+        }
+    };
+    let new_eg: SocketAddr = ([127, 0, 0, 1], port).into();
+    let old_eg = *live.egress.read().unwrap_or_else(|e| e.into_inner());
+    *live.egress.write().unwrap_or_else(|e| e.into_inner()) = new_eg;
+    // the connection gate must pass through stage 2 before we call it done
+    let info = match engine::connection_gate(bridge_addr, Duration::from_secs(20)).await {
+        Ok(i) => i,
+        Err(e) => {
+            *live.egress.write().unwrap_or_else(|e| e.into_inner()) = old_eg;
+            p.stop().await;
+            return Err(anyhow!("Psiphon did not pass the connection gate: {e:#}"));
+        }
+    };
+    if let Some(sh) = &live.shim {
+        sh.set_udp_upstream(shim_udp_upstream(true, live.stage1)); // Psiphon has no UDP
+    }
+    if live.tun {
+        if let Some(h) = live.helper.as_mut() {
+            if let Err(e) = h.call(&Request::SetChain { chain: true }).await {
+                *live.egress.write().unwrap_or_else(|e| e.into_inner()) = old_eg;
+                if let Some(sh) = &live.shim {
+                    sh.set_udp_upstream(shim_udp_upstream(false, live.stage1));
+                }
+                p.stop().await;
+                return Err(anyhow!("helper refused the QUIC rule: {e}"));
+            }
+        }
+    }
+    let region = p.selected_region().to_string();
+    live.psiphon = Some(p);
+    live.chain = true;
+    settings.mode = Mode::Chain;
+    publish(tx, |s| {
+        s.mode = Mode::Chain;
+        s.stage2 = true;
+        s.region_selected = region.clone();
+        s.exit_ip = info.ip.clone();
+        s.exit_country = info.loc.clone();
+        s.colo = info.colo.clone();
+    });
+    log::info(TAG, "hot-switch: Psiphon added, Aether untouched");
+    Ok(())
+}
+
+/// Aether + Psiphon -> Aether-only, live: only stage 2 stops.
+async fn hot_remove_psiphon(
+    settings: &mut Settings,
+    live: &mut Live,
+    tx: &watch::Sender<Status>,
+) -> Result<()> {
+    let bridge_addr = live.bridges[0].addr;
+    *live.egress.write().unwrap_or_else(|e| e.into_inner()) = live.stage1;
+    if let Some(sh) = &live.shim {
+        sh.set_udp_upstream(shim_udp_upstream(false, live.stage1));
+    }
+    if live.tun {
+        if let Some(h) = live.helper.as_mut() {
+            if let Err(e) = h.call(&Request::SetChain { chain: false }).await {
+                log::warn(TAG, &format!("helper could not lift the QUIC rule: {e}"));
+            }
+        }
+    }
+    if let Some(mut p) = live.psiphon.take() {
+        p.stop().await;
+    }
+    live.chain = false;
+    settings.mode = Mode::Aether;
+    publish(tx, |s| {
+        s.mode = Mode::Aether;
+        s.stage2 = false;
+        s.region_connected.clear();
+    });
+    if let Ok(i) = engine::connection_gate(bridge_addr, Duration::from_secs(15)).await {
+        publish(tx, |s| {
+            s.exit_ip = i.ip.clone();
+            s.exit_country = i.loc.clone();
+            s.colo = i.colo.clone();
+        });
+    }
+    log::info(TAG, "hot-switch: back to Aether only, Aether untouched");
+    Ok(())
+}
+
+async fn handle_command(
+    cmd: Command,
+    settings: &mut Settings,
+    live: &mut Live,
+    tx: &watch::Sender<Status>,
+) -> Option<Exit> {
+    match cmd {
+        Command::SetMode(m) => {
+            let want_chain = m == Mode::Chain;
+            if want_chain == live.chain {
+                settings.mode = m;
+                return None;
+            }
+            publish(tx, |s| {
+                s.switching = if want_chain { "to_chain" } else { "to_aether" }.into()
+            });
+            let r = if want_chain {
+                hot_add_psiphon(settings, live, tx).await
+            } else {
+                hot_remove_psiphon(settings, live, tx).await
+            };
+            publish(tx, |s| s.switching.clear());
+            if let Err(e) = r {
+                notice(
+                    tx,
+                    format!("live switch failed, staying on Aether only: {e:#}"),
+                );
+            }
+            None
+        }
+        Command::Rotate => {
+            if live.psiphon.is_none() {
+                notice(tx, "no Psiphon stage is running".into());
+                return None;
+            }
+            publish(tx, |s| s.switching = "rotating".into());
+            let r = rotate_stage2(live, tx).await;
+            publish(tx, |s| s.switching.clear());
+            match r {
+                Ok(()) => None,
+                Err(e) => Some(Exit::Reconnect(format!("Psiphon rotation failed: {e}"))),
+            }
+        }
+    }
+}
+
 async fn monitor(
-    _settings: &Settings,
+    settings: &mut Settings,
     live: &mut Live,
     tx: &watch::Sender<Status>,
     crx: &mut watch::Receiver<bool>,
     nev: &mut tokio::sync::mpsc::Receiver<netwatch::Event>,
+    cmds: &mut mpsc::UnboundedReceiver<Command>,
     started: Instant,
 ) -> Exit {
     let t0 = Instant::now();
@@ -325,6 +564,11 @@ async fn monitor(
     loop {
         tokio::select! {
             _ = cancelled(crx) => return Exit::Stop,
+            c = next_cmd(cmds) => {
+                if let Some(exit) = handle_command(c, settings, live, tx).await {
+                    return exit;
+                }
+            }
             ev = nev.recv() => {
                 match ev {
                     Some(netwatch::Event::NetworkChanged) => return Exit::Reconnect("network changed".into()),
@@ -336,7 +580,7 @@ async fn monitor(
                 n += 1;
                 let rx = live.stats.rx.load(Ordering::Relaxed);
                 let txb = live.stats.tx.load(Ordering::Relaxed);
-                let (d, u) = ((rx - last_rx) as f64, (txb - last_tx) as f64);
+                let (d, u) = (rx.saturating_sub(last_rx) as f64, txb.saturating_sub(last_tx) as f64);
                 last_rx = rx; last_tx = txb;
                 if !live.engine.is_alive() {
                     return Exit::Reconnect("Aether stopped unexpectedly".into());
@@ -347,17 +591,27 @@ async fn monitor(
                     }
                     if live.health.should_rotate() {
                         // stage 2 only; stage 1 stays up
-                        match p.rotate().await {
-                            Ok(port) => {
-                                *live.egress.write().unwrap_or_else(|e| e.into_inner()) = SocketAddr::from(([127, 0, 0, 1], port));
-                                log::info(TAG, "stage 2 rotated");
+                        if let Err(e) = rotate_stage2(live, tx).await {
+                            return Exit::Reconnect(format!("Psiphon rotation failed: {e}"));
+                        }
+                    }
+                }
+                // TUN: hev-socks5-tunnel or the helper lease died -> do not claim "connected"
+                if live.tun && n.is_multiple_of(3) {
+                    if let Some(h) = live.helper.as_mut() {
+                        match tokio::time::timeout(Duration::from_secs(4), h.call(&Request::Status)).await {
+                            Ok(Ok(data)) => {
+                                if let Err(why) = tun_health_verdict(data.as_ref()) {
+                                    return Exit::Reconnect(why.into());
+                                }
                             }
-                            Err(e) => return Exit::Reconnect(format!("Psiphon rotation failed: {e}")),
+                            Ok(Err(e)) => return Exit::Reconnect(format!("lost sepehr-helper: {e}")),
+                            Err(_) => return Exit::Reconnect("sepehr-helper did not answer".into()),
                         }
                     }
                 }
                 let mut ping = None;
-                if n % 5 == 1 {
+                if n % probe_period(d + u) == 1 {
                     let eg = *live.egress.read().unwrap_or_else(|e| e.into_inner());
                     ping = engine::ping_ms(eg).await;
                     if let Some(p) = ping {
@@ -437,7 +691,8 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
     // ---- stage 2 -----------------------------------------------------------
     let mut psi = None;
     let mut egress_addr = stage1;
-    let health;
+    // one Health shared by the bridges and (now or later) stage 2
+    let health = Arc::new(psiphon::Health::default());
     if let Some(bin) = psiphon_bin {
         say(
             tx,
@@ -451,8 +706,8 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
             bin,
             upstream: format!("socks5://127.0.0.1:{STAGE1_PORT}"),
             local_port: PSIPHON_LOCAL_PORT,
-        });
-        health = p.health.clone();
+        })
+        .with_health(health.clone());
         let port = match p.start(&settings.region).await {
             Ok(port) => port,
             Err(e) => {
@@ -468,8 +723,6 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
             s.region_selected = p.selected_region().to_string();
         });
         psi = Some(p);
-    } else {
-        health = Arc::new(psiphon::Health::default());
     }
 
     // build the rest; on any failure tear down what exists
@@ -500,6 +753,8 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
             tun,
             stop_uplink,
             health,
+            chain,
+            stage1,
         }),
         Err(e) => {
             if let Some(mut h) = helper.take() {
@@ -539,8 +794,14 @@ async fn finish_establish(
     let egress = Arc::new(RwLock::new(egress_addr));
     let stats = Arc::new(Stats::default());
     let uplink_h = Uplink::new();
-    let routes = Arc::new(RouteIndex::load(settings.bypass_iran, settings.block_ads));
-    let health_opt = if chain { Some(health) } else { None };
+    let mut route_index = RouteIndex::load(settings.bypass_iran, settings.block_ads);
+    route_index.user_direct =
+        crate::routes::DomainSet::parse(&settings.split_direct_domains.join("\n"));
+    route_index.user_block =
+        crate::routes::DomainSet::parse(&settings.split_block_domains.join("\n"));
+    let routes = Arc::new(route_index);
+    // always Some: the same Health is used if Psiphon is added live later
+    let health_opt = Some(health);
 
     let mut bridges = vec![];
     bridges.push(
@@ -592,7 +853,20 @@ async fn finish_establish(
         } else {
             None
         };
-        let s = Shim::build(egress.clone(), routes.clone(), true, upstream, bypass_tx);
+        let resolvers: Vec<SocketAddr> = settings
+            .dns_servers
+            .iter()
+            .filter_map(|d| d.parse::<Ipv4Addr>().ok())
+            .map(|ip| SocketAddr::from((ip, 53)))
+            .collect();
+        let s = Shim::build_with_resolvers(
+            egress.clone(),
+            routes.clone(),
+            true,
+            upstream,
+            bypass_tx,
+            resolvers,
+        );
         bridges.push(
             bridge::start(BridgeConfig {
                 listen: ([127, 0, 0, 1], SHIM_PORT).into(),
@@ -1220,6 +1494,42 @@ async fn race(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tun_health_detects_a_dead_relay_or_lost_tun() {
+        use serde_json::json;
+        assert!(
+            super::tun_health_verdict(Some(&json!({"tun": true, "relay_alive": true}))).is_ok()
+        );
+        assert!(
+            super::tun_health_verdict(Some(&json!({"tun": true, "relay_alive": false}))).is_err()
+        );
+        assert!(
+            super::tun_health_verdict(Some(&json!({"tun": false, "relay_alive": false}))).is_err()
+        );
+        assert!(super::tun_health_verdict(None).is_err());
+    }
+
+    #[test]
+    fn hot_switch_moves_the_udp_relay_with_the_mode() {
+        let s1: std::net::SocketAddr = "127.0.0.1:1819".parse().unwrap();
+        // chain: Psiphon has no UDP -> relay off; Aether-only: relay on (QUIC passes)
+        assert_eq!(super::shim_udp_upstream(true, s1), None);
+        assert_eq!(super::shim_udp_upstream(false, s1), Some(s1));
+        let eg = std::sync::Arc::new(std::sync::RwLock::new(s1));
+        let shim = crate::tunshim::Shim::build(
+            eg,
+            std::sync::Arc::new(crate::routes::RouteIndex::load(false, false)),
+            true,
+            Some(s1),
+            None,
+        );
+        assert_eq!(shim.udp_upstream(), Some(s1));
+        shim.set_udp_upstream(None);
+        assert_eq!(shim.udp_upstream(), None);
+        shim.set_udp_upstream(Some(s1));
+        assert_eq!(shim.udp_upstream(), Some(s1));
+    }
+
     use super::*;
 
     #[test]

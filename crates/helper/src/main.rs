@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 struct Active {
@@ -28,6 +28,18 @@ struct State {
     next_conn: AtomicU64,
     allowed_uids: Vec<u32>,
     once: bool,
+    /// Authorised connections that are open right now (the pkexec `--once`
+    /// helper serves several: the session lease AND the DNS-bypass pump).
+    conns: AtomicUsize,
+}
+
+/// A `--once` helper (started through pkexec) ends only when the last client is
+/// gone **and** nobody owns a TUN any more. v0.2.0 exited as soon as *any*
+/// connection closed, which killed the helper under a live TUN (leaving
+/// nftables, the kill switch and /etc/resolv.conf behind) whenever the
+/// bypass-pump's second connection closed.
+fn should_exit(once: bool, open_conns: usize, tun_active: bool) -> bool {
+    once && open_conns == 0 && !tun_active
 }
 
 fn peer_cred(s: &UnixStream) -> Option<(u32, u32)> {
@@ -107,6 +119,7 @@ fn handle(st: Arc<State>, stream: UnixStream) {
         );
         return;
     }
+    st.conns.fetch_add(1, Ordering::SeqCst);
     let mut r = BufReader::new(stream);
     let mut line = String::new();
     // only the connection that installed the anti-WebRTC block may lift it
@@ -184,6 +197,24 @@ fn handle(st: Arc<State>, stream: UnixStream) {
                 Ok(()) => Response::ok(),
                 Err(e) => Response::err(format!("{e:#}")),
             },
+            Ok(Request::SetChain { chain }) => {
+                let mut g = st.active.lock().unwrap_or_else(|e| e.into_inner());
+                match g.as_mut() {
+                    Some(a) if a.owner == conn => {
+                        let mut np = a.params.clone();
+                        np.chain = chain;
+                        match tun::set_chain(&np) {
+                            Ok(()) => {
+                                a.params = np;
+                                Response::ok()
+                            }
+                            Err(e) => Response::err(format!("{e:#}")),
+                        }
+                    }
+                    Some(_) => Response::err("another client owns the TUN"),
+                    None => Response::err("the TUN is not up"),
+                }
+            }
             Ok(Request::GrantMarkCap { path }) => match tun::grant_mark_cap(&path, uid) {
                 Ok(()) => Response::ok(),
                 Err(e) => Response::err(format!("{e:#}")),
@@ -198,7 +229,13 @@ fn handle(st: Arc<State>, stream: UnixStream) {
     if owns_udp_block {
         tun::unblock_udp();
     }
-    if st.once {
+    let left = st.conns.fetch_sub(1, Ordering::SeqCst) - 1;
+    let tun_active = st
+        .active
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    if should_exit(st.once, left, tun_active) {
         std::process::exit(0);
     }
 }
@@ -236,6 +273,7 @@ fn serve(once: bool, mut allowed: Vec<u32>) -> Result<()> {
         next_conn: AtomicU64::new(1),
         allowed_uids: allowed,
         once,
+        conns: AtomicUsize::new(0),
     });
     let l = listener()?;
     eprintln!("sepehr-helper {} ready", sepehr_core::VERSION);
@@ -258,6 +296,16 @@ fn main() -> Result<()> {
                 .collect();
             serve(once, allowed)
         }
+        Some("print-nft") => {
+            // CI: `sepehr-helper print-nft [--chain] <name>` prints one generated ruleset
+            let chain = args.iter().any(|a| a == "--chain");
+            for (name, rules) in tun::print_all_rulesets(chain) {
+                if args.last().map(|a| a == name).unwrap_or(false) {
+                    print!("{rules}");
+                }
+            }
+            Ok(())
+        }
         Some("cleanup") => {
             tun::cleanup_stale();
             Ok(())
@@ -267,8 +315,35 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("usage: sepehr-helper serve [--once] [--allow-uid N] | cleanup | version");
+            eprintln!("usage: sepehr-helper serve [--once] [--allow-uid N] | cleanup | print-nft [--chain] NAME | version");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_exit;
+
+    #[test]
+    fn once_helper_survives_the_bypass_pump_closing() {
+        // the pump connection closed, the session lease (TUN owner) is still open
+        assert!(!should_exit(true, 1, true));
+        // the pump closed first and the TUN is still up with no other connection
+        assert!(!should_exit(true, 0, true), "never exit under a live TUN");
+    }
+
+    #[test]
+    fn once_helper_exits_only_when_everything_is_gone() {
+        assert!(should_exit(true, 0, false));
+        assert!(
+            !should_exit(true, 1, false),
+            "another client is still connected"
+        );
+    }
+
+    #[test]
+    fn the_systemd_helper_never_exits() {
+        assert!(!should_exit(false, 0, false));
     }
 }

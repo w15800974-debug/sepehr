@@ -71,6 +71,10 @@
             <button data-v="tun" data-i18n="routing_tun">تونل کامل (TUN)</button>
           </div>
           <p class="hint" id="routing-hint"></p>
+          <div class="sw-row" id="sw-row">
+            <button class="chip" id="chip-region" hidden></button>
+            <button class="btn small warn" id="btn-rotate" hidden data-i18n="rotate">تعویض سرور / تغییر IP</button>
+          </div>
         </div>
 
         <div class="card glass chain-card">
@@ -157,6 +161,15 @@
 
       <!-- ============================= SETTINGS ============================= -->
       <section class="view" id="view-settings">
+        <div class="card glass" id="upd-card">
+          <h3 data-i18n="upd_title">به‌روزرسانی برنامه</h3>
+          <div class="row">
+            <div class="row-t"><b data-i18n="upd_current">نسخه فعلی</b><small id="upd-ver" dir="ltr"></small></div>
+            <button class="btn" id="btn-upd-check" data-i18n="upd_check">بررسی نسخه جدید</button>
+          </div>
+          <div class="upd-box" id="upd-box" hidden></div>
+        </div>
+
         <div class="card glass">
           <h3 data-i18n="appearance">ظاهر</h3>
           <div class="row">
@@ -180,6 +193,12 @@
           <div id="toggles"></div>
         </div>
 
+        <div class="card glass" id="lan-card" hidden>
+          <h3 data-i18n="lan_title">اشتراک‌گذاری LAN</h3>
+          <p class="hint" data-i18n="lan_note">پس از اتصال فعال می‌شود؛ در گوشی یک پروکسی HTTP با این مشخصات بسازید یا QR را اسکن کنید.</p>
+          <div class="lan-box" id="lan-box"></div>
+        </div>
+
         <details class="card glass adv" id="adv">
           <summary><span data-i18n="advanced">تنظیمات پیشرفته</span><svg class="chev"><use href="#i-chev" /></svg></summary>
           <div id="toggles-adv"></div>
@@ -194,6 +213,27 @@
           <div class="row col" id="row-lanpw" hidden>
             <div class="row-t"><b data-i18n="lan_password">گذرواژه اشتراک LAN</b><small data-i18n="lan_user">نام کاربری: sepehr</small></div>
             <input id="in-lanpw" class="input" dir="ltr" />
+          </div>
+          <div class="row col" id="row-split">
+            <div class="row-t"><b data-i18n="split_title">Split Tunneling</b><small data-i18n="split_hint">IP، CIDR یا دامنه: مستقیم (بدون تونل) یا مسدود. IP/CIDR فقط در حالت TUN اثر دارد.</small></div>
+            <div class="add-row">
+              <select id="split-kind" class="input"><option value="direct" data-i18n="split_direct">مستقیم</option><option value="block" data-i18n="split_block">مسدود</option></select>
+              <input id="split-in" class="input" dir="ltr" data-i18n-ph="split_ph" placeholder="1.2.3.0/24 · example.com" />
+              <button class="btn small" id="split-add" data-i18n="split_add">افزودن</button>
+            </div>
+            <div class="tags" id="split-tags"></div>
+          </div>
+          <div class="row col" id="row-dns">
+            <div class="row-t"><b data-i18n="dns_title">سرور DNS (حالت TUN)</b><small data-i18n="dns_hint">ریزالور مجازی تونل از این سرورها (از مسیر امن) می‌پرسد.</small></div>
+            <select id="dns-sel" class="input">
+              <option value="" data-i18n="dns_default">پیش‌فرض (Cloudflare + Google + Quad9)</option>
+              <option value="1.1.1.1,1.0.0.1">Cloudflare</option>
+              <option value="8.8.8.8,8.8.4.4">Google</option>
+              <option value="9.9.9.9,149.112.112.112">Quad9</option>
+              <option value="94.140.14.14,94.140.15.15">AdGuard</option>
+              <option value="custom" data-i18n="dns_custom">سفارشی…</option>
+            </select>
+            <input id="dns-custom" class="input" dir="ltr" hidden data-i18n-ph="dns_ph" placeholder="1.1.1.1, 9.9.9.9" />
           </div>
           <div class="row col">
             <div class="row-t"><b data-i18n="env_cmds">دستورات env ترمینال</b>
@@ -212,6 +252,14 @@
             <button class="btn" id="btn-diag"><svg class="mini"><use href="#i-pulse" /></svg> <span data-i18n="run_test">اجرای تست</span></button>
           </div>
           <div id="diag-out" class="diag-out"></div>
+        </div>
+        <div class="card glass">
+          <h3 data-i18n="mem_title" style="margin:0 0 4px">حافظه هوشمند</h3>
+          <p class="hint" data-i18n="mem_hint">تاکتیک‌های آموخته‌شدهٔ هر شبکه (memory.json) را پاک می‌کند تا برنامه دوباره از صفر یاد بگیرد. فقط در حالت قطع.</p>
+          <div class="sw-row">
+            <button class="btn small" id="btn-mem" data-i18n="mem_reset">پاک‌سازی حافظه هوشمند</button>
+            <button class="btn small ghost" id="btn-mem-warp" data-i18n="mem_reset_warp">پاک‌سازی + ریست هویت WARP</button>
+          </div>
         </div>
         <div class="card glass">
           <div class="row">

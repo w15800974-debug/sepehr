@@ -54,7 +54,7 @@ pub struct Shim {
     pub cache: dns::Cache,
     pub stats: ShimStats,
     /// Aether-only mode: non-DNS UDP is relayed to this SOCKS5 server.
-    pub udp_upstream: Option<SocketAddr>,
+    udp_upstream: RwLock<Option<SocketAddr>>,
     /// Addresses of Iranian domains are reported here so the helper can add
     /// them to the kernel's direct-route set (DNS-aware bypass).
     pub bypass_tx: Option<UnboundedSender<BypassMsg>>,
@@ -87,9 +87,37 @@ impl Shim {
             routes,
             cache: dns::Cache::default(),
             stats: ShimStats::default(),
-            udp_upstream,
+            udp_upstream: RwLock::new(udp_upstream),
             bypass_tx,
         })
+    }
+
+    /// Same as [`Shim::build`] with user-chosen resolvers (empty = built-in).
+    pub fn build_with_resolvers(
+        egress: Arc<RwLock<SocketAddr>>,
+        routes: Arc<RouteIndex>,
+        drop_aaaa: bool,
+        udp_upstream: Option<SocketAddr>,
+        bypass_tx: Option<UnboundedSender<BypassMsg>>,
+        resolvers: Vec<SocketAddr>,
+    ) -> Arc<Self> {
+        let mut s = Self::build(egress, routes, drop_aaaa, udp_upstream, bypass_tx);
+        if !resolvers.is_empty() {
+            if let Some(m) = Arc::get_mut(&mut s) {
+                m.resolvers = resolvers;
+            }
+        }
+        s
+    }
+
+    /// Where non-DNS UDP goes right now (`None` in chain mode: Psiphon has no UDP).
+    pub fn udp_upstream(&self) -> Option<SocketAddr> {
+        *self.udp_upstream.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Live switch of the UDP relay (hot-switch Aether ↔ Aether + Psiphon).
+    pub fn set_udp_upstream(&self, up: Option<SocketAddr>) {
+        *self.udp_upstream.write().unwrap_or_else(|e| e.into_inner()) = up;
     }
 
     /// DNS-aware bypass: remember where a "direct" domain lives.
@@ -262,7 +290,7 @@ pub async fn serve_udp_associate(mut ctl: TcpStream, shim: Arc<Shim>) {
                             let _ = sock.send_to(&pkt, from).await;
                         }
                     });
-                } else if let Some(server) = shim.udp_upstream {
+                } else if let Some(server) = shim.udp_upstream() {
                     if upstream.is_none() && !upstream_tried {
                         upstream_tried = true;
                         upstream = open_upstream(server).await;

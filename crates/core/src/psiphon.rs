@@ -321,6 +321,13 @@ impl Psiphon {
         }
     }
 
+    /// Use a `Health` that is shared with the bridges (needed for the live
+    /// Aether → Aether + Psiphon switch, where the bridges already exist).
+    pub fn with_health(mut self, health: Arc<Health>) -> Self {
+        self.health = health;
+        self
+    }
+
     pub fn socks_port(&self) -> u16 {
         self.shared.socks_port.load(Ordering::Relaxed)
     }

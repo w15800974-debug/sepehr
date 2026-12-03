@@ -173,7 +173,7 @@ pub async fn run_controller<F, Fut>(
         ctl.tick(bps);
         ticks += 1;
         // probe only while upload is loaded (that is when bufferbloat shows) and every 5 s for the baseline
-        if ctl.loaded(bps) || ticks % 5 == 1 {
+        if ctl.loaded(bps) || ticks % crate::probe_period(bps) == 1 {
             if let Some(rtt) = probe().await {
                 ctl.sample(start.elapsed().as_millis() as u64, rtt, bps);
             }

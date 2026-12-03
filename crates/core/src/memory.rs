@@ -38,6 +38,30 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Wipe the smart memory (`memory.json`: proven/failed tactics per network) and,
+/// when asked, the WARP identity files so Aether registers a fresh one.
+/// Returns what was removed. Must not run while a session is live.
+pub fn reset(warp_identity: bool) -> std::io::Result<Vec<String>> {
+    let mut done = vec![];
+    let m = crate::paths::memory_file();
+    if m.exists() {
+        std::fs::remove_file(&m)?;
+        done.push("memory.json".to_string());
+    }
+    if warp_identity {
+        if let Ok(rd) = std::fs::read_dir(crate::paths::aether_dir()) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().map(|x| x == "toml").unwrap_or(false) {
+                    std::fs::remove_file(&p)?;
+                    done.push(e.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    Ok(done)
+}
+
 impl Memory {
     pub fn load() -> Self {
         std::fs::read(crate::paths::memory_file())

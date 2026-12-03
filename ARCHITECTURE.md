@@ -48,7 +48,31 @@ and refuses any non-loopback relay.
 * **Both modes** now route hev through the shim (0.1.0 skipped it for Aether-only, which left `198.18.0.2:53` unanswered — a system-wide DNS black hole).
   In Aether-only mode the shim answers DNS itself and relays every other UDP datagram, unchanged, to Aether's own SOCKS5 `UDP ASSOCIATE` (QUIC keeps working).
 
-## Known limits (v0.2.0)
+## v0.3.0 additions
+
+**Live commands.** `Session` owns an `mpsc` command channel (`Command::SetMode`, `Command::Rotate`). `monitor()` selects over cancel, network events, commands and the 1 s tick.
+Hot-add (`hot_add_psiphon`): start Psiphon on its own port (upstream `socks5://127.0.0.1:1819`) → move `egress` → run the connection gate (roll back on failure) →
+`Shim::set_udp_upstream(None)` → helper `SetChain{chain:true}`. Hot-remove is the mirror image; Psiphon is stopped last so in-flight Aether flows are never cut.
+One `Health` object is shared by the bridges and whichever Psiphon instance exists, so the bridges need no rebuild.
+`SetChain` is atomic on the kernel side: `table inet sepehr` + `delete table inet sepehr` + the new table in one `nft -f` transaction.
+
+**Helper lease.** `State.conns` counts authorised connections; `should_exit(once, conns, tun_active)` is the only exit rule of a `--once` helper. The pump's second connection is therefore harmless.
+`monitor()` calls `Request::Status` every 3 s in TUN mode (`tun_health_verdict`).
+
+**Single instance / background.** `tauri-plugin-single-instance` is the first plugin. The window is created at runtime (`WebviewWindowBuilder`, `windows: []` in `tauri.conf.json`);
+`CloseRequested` is not prevented, so the WebView is destroyed, and `RunEvent::ExitRequested{code: None}` is prevented to keep the tray alive. `set_ui_visible(false)` lengthens the probe period.
+`sysproxy::recover` runs only when `control::is_running_blocking()` is false.
+
+**Updater.** `updater.rs`: `check()` → `parse_release()`; `download_and_install()` downloads `SHA256SUMS.txt` and the asset (HTTPS, GitHub hosts only, size caps), `verify_file()` must pass, then
+`pkexec apt-get/dpkg` / `pkexec rpm -U` / `rename()` over `$APPIMAGE`. While connected the requests use `socks5h://<bridge>`.
+
+**LAN QR.** `lan.rs`: `local_ip()` (UDP connect trick, no packet sent) + `qrcode` crate rendered to an inline SVG; no network involved.
+
+**Routing settings.** `split_direct_domains` / `split_block_domains` feed `RouteIndex.user_direct/user_block`; `dns_servers` feed `Shim::build_with_resolvers`.
+
+**CI.** `sepehr-helper print-nft [--chain] <name>` prints every generated ruleset; CI runs `nft -c -f` on each inside a fresh network namespace.
+
+## Known limits (v0.3.0)
 x86_64 only; the AppImage depends on the host WebKitGTK. Domain bypass in TUN mode trusts the shim's (tunnelled) DNS answer for Iranian domains, so
 CDN addresses shared with foreign sites can become direct for 15 minutes. `sepehr bypass` in TUN mode needs `sg` and membership of the group `sepehr`.
 `netwatch.rs` is event-driven where possible (`ip monitor`, logind `PrepareForSleep` via `busctl`) with route + clock polling as the fallback.

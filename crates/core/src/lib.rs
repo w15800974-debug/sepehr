@@ -17,6 +17,7 @@ pub mod diagnose;
 pub mod dns;
 pub mod engine;
 pub mod ipc;
+pub mod lan;
 pub mod log;
 pub mod memory;
 pub mod netwatch;
@@ -31,7 +32,26 @@ pub mod signals;
 pub mod socks;
 pub mod sysproxy;
 pub mod tunshim;
+pub mod updater;
 pub mod uplink;
+
+/// `false` while the GUI window is closed (tray only). Background probing then
+/// slows down: nobody is watching the numbers and an idle link needs no pings.
+static UI_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_ui_visible(v: bool) {
+    UI_VISIBLE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Seconds between latency probes: 5 s while someone watches or traffic flows,
+/// 25 s when the window is hidden and the link is quiet.
+pub fn probe_period(bytes_per_s: f64) -> u64 {
+    if UI_VISIBLE.load(std::sync::atomic::Ordering::Relaxed) || bytes_per_s > 8192.0 {
+        5
+    } else {
+        25
+    }
+}
 
 /// Product version, shared by every binary.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

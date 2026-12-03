@@ -52,6 +52,11 @@ pub enum Request {
     BypassAdd {
         ips: Vec<String>,
     },
+    /// Hot-switch between Aether-only (`chain: false`) and Aether + Psiphon
+    /// (`chain: true`) while the TUN stays up: only the QUIC rule changes.
+    SetChain {
+        chain: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
