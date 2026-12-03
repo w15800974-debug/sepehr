@@ -12,7 +12,7 @@ ExecStopPost=-/usr/libexec/sepehr/sepehr-helper cleanup
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_SETFCAP
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_SETFCAP
 NoNewPrivileges=yes
-ProtectHome=read-only
+# (no ProtectHome: granting CAP_NET_ADMIN to a user-owned Aether copy must write its xattr)
 PrivateTmp=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes

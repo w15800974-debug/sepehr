@@ -35,13 +35,20 @@ and refuses any non-loopback relay.
 ## TUN details
 * `ip rule add priority 100 fwmark 0xff lookup main` — Aether (run with `--mark 0xff`) bypasses the TUN, so no loop. `--mark` needs CAP_NET_ADMIN: packages
   `setcap cap_net_admin+ep` Aether; otherwise the helper grants it to a user-owned copy.
-* Policy: LAN/Iran CIDRs and split-tunnel uids (priority 90/95) → main; everything else → table 7777 → `sepehr0`.
+* Policy: split-tunnel uids (priority 95) and packets marked `0xfe` (priority 90) → main; everything else → table 7777 → `sepehr0`.
+  LAN/Iran/split CIDRs are **not** `ip rule`s any more: one nftables `interval` set (`table ip sepehr_rt`, `type route hook output`, kernel O(log N)) sets `meta mark 0xfe`
+  on matching packets (engine sockets with mark 0xff are never touched). The same table holds a timeout set filled by the shim from DNS answers of Iranian domains
+  (**DNS-aware bypass**, acknowledged before the answer reaches the app) and a `meta skgid <sepehr>` rule behind `sepehr bypass <cmd>`.
+* `rp_filter`: `sepehr0` gets `rp_filter=0`; if `all.rp_filter=1` it is loosened to 2 while the tunnel is up (the effective value is the max) and restored on teardown/crash cleanup.
+* DNS without systemd-resolved: `/etc/resolv.conf` is replaced, a NetworkManager runtime drop-in (`rc-manager=unmanaged`) is installed and a guard thread re-asserts the file if something rewrites it.
 * **Psiphon + TUN trap**: Psiphon only understands SOCKS `CONNECT`. hev sends all UDP (hence DNS) as `UDP ASSOCIATE`. The *shim* (`tunshim.rs`) answers it:
   UDP :53 → DNS-over-TCP **inside** Psiphon (no leak, small cache), `AAAA` → NODATA, ads → NXDOMAIN, UDP :443 dropped (plus an nft `reject` for an instant ICMP unreachable) so browsers fall back to TCP.
   IPv6 is rejected by nftables on the TUN path. The system resolver is pointed at 198.18.0.2 (in the TUN subnet) via `resolvectl`, with a `/etc/resolv.conf` fallback that is restored afterwards.
 * Optional kill switch: dedicated nft table, allows only `lo`, `sepehr0`, mark 0xff, LAN and DHCP. Anti-WebRTC (proxy mode): STUN/TURN ports refused for the user.
-* In **Aether-only TUN** mode hev talks to Aether directly (it supports UDP); ad blocking at DNS level is a chain-mode feature.
+* **Both modes** now route hev through the shim (0.1.0 skipped it for Aether-only, which left `198.18.0.2:53` unanswered — a system-wide DNS black hole).
+  In Aether-only mode the shim answers DNS itself and relays every other UDP datagram, unchanged, to Aether's own SOCKS5 `UDP ASSOCIATE` (QUIC keeps working).
 
-## Known limits (v0.1.0)
-x86_64 only; Iranian-domain bypass in TUN mode works by destination CIDR (domain bypass needs the proxy bridge); the AppImage depends on the host WebKitGTK.
-Reconnect on network change / resume uses route + clock polling (`netwatch.rs`), not D-Bus.
+## Known limits (v0.2.0)
+x86_64 only; the AppImage depends on the host WebKitGTK. Domain bypass in TUN mode trusts the shim's (tunnelled) DNS answer for Iranian domains, so
+CDN addresses shared with foreign sites can become direct for 15 minutes. `sepehr bypass` in TUN mode needs `sg` and membership of the group `sepehr`.
+`netwatch.rs` is event-driven where possible (`ip monitor`, logind `PrepareForSleep` via `busctl`) with route + clock polling as the fallback.

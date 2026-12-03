@@ -48,6 +48,10 @@ pub enum Request {
     GrantMarkCap {
         path: String,
     },
+    /// DNS-aware bypass: addresses of Iranian domains that must go out directly.
+    BypassAdd {
+        ips: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -186,6 +190,11 @@ mod tests {
         assert_eq!(j, r#"{"cmd":"block_udp","uid":1000}"#);
         let back: Request = serde_json::from_str(r#"{"cmd":"down"}"#).unwrap();
         assert_eq!(back, Request::Down);
+        let j = serde_json::to_string(&Request::BypassAdd {
+            ips: vec!["1.2.3.4".into()],
+        })
+        .unwrap();
+        assert_eq!(j, r#"{"cmd":"bypass_add","ips":["1.2.3.4"]}"#);
     }
 
     #[tokio::test]

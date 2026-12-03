@@ -16,7 +16,7 @@ use crate::memory::{self, Memory};
 use crate::plan::{self, Context, Dpi, Knowledge, Quality, Tactic};
 use crate::psiphon::{self, Psiphon, PsiphonSpec};
 use crate::routes::RouteIndex;
-use crate::tunshim::{self, Shim};
+use crate::tunshim::{self, BypassMsg, Shim};
 use crate::uplink::{self, Uplink};
 use crate::{
     log, netwatch, paths, procguard, regions, sysproxy, FWMARK, SHIM_PORT, STAGE1_PORT, TUN_MTU,
@@ -24,8 +24,8 @@ use crate::{
 };
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::collections::{HashMap, VecDeque};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -49,6 +49,7 @@ pub enum Phase {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Status {
     pub phase: Phase,
     pub message: String,
@@ -75,6 +76,14 @@ pub struct Status {
     pub uptime_s: u64,
     pub knowledge: String,
     pub pid: u32,
+    /// tunshim counters (TUN mode): DNS answered, ads refused, QUIC rejected, other UDP dropped.
+    pub dns_answered: u64,
+    pub ads_blocked: u64,
+    pub quic_rejected: u64,
+    pub udp_dropped: u64,
+    /// Set when this status comes from a session owned by another process (CLI).
+    #[serde(default)]
+    pub attached: bool,
 }
 
 pub struct Session {
@@ -362,6 +371,12 @@ async fn monitor(
                     s.uptime_s = t0.elapsed().as_secs();
                     if let Some(p) = ping { s.ping_ms = p; s.jitter_ms = jitter; }
                     if !region.is_empty() { s.region_connected = region.clone(); }
+                    if let Some(sh) = &live.shim {
+                        s.dns_answered = sh.stats.dns_answered.load(Ordering::Relaxed);
+                        s.ads_blocked = sh.stats.ads_blocked.load(Ordering::Relaxed);
+                        s.quic_rejected = sh.stats.quic_rejected.load(Ordering::Relaxed);
+                        s.udp_dropped = sh.stats.udp_dropped.load(Ordering::Relaxed);
+                    }
                     s.stage1 = true;
                 });
             }
@@ -389,6 +404,7 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
     // stale listeners of ours from a crashed run
     procguard::reclaim_port(STAGE1_PORT, &[engine::EXE_NAME]);
     procguard::reclaim_port(settings.bridge_port, &["sepehr", "sepehr-desktop"]);
+    procguard::reclaim_port(SHIM_PORT, &["sepehr", "sepehr-desktop"]);
 
     // TUN: get the privileged helper first (so the Polkit prompt is not at the end)
     let mut helper = None;
@@ -564,8 +580,19 @@ async fn finish_establish(
         bridges.push(b);
     }
     let mut shim = None;
-    if tun && chain {
-        let s = Shim::new(egress.clone(), routes.clone(), true);
+    if tun {
+        // The shim answers the virtual resolver (198.18.0.2) in BOTH modes.
+        // v0.1.0 skipped it for Aether-only, so DNS went to an unreachable
+        // address and the whole system lost name resolution.
+        let upstream = shim_udp_upstream(chain, egress_addr);
+        let bypass_tx = if settings.bypass_iran {
+            let (btx, brx) = tokio::sync::mpsc::unbounded_channel::<BypassMsg>();
+            tokio::spawn(bypass_pump(brx));
+            Some(btx)
+        } else {
+            None
+        };
+        let s = Shim::build(egress.clone(), routes.clone(), true, upstream, bypass_tx);
         bridges.push(
             bridge::start(BridgeConfig {
                 listen: ([127, 0, 0, 1], SHIM_PORT).into(),
@@ -629,11 +656,8 @@ async fn finish_establish(
     let mut system_proxy = false;
     if tun {
         say(tx, Phase::Connecting, "bringing up the TUN interface…");
-        let relay = if chain {
-            format!("127.0.0.1:{SHIM_PORT}")
-        } else {
-            format!("127.0.0.1:{STAGE1_PORT}")
-        };
+        // hev always talks to the shim: DNS, ad block and (Aether-only) UDP relay live there
+        let relay = tun_relay();
         let mut bypass: Vec<String> = [
             "10.0.0.0/8",
             "172.16.0.0/12",
@@ -701,6 +725,60 @@ async fn finish_establish(
         system_proxy,
         stop_uplink,
     ))
+}
+
+/// The SOCKS5 endpoint hev-socks5-tunnel talks to: always the shim.
+pub fn tun_relay() -> String {
+    format!("127.0.0.1:{SHIM_PORT}")
+}
+
+/// Where the shim relays non-DNS UDP: Aether itself in Aether-only mode
+/// (Psiphon cannot carry UDP, so chain mode drops it).
+pub fn shim_udp_upstream(chain: bool, stage1: SocketAddr) -> Option<SocketAddr> {
+    (!chain).then_some(stage1)
+}
+
+// ------------------------------------------------- DNS-aware bypass pump --
+
+/// Forwards the addresses of Iranian domains (seen by the shim) to the helper's
+/// nftables set. Uses its own helper connection; addresses are re-sent only
+/// when their 15-minute kernel timeout is about to run out.
+async fn bypass_pump(mut rx: tokio::sync::mpsc::UnboundedReceiver<BypassMsg>) {
+    let mut client: Option<ipc::Client> = None;
+    let mut seen: HashMap<Ipv4Addr, Instant> = HashMap::new();
+    while let Some((ips, ack)) = rx.recv().await {
+        let now = Instant::now();
+        if seen.len() > 20_000 {
+            seen.clear();
+        }
+        let fresh: Vec<String> = ips
+            .into_iter()
+            .filter(|ip| {
+                let stale = seen
+                    .get(ip)
+                    .map(|t| now.duration_since(*t) > Duration::from_secs(600))
+                    .unwrap_or(true);
+                if stale {
+                    seen.insert(*ip, now);
+                }
+                stale
+            })
+            .map(|ip| ip.to_string())
+            .collect();
+        if !fresh.is_empty() {
+            if client.is_none() {
+                client = ipc::Client::connect_to(std::path::Path::new(ipc::HELPER_SOCKET))
+                    .await
+                    .ok();
+            }
+            if let Some(c) = client.as_mut() {
+                if c.call(&Request::BypassAdd { ips: fresh }).await.is_err() {
+                    client = None;
+                }
+            }
+        }
+        let _ = ack.send(());
+    }
 }
 
 // ----------------------------------------------------- mark capability -----
@@ -1164,6 +1242,22 @@ mod tests {
         for i in 0..4 {
             assert_ne!(race_ports(i), STAGE1_PORT);
         }
+    }
+
+    #[test]
+    fn aether_only_tun_goes_through_the_shim_so_dns_cannot_black_hole() {
+        // regression for v0.1.0: relay was STAGE1_PORT, so 198.18.0.2:53 never got an answer
+        assert_eq!(tun_relay(), format!("127.0.0.1:{SHIM_PORT}"));
+        let stage1: SocketAddr = ([127, 0, 0, 1], STAGE1_PORT).into();
+        assert_eq!(shim_udp_upstream(false, stage1), Some(stage1));
+        assert_eq!(shim_udp_upstream(true, stage1), None);
+    }
+
+    #[test]
+    fn status_from_an_older_session_still_parses() {
+        let s: Status = serde_json::from_str(r#"{"phase":"connected","message":"x"}"#).unwrap();
+        assert_eq!(s.phase, Phase::Connected);
+        assert!(!s.attached && s.dns_answered == 0);
     }
 
     #[test]

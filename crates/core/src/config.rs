@@ -50,6 +50,10 @@ pub struct Settings {
     pub split_bypass_uids: Vec<u32>,
     pub split_bypass_cidrs: Vec<String>,
     pub lang: String,
+    /// Pinned Psiphon exit countries (shown first in the picker).
+    pub favorites: Vec<String>,
+    /// `"dark"` or `"light"`.
+    pub theme: String,
 }
 
 impl Default for Settings {
@@ -73,6 +77,8 @@ impl Default for Settings {
             split_bypass_uids: vec![],
             split_bypass_cidrs: vec![],
             lang: "fa".into(),
+            favorites: vec![],
+            theme: "dark".into(),
         }
     }
 }
@@ -101,6 +107,16 @@ impl Settings {
         if !["fa", "en"].contains(&self.lang.as_str()) {
             self.lang = "fa".into();
         }
+        if !["dark", "light"].contains(&self.theme.as_str()) {
+            self.theme = "dark".into();
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.favorites = self
+            .favorites
+            .iter()
+            .map(|f| regions::normalize(f))
+            .filter(|f| !f.is_empty() && seen.insert(f.clone()))
+            .collect();
         self
     }
 
@@ -161,9 +177,19 @@ mod tests {
             ],
             ech: Some("a b; c".into()),
             lang: "zz".into(),
+            theme: "neon".into(),
+            favorites: vec![
+                "de".into(),
+                "DE".into(),
+                "'; x".into(),
+                "".into(),
+                "NL".into(),
+            ],
             ..Default::default()
         }
         .sanitize();
+        assert_eq!(s.theme, "dark");
+        assert_eq!(s.favorites, vec!["DE", "NL"]);
         assert_eq!(s.region, "");
         assert_eq!(s.bridge_port, crate::BRIDGE_PORT);
         assert!(s.lan_password.len() >= 6);

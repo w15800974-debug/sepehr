@@ -88,9 +88,7 @@ mkdir -p %{buildroot}
 cp -a $R/. %{buildroot}/
 
 %post
-getent group sepehr >/dev/null || groupadd -r sepehr || :
-command -v setcap >/dev/null 2>&1 && setcap cap_net_admin+ep /usr/libexec/sepehr/aether || :
-systemctl daemon-reload >/dev/null 2>&1 || :
+$(grep -v '^#!' packaging/deb-postinst | grep -v '^set -e')
 
 %preun
 [ -x /usr/libexec/sepehr/sepehr-helper ] && /usr/libexec/sepehr/sepehr-helper cleanup || :

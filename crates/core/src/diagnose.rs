@@ -81,6 +81,108 @@ async fn direct_trace() -> Option<engine::GateInfo> {
     (!g.ip.is_empty()).then_some(g)
 }
 
+/// Real latency through the proxy: (average ms, jitter ms, loss %) over `n` probes.
+pub fn summarize_pings(samples: &[Option<f64>]) -> Option<(f64, f64, f64)> {
+    if samples.is_empty() {
+        return None;
+    }
+    let ok: Vec<f64> = samples.iter().flatten().copied().collect();
+    let loss = 100.0 * (samples.len() - ok.len()) as f64 / samples.len() as f64;
+    if ok.is_empty() {
+        return Some((0.0, 0.0, loss));
+    }
+    let avg = ok.iter().sum::<f64>() / ok.len() as f64;
+    let jitter = if ok.len() > 1 {
+        ok.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f64>() / (ok.len() - 1) as f64
+    } else {
+        0.0
+    };
+    Some((avg, jitter, loss))
+}
+
+/// Is the current user allowed to use `sepehr-helper` (member of `sepehr` or root)?
+fn helper_access() -> (bool, String) {
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    if uid == 0 {
+        return (true, "running as root".into());
+    }
+    let name = std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|p| {
+            p.lines().find_map(|l| {
+                let f: Vec<&str> = l.split(':').collect();
+                (f.len() > 2 && f[2].parse::<u32>().ok() == Some(uid)).then(|| f[0].to_string())
+            })
+        })
+        .unwrap_or_default();
+    let member = std::fs::read_to_string("/etc/group")
+        .map(|g| {
+            g.lines().any(|l| {
+                let f: Vec<&str> = l.split(':').collect();
+                f.len() > 3 && f[0] == "sepehr" && f[3].split(',').any(|m| m == name)
+            })
+        })
+        .unwrap_or(false);
+    if member {
+        (true, format!("{name} is in the 'sepehr' group"))
+    } else {
+        (
+            false,
+            format!("{name} is not in the 'sepehr' group — TUN mode will ask Polkit each time (fix: sudo usermod -aG sepehr {name}, then log in again)"),
+        )
+    }
+}
+
+fn aether_has_cap() -> (bool, String) {
+    let Some(bin) = paths::find_binary(engine::EXE_NAME) else {
+        return (false, "aether not found".into());
+    };
+    let user_copy = paths::data_dir().join("bin").join(engine::EXE_NAME);
+    for p in [bin, user_copy] {
+        if let Ok(o) = std::process::Command::new("getcap").arg(&p).output() {
+            if String::from_utf8_lossy(&o.stdout).contains("cap_net_admin") {
+                return (true, format!("cap_net_admin on {}", p.display()));
+            }
+        }
+    }
+    (
+        false,
+        "no cap_net_admin yet (granted automatically through the helper on the first TUN connect)"
+            .into(),
+    )
+}
+
+/// Ask the virtual resolver (198.18.0.2) a real question: proves DNS works in TUN mode.
+fn virtual_resolver_answers() -> bool {
+    use std::net::UdpSocket;
+    let Ok(s) = UdpSocket::bind("0.0.0.0:0") else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(4)));
+    let q = crate::dns::build_query(0x5E0B, "cloudflare.com", crate::dns::TYPE_A);
+    if s.send_to(&q, (crate::tunshim::VIRTUAL_DNS, 53)).is_err() {
+        return false;
+    }
+    let mut b = [0u8; 1500];
+    matches!(s.recv_from(&mut b), Ok((n, _)) if n >= 12 && b[3] & 0x0F == 0)
+}
+
+fn system_dns_points_at_tunnel() -> bool {
+    let v = crate::tunshim::VIRTUAL_DNS.to_string();
+    if std::fs::read_to_string("/etc/resolv.conf")
+        .map(|c| c.lines().any(|l| l.trim() == format!("nameserver {v}")))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    std::process::Command::new("resolvectl")
+        .args(["dns", crate::TUN_NAME])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&v))
+        .unwrap_or(false)
+}
+
 /// Run every check. `bridge` is the local proxy address when a session is up.
 pub async fn run(bridge: Option<SocketAddr>) -> Report {
     let mut r = Report::default();
@@ -205,6 +307,67 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
         );
     }
 
+    // real latency / jitter / packet loss through the proxy
+    if let Some(b) = bridge {
+        let mut samples = Vec::new();
+        for _ in 0..8 {
+            samples.push(engine::ping_ms(b).await);
+        }
+        if let Some((avg, jitter, loss)) = summarize_pings(&samples) {
+            r.add(
+                "latency / jitter / loss",
+                loss < 50.0,
+                format!("{avg:.0} ms average, {jitter:.0} ms jitter, {loss:.0}% loss (8 probes)"),
+            );
+        }
+    }
+
+    // DNS leak test + helper / capability state
+    if std::path::Path::new(&format!("/sys/class/net/{}", crate::TUN_NAME)).exists() {
+        let answers = tokio::task::spawn_blocking(virtual_resolver_answers)
+            .await
+            .unwrap_or(false);
+        r.add(
+            "virtual resolver (198.18.0.2)",
+            answers,
+            if answers {
+                "answers inside the tunnel"
+            } else {
+                "no answer — DNS would be dead system-wide; reconnect"
+            },
+        );
+        let points = system_dns_points_at_tunnel();
+        r.add(
+            "DNS leak (TUN)",
+            points,
+            if points {
+                "system resolver is the tunnel's resolver: queries cannot leave outside"
+            } else {
+                "the system resolver is NOT the tunnel's: DNS may leak"
+            },
+        );
+    } else if bridge.is_some() {
+        r.add(
+            "DNS leak (proxy)",
+            true,
+            "proxy-aware apps send domain names to the proxy; other apps use the system resolver — use TUN mode for full coverage",
+        );
+    }
+    let (acc_ok, acc) = helper_access();
+    r.add("helper access (group sepehr)", acc_ok, acc);
+    let socket_ok = std::path::Path::new(crate::ipc::HELPER_SOCKET).exists();
+    r.add(
+        "sepehr-helper.socket",
+        socket_ok,
+        if socket_ok {
+            "listening"
+        } else {
+            "not active — run: sudo systemctl enable --now sepehr-helper.socket"
+        },
+    );
+    let (cap_ok, cap) = aether_has_cap();
+    r.add("setcap (aether --mark)", cap_ok, cap);
+
     // WebRTC / STUN
     let leaks = tokio::task::spawn_blocking(stun_reachable_directly)
         .await
@@ -230,6 +393,23 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ping_summary_math() {
+        assert!(summarize_pings(&[]).is_none());
+        let (avg, jitter, loss) =
+            summarize_pings(&[Some(100.0), Some(120.0), None, Some(100.0)]).unwrap();
+        assert!((avg - 106.666).abs() < 0.01);
+        assert!((jitter - 20.0).abs() < 0.01);
+        assert!((loss - 25.0).abs() < 0.01);
+        assert_eq!(summarize_pings(&[None, None]).unwrap().2, 100.0);
+    }
+
+    #[test]
+    fn helper_access_never_panics() {
+        let _ = helper_access();
+        let _ = aether_has_cap();
+    }
 
     #[test]
     fn stun_packet_is_well_formed() {

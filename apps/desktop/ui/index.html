@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="fa" dir="rtl">
+<html lang="fa" dir="rtl" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -7,95 +7,240 @@
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
-    <header class="top">
-      <div class="brand"><span class="logo">◉</span><b data-i18n="app">سپهر</b><small id="ver"></small></div>
-      <div class="top-actions">
-        <button id="btn-lang" class="ghost" title="Language / زبان">EN</button>
-        <button id="btn-diag" class="ghost" data-i18n-title="diagnose" title="عیب‌یابی">🩺</button>
-        <button id="btn-log" class="ghost" data-i18n-title="logs" title="لاگ">📜</button>
+    <!-- SVG icon sprite (line icons, currentColor) -->
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+      <defs>
+        <symbol id="i-logo" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/><ellipse cx="12" cy="12" rx="4" ry="9" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3.5 9h17M3.5 15h17" fill="none" stroke="currentColor" stroke-width="1.4"/></symbol>
+        <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11.5 12 4l9 7.5M5.5 10v9.5h13V10M10 19.5v-5h4v5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+        <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+        <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M13 4v6M7 14v6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+        <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 4 12 2.5-6H21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+        <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9M6.3 6.8a8 8 0 1 0 11.4 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+        <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 3.5 2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 16.9l-5.2 2.8 1-5.9-4.3-4.1 5.9-.8z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+        <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m16 16 4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+        <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="11" height="11" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M5 15V6.5A1.5 1.5 0 0 1 6.5 5H15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+        <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+        <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+        <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+        <symbol id="i-x" viewBox="0 0 24 24"><path d="m6.5 6.5 11 11m0-11-11 11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+        <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v13m0 0-5-5m5 5 5-5M5 20h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+        <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V7m0 0-5 5m5-5 5 5M5 4h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+        <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+        <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v5.5c0 4.3 2.9 7.6 7 9 4.1-1.4 7-4.7 7-9V6z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+        <symbol id="i-chev" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+        <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+      </defs>
+    </svg>
+
+    <header class="top glass">
+      <div class="brand">
+        <svg class="logo"><use href="#i-logo" /></svg>
+        <b data-i18n="app">سپهر</b>
+        <small id="ver" dir="ltr"></small>
       </div>
+      <div class="pill" id="pill"><span class="dot"></span><span id="pill-text">—</span></div>
     </header>
 
+    <div class="banner" id="banner" hidden>
+      <span id="banner-text"></span>
+      <button id="banner-btn" class="btn small"></button>
+    </div>
+
     <main>
-      <!-- live status card -->
-      <section class="card status" id="card">
-        <div class="state-row">
-          <span class="dot" id="dot"></span>
-          <div>
-            <div class="state" id="state">—</div>
-            <div class="msg" id="msg"></div>
+      <!-- ============================== HOME ============================== -->
+      <section class="view active" id="view-home">
+        <div class="hero">
+          <div class="ring-wrap" id="ring" data-phase="idle">
+            <div class="ring-glow"></div>
+            <div class="ring-spin"></div>
+            <button id="btn-connect" class="power" aria-label="connect">
+              <svg><use href="#i-power" /></svg>
+            </button>
+          </div>
+          <div class="state" id="state">—</div>
+          <div class="msg" id="msg"></div>
+        </div>
+
+        <div class="switches">
+          <div class="seg" id="seg-mode">
+            <button data-v="aether" data-i18n="mode_aether">اتر خالی</button>
+            <button data-v="chain" data-i18n="mode_chain">اتر + سایفون</button>
+          </div>
+          <div class="seg" id="seg-routing">
+            <button data-v="proxy" data-i18n="routing_proxy">پروکسی سیستم</button>
+            <button data-v="tun" data-i18n="routing_tun">تونل کامل (TUN)</button>
+          </div>
+          <p class="hint" id="routing-hint"></p>
+        </div>
+
+        <div class="card glass chain-card">
+          <svg id="chain-svg" viewBox="0 0 400 86" preserveAspectRatio="xMidYMid meet" dir="ltr">
+            <g id="chain-links">
+              <path class="link" id="l-1" d="M62 38H138" />
+              <path class="link" id="l-2" d="M182 38H258" />
+              <path class="link" id="l-3" d="M302 38H338" />
+              <path class="flow" id="f-1" d="M62 38H138" />
+              <path class="flow" id="f-2" d="M182 38H258" />
+              <path class="flow" id="f-3" d="M302 38H338" />
+            </g>
+            <g class="node" id="n-you"><circle cx="40" cy="38" r="22" /><text x="40" y="42" id="t-you">You</text></g>
+            <g class="node" id="n-s1"><circle cx="160" cy="38" r="22" /><text x="160" y="42">Aether</text></g>
+            <g class="node psi" id="n-s2"><circle cx="280" cy="38" r="22" /><text x="280" y="42">Psiphon</text></g>
+            <g class="node" id="n-net"><circle cx="360" cy="38" r="22" /><text x="360" y="42" id="t-net">Web</text></g>
+            <text class="cap" x="40" y="80" id="c-you"></text>
+            <text class="cap" x="160" y="80" id="c-s1"></text>
+            <text class="cap" x="280" y="80" id="c-s2"></text>
+            <text class="cap" x="360" y="80" id="c-net"></text>
+          </svg>
+        </div>
+
+        <div class="card glass stats">
+          <div class="stat wide">
+            <label data-i18n="exit_ip">IP خروجی</label>
+            <b id="s-ip" dir="ltr">—</b>
+          </div>
+          <div class="stat">
+            <label data-i18n="exit_country">کشور</label>
+            <b id="s-cc"><span id="s-flag"></span><span id="s-cc-t">—</span></b>
+          </div>
+          <div class="stat">
+            <label data-i18n="ping">پینگ / جیتر</label>
+            <b id="s-ping" dir="ltr">—</b>
+          </div>
+          <div class="stat">
+            <label><svg class="mini"><use href="#i-clock" /></svg> <span data-i18n="uptime">مدت اتصال</span></label>
+            <b id="s-up-t" dir="ltr">—</b>
+          </div>
+          <div class="stat">
+            <label data-i18n="tactic">تاکتیک</label>
+            <b id="s-tactic" dir="ltr">—</b>
+          </div>
+          <div class="stat spark">
+            <label><svg class="mini down"><use href="#i-down" /></svg> <span data-i18n="down">دانلود</span></label>
+            <b id="s-down" dir="ltr">—</b>
+            <svg class="spark-svg" id="sp-down" viewBox="0 0 120 34" preserveAspectRatio="none" dir="ltr"><path class="area" d="" /><path class="line" d="" /></svg>
+            <small dir="ltr" id="s-rx">—</small>
+          </div>
+          <div class="stat spark">
+            <label><svg class="mini up"><use href="#i-up" /></svg> <span data-i18n="up">آپلود</span></label>
+            <b id="s-upl" dir="ltr">—</b>
+            <svg class="spark-svg" id="sp-up" viewBox="0 0 120 34" preserveAspectRatio="none" dir="ltr"><path class="area" d="" /><path class="line" d="" /></svg>
+            <small dir="ltr" id="s-tx">—</small>
+          </div>
+          <div class="shim" id="shim" hidden>
+            <span><b id="sh-dns">0</b> <i data-i18n="sh_dns">DNS حل‌شده</i></span>
+            <span><b id="sh-ads">0</b> <i data-i18n="sh_ads">تبلیغ مسدود</i></span>
+            <span><b id="sh-quic">0</b> <i data-i18n="sh_quic">QUIC ردشده</i></span>
           </div>
         </div>
-        <div class="chain" id="chain">
-          <span class="node" id="n-you" data-i18n="you">شما</span>
-          <span class="arrow">→</span>
-          <span class="node" id="n-s1">Aether</span>
-          <span class="arrow psi">→</span>
-          <span class="node psi" id="n-s2">Psiphon</span>
-          <span class="arrow">→</span>
-          <span class="node" id="n-net" data-i18n="internet">اینترنت</span>
-        </div>
-        <div class="grid">
-          <div><label data-i18n="exit_ip">IP خروجی</label><b id="s-ip" dir="ltr">—</b></div>
-          <div><label data-i18n="exit_country">کشور</label><b id="s-cc">—</b></div>
-          <div><label data-i18n="ping">پینگ / جیتر</label><b id="s-ping" dir="ltr">—</b></div>
-          <div><label data-i18n="tactic">تاکتیک</label><b id="s-tactic" dir="ltr">—</b></div>
-          <div><label data-i18n="down">دانلود</label><b id="s-down" dir="ltr">—</b></div>
-          <div><label data-i18n="up">آپلود</label><b id="s-up" dir="ltr">—</b></div>
-        </div>
-        <button id="btn-connect" class="connect" data-i18n="connect">اتصال</button>
       </section>
 
-      <!-- mode -->
-      <section class="card">
-        <h3 data-i18n="mode">حالت اتصال</h3>
-        <div class="seg" id="seg-mode">
-          <button data-v="aether" data-i18n="mode_aether">اتر خالی</button>
-          <button data-v="chain" data-i18n="mode_chain">اتر + سایفون</button>
+      <!-- ============================= REGIONS ============================= -->
+      <section class="view" id="view-regions">
+        <div class="card glass">
+          <h3 data-i18n="region">کشور خروجی سایفون</h3>
+          <p class="hint" id="region-hint"></p>
+          <label class="search">
+            <svg><use href="#i-search" /></svg>
+            <input id="region-search" type="search" data-i18n-ph="search" placeholder="جستجو…" autocomplete="off" />
+          </label>
         </div>
-        <div id="region-box" class="region-box">
-          <label data-i18n="region">کشور خروجی سایفون</label>
-          <input id="region-search" type="search" data-i18n-ph="search" placeholder="جستجو…" />
-          <div id="region-list" class="region-list" role="listbox"></div>
+        <div class="card glass" id="fav-card" hidden>
+          <h4><svg class="mini gold"><use href="#i-star" /></svg> <span data-i18n="favorites">علاقه‌مندی‌ها</span></h4>
+          <div class="region-list" id="fav-list"></div>
+        </div>
+        <div class="card glass">
+          <h4 data-i18n="all_regions">همه کشورها</h4>
+          <div class="region-list" id="region-list" role="listbox"></div>
         </div>
       </section>
 
-      <!-- routing -->
-      <section class="card">
-        <h3 data-i18n="routing">مسیریابی ترافیک</h3>
-        <div class="seg" id="seg-routing">
-          <button data-v="proxy" data-i18n="routing_proxy">پروکسی سیستم</button>
-          <button data-v="tun" data-i18n="routing_tun">تونل کامل (TUN)</button>
+      <!-- ============================= SETTINGS ============================= -->
+      <section class="view" id="view-settings">
+        <div class="card glass">
+          <h3 data-i18n="appearance">ظاهر</h3>
+          <div class="row">
+            <div class="row-t"><b data-i18n="theme">تم</b></div>
+            <div class="seg small" id="seg-theme">
+              <button data-v="dark"><svg class="mini"><use href="#i-moon" /></svg> <span data-i18n="dark">تاریک</span></button>
+              <button data-v="light"><svg class="mini"><use href="#i-sun" /></svg> <span data-i18n="light">روشن</span></button>
+            </div>
+          </div>
+          <div class="row">
+            <div class="row-t"><b data-i18n="language">زبان</b></div>
+            <div class="seg small" id="seg-lang">
+              <button data-v="fa">فارسی</button>
+              <button data-v="en">English</button>
+            </div>
+          </div>
         </div>
-        <p class="hint" id="routing-hint"></p>
+
+        <div class="card glass">
+          <h3 data-i18n="main_settings">تنظیمات اصلی</h3>
+          <div id="toggles"></div>
+        </div>
+
+        <details class="card glass adv" id="adv">
+          <summary><span data-i18n="advanced">تنظیمات پیشرفته</span><svg class="chev"><use href="#i-chev" /></svg></summary>
+          <div id="toggles-adv"></div>
+          <div class="row col" id="row-ech" hidden>
+            <div class="row-t"><b data-i18n="ech_value">مقدار ECH</b><small data-i18n="ech_hint">auto یا Base64 دستی</small></div>
+            <input id="in-ech" class="input" dir="ltr" placeholder="auto" />
+          </div>
+          <div class="row">
+            <div class="row-t"><b data-i18n="bridge_port">پورت پل (Bridge)</b><small data-i18n="bridge_port_hint">HTTP + SOCKS5 روی ۱۲۷.۰.۰.۱</small></div>
+            <input id="in-port" class="input num" type="number" min="1024" max="65535" dir="ltr" />
+          </div>
+          <div class="row col" id="row-lanpw" hidden>
+            <div class="row-t"><b data-i18n="lan_password">گذرواژه اشتراک LAN</b><small data-i18n="lan_user">نام کاربری: sepehr</small></div>
+            <input id="in-lanpw" class="input" dir="ltr" />
+          </div>
+          <div class="row col">
+            <div class="row-t"><b data-i18n="env_cmds">دستورات env ترمینال</b>
+              <button class="btn small ghost" id="btn-copy-env"><svg class="mini"><use href="#i-copy" /></svg> <span data-i18n="copy">کپی</span></button></div>
+            <pre class="code" id="env-box" dir="ltr"></pre>
+          </div>
+        </details>
+        <p class="foot" dir="ltr">Sepehr <span id="ver2"></span> · Linux · Aether + Psiphon</p>
       </section>
 
-      <!-- options -->
-      <section class="card">
-        <h3 data-i18n="options">گزینه‌ها</h3>
-        <label class="sw"><input type="checkbox" id="o-iran" /><span data-i18n="o_iran">بایپس سایت‌های ایرانی</span></label>
-        <label class="sw"><input type="checkbox" id="o-ads" /><span data-i18n="o_ads">مسدودسازی تبلیغات و ردیاب‌ها</span></label>
-        <label class="sw"><input type="checkbox" id="o-race" /><span data-i18n="o_race">مسابقهٔ موازی WireGuard / MASQUE</span></label>
-        <label class="sw"><input type="checkbox" id="o-frag" /><span data-i18n="o_frag">Fragmentation دستی TLS</span></label>
-        <label class="sw"><input type="checkbox" id="o-ech" /><span data-i18n="o_ech">ECH (انتخاب دستی)</span></label>
-        <label class="sw"><input type="checkbox" id="o-ks" /><span data-i18n="o_ks">Kill Switch (فقط TUN)</span></label>
-        <label class="sw"><input type="checkbox" id="o-webrtc" /><span data-i18n="o_webrtc">ضد نشت WebRTC (پروکسی سیستم)</span></label>
-        <label class="sw"><input type="checkbox" id="o-lan" /><span data-i18n="o_lan">اشتراک‌گذاری روی LAN (با رمز)</span></label>
-        <label class="sw"><input type="checkbox" id="o-auto" /><span data-i18n="o_auto">اتصال مجدد خودکار</span></label>
-        <div class="hint" id="lan-info"></div>
-      </section>
-
-      <section class="card" id="env-card">
-        <h3 data-i18n="env">پروکسی برای ترمینال / XFCE</h3>
-        <pre id="env" dir="ltr"></pre>
-        <button id="btn-copy" class="ghost wide" data-i18n="copy">کپی</button>
+      <!-- ============================ DIAGNOSTICS ============================ -->
+      <section class="view" id="view-diag">
+        <div class="card glass">
+          <div class="row">
+            <div class="row-t"><b data-i18n="health">تست سلامت</b><small data-i18n="health_hint">DNS، WebRTC، پینگ/جیتر/افت بسته، helper و setcap</small></div>
+            <button class="btn" id="btn-diag"><svg class="mini"><use href="#i-pulse" /></svg> <span data-i18n="run_test">اجرای تست</span></button>
+          </div>
+          <div id="diag-out" class="diag-out"></div>
+        </div>
+        <div class="card glass">
+          <div class="row">
+            <h3 data-i18n="logs" style="margin:0">لاگ زنده</h3>
+            <button class="btn small ghost" id="btn-copy-log"><svg class="mini"><use href="#i-copy" /></svg> <span data-i18n="copy_report">کپی گزارش سانسورشده</span></button>
+          </div>
+          <div class="log-tools">
+            <div class="seg small" id="seg-level">
+              <button data-v="ALL" class="on" data-i18n="all">همه</button>
+              <button data-v="I">INFO</button>
+              <button data-v="W">WARN</button>
+              <button data-v="E">ERROR</button>
+            </div>
+            <label class="search compact"><svg><use href="#i-search" /></svg>
+              <input id="log-search" type="search" data-i18n-ph="filter" placeholder="فیلتر…" autocomplete="off" /></label>
+          </div>
+          <div class="log" id="log" dir="ltr"></div>
+        </div>
       </section>
     </main>
 
-    <dialog id="dlg">
-      <div class="dlg-head"><b id="dlg-title"></b><button id="dlg-close" class="ghost">✕</button></div>
-      <div id="dlg-body" dir="ltr"></div>
-    </dialog>
+    <nav class="tabs glass" id="tabs">
+      <button data-tab="home" class="on"><svg><use href="#i-home" /></svg><span data-i18n="tab_home">خانه</span></button>
+      <button data-tab="regions"><svg><use href="#i-globe" /></svg><span data-i18n="tab_regions">کشورها</span></button>
+      <button data-tab="settings"><svg><use href="#i-sliders" /></svg><span data-i18n="tab_settings">تنظیمات</span></button>
+      <button data-tab="diag"><svg><use href="#i-pulse" /></svg><span data-i18n="tab_diag">عیب‌یابی</span></button>
+    </nav>
+
+    <div class="toast" id="toast" hidden></div>
 
     <script src="i18n.js"></script>
     <script src="app.js"></script>

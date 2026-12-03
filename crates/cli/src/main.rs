@@ -2,6 +2,7 @@
 //!
 //!   sepehr connect --mode chain --region DE --tun
 //!   sepehr status | regions | disconnect | diagnose | logs | env | settings
+//!   sepehr bypass <command>   (run one program outside the tunnel)
 use anyhow::{anyhow, bail, Result};
 use sepehr_core::config::{Mode, Routing, Settings};
 use sepehr_core::session::{Phase, Session, Status};
@@ -20,6 +21,7 @@ USAGE:
   sepehr diagnose              run the built-in troubleshooting checks
   sepehr logs [N]              last N sanitised log lines of the running session
   sepehr env                   print `export` lines for terminals / XFCE
+  sepehr bypass CMD [ARGS…]    run one program outside the tunnel (TUN: group 'sepehr'; proxy: no proxy env)
   sepehr settings              print the saved settings
   sepehr version
 
@@ -75,6 +77,7 @@ async fn real_main() -> Result<i32> {
         }
         "diagnose" => diagnose_cmd().await,
         "logs" => logs(rest.first().and_then(|n| n.parse().ok()).unwrap_or(100)).await,
+        "bypass" => bypass_cmd(rest),
         "env" => {
             let port = Settings::load().bridge_port;
             print!("{}", sysproxy::env_exports("127.0.0.1", port, port));
@@ -97,6 +100,63 @@ async fn real_main() -> Result<i32> {
             Ok(2)
         }
     }
+}
+
+/// Single-quote a word for `sh -c`.
+fn shell_quote(a: &str) -> String {
+    format!("'{}'", a.replace('\'', "'\\''"))
+}
+
+/// `sepehr bypass <command>`: run one program outside the tunnel.
+///
+/// * TUN mode: the helper marks every packet of group `sepehr` (nftables
+///   `meta skgid`) so it takes the main routing table; `sg` starts the program
+///   with that group (members of the group need no password).
+/// * proxy mode: nothing is tunnelled for programs that ignore the proxy, so it is
+///   enough to strip the proxy variables.
+fn bypass_cmd(args: &[String]) -> Result<i32> {
+    if args.is_empty() {
+        bail!("usage: sepehr bypass <command> [arguments…]");
+    }
+    let tun = std::path::Path::new("/sys/class/net/sepehr0").exists();
+    let mut cmd = if tun {
+        let line = format!(
+            "exec {}",
+            args.iter()
+                .map(|a| shell_quote(a))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let mut c = std::process::Command::new("sg");
+        c.arg("sepehr").arg("-c").arg(line);
+        c
+    } else {
+        let mut c = std::process::Command::new(&args[0]);
+        c.args(&args[1..]);
+        c
+    };
+    for v in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ] {
+        cmd.env_remove(v);
+    }
+    let st = cmd.status().map_err(|e| {
+        anyhow!(
+            "cannot start '{}': {e}{}",
+            args[0],
+            if tun {
+                " (TUN bypass needs your user in the 'sepehr' group: sudo usermod -aG sepehr $USER)"
+            } else {
+                ""
+            }
+        )
+    })?;
+    Ok(st.code().unwrap_or(1))
 }
 
 fn parse_connect(args: &[String]) -> Result<(Settings, bool, bool)> {
@@ -497,6 +557,17 @@ mod tests {
         let (s, _, _) = parse_connect(&a(&["--ech", "--tun"])).unwrap();
         assert_eq!(s.ech.as_deref(), Some("auto"));
         assert_eq!(s.routing, Routing::Tun);
+    }
+
+    #[test]
+    fn shell_quote_is_injection_safe() {
+        assert_eq!(shell_quote("firefox"), "'firefox'");
+        assert_eq!(shell_quote("it's; rm -rf /"), "'it'\\''s; rm -rf /'");
+    }
+
+    #[test]
+    fn bypass_needs_a_command() {
+        assert!(bypass_cmd(&[]).is_err());
     }
 
     #[test]

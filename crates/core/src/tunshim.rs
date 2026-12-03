@@ -8,22 +8,33 @@
 //! * AAAA     → answered with NODATA (the chain has no IPv6 exit)
 //! * ads      → NXDOMAIN
 //! * UDP :443 → dropped at once (QUIC), so browsers fall back to TCP/HTTPS
-//! * other UDP→ dropped (Psiphon cannot carry it)
+//! * other UDP→ dropped (Psiphon cannot carry it) — or, in Aether-only mode,
+//!   relayed untouched to Aether's own SOCKS5 UDP ASSOCIATE
+//!
+//! The shim sits in the path in *both* modes: the virtual resolver 198.18.0.2
+//! lives inside the TUN subnet, so somebody has to answer it. Without the shim
+//! in Aether-only mode every DNS query of the system would die in a black hole.
 //!
 //! TCP flows keep using plain `CONNECT` through the bridge unchanged.
 use crate::dns;
 use crate::routes::{RouteIndex, Verdict};
 use crate::socks::{self, Target};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 
 /// The address given to the system resolver while the TUN is up. It lives in
 /// the TUN subnet, so resolver traffic is routed into the tunnel.
 pub const VIRTUAL_DNS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
+
+/// Addresses of a "direct" domain + an acknowledgement sent once the kernel
+/// set has them (so the app's first packet already takes the direct route).
+pub type BypassMsg = (Vec<Ipv4Addr>, oneshot::Sender<()>);
 
 #[derive(Debug, Default)]
 pub struct ShimStats {
@@ -42,6 +53,11 @@ pub struct Shim {
     pub routes: Arc<RouteIndex>,
     pub cache: dns::Cache,
     pub stats: ShimStats,
+    /// Aether-only mode: non-DNS UDP is relayed to this SOCKS5 server.
+    pub udp_upstream: Option<SocketAddr>,
+    /// Addresses of Iranian domains are reported here so the helper can add
+    /// them to the kernel's direct-route set (DNS-aware bypass).
+    pub bypass_tx: Option<UnboundedSender<BypassMsg>>,
 }
 
 impl Shim {
@@ -49,6 +65,16 @@ impl Shim {
         egress: Arc<RwLock<SocketAddr>>,
         routes: Arc<RouteIndex>,
         drop_aaaa: bool,
+    ) -> Arc<Self> {
+        Self::build(egress, routes, drop_aaaa, None, None)
+    }
+
+    pub fn build(
+        egress: Arc<RwLock<SocketAddr>>,
+        routes: Arc<RouteIndex>,
+        drop_aaaa: bool,
+        udp_upstream: Option<SocketAddr>,
+        bypass_tx: Option<UnboundedSender<BypassMsg>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             egress,
@@ -61,7 +87,27 @@ impl Shim {
             routes,
             cache: dns::Cache::default(),
             stats: ShimStats::default(),
+            udp_upstream,
+            bypass_tx,
         })
+    }
+
+    /// DNS-aware bypass: remember where a "direct" domain lives.
+    async fn note_direct(&self, name: &str, qtype: u16, answer: &[u8]) {
+        let Some(tx) = &self.bypass_tx else { return };
+        if qtype != dns::TYPE_A || self.routes.judge_host(name) != Verdict::Direct {
+            return;
+        }
+        let ips: Vec<Ipv4Addr> = dns::answer_ipv4s(answer)
+            .into_iter()
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
+            .collect();
+        if !ips.is_empty() {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if tx.send((ips, ack_tx)).is_ok() {
+                let _ = tokio::time::timeout(Duration::from_millis(400), ack_rx).await;
+            }
+        }
     }
 
     fn egress_addr(&self) -> SocketAddr {
@@ -80,6 +126,7 @@ impl Shim {
             return dns::nxdomain(query);
         }
         if let Some(hit) = self.cache.get(&q.name, q.qtype, [query[0], query[1]]) {
+            self.note_direct(&q.name, q.qtype, &hit).await;
             return Some(hit);
         }
         for r in &self.resolvers {
@@ -95,6 +142,7 @@ impl Shim {
             };
             if let Some(ans) = attempt.await {
                 self.cache.put(&q.name, q.qtype, &ans);
+                self.note_direct(&q.name, q.qtype, &ans).await;
                 self.stats.dns_answered.fetch_add(1, Ordering::Relaxed);
                 return Some(ans);
             }
@@ -107,6 +155,52 @@ fn udp_reply_header(src: &Target) -> Vec<u8> {
     let mut h = vec![0, 0, 0];
     src.encode(&mut h);
     h
+}
+
+/// A UDP ASSOCIATE we hold open at Aether (Aether-only mode).
+struct Upstream {
+    /// The TCP control connection: the association dies with it.
+    _ctl: TcpStream,
+    sock: Arc<UdpSocket>,
+}
+
+async fn open_upstream(server: SocketAddr) -> Option<Upstream> {
+    let fut = async {
+        let mut c = TcpStream::connect(server).await.ok()?;
+        c.write_all(&[5, 1, 0]).await.ok()?;
+        let mut r = [0u8; 2];
+        c.read_exact(&mut r).await.ok()?;
+        if r != [5, 0] {
+            return None;
+        }
+        c.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok()?;
+        let mut h = [0u8; 3];
+        c.read_exact(&mut h).await.ok()?;
+        if h[0] != 5 || h[1] != 0 {
+            return None;
+        }
+        let relay = match socks::read_target(&mut c).await.ok()? {
+            Target::Ip(SocketAddr::V4(a)) => {
+                let ip = if a.ip().is_unspecified() {
+                    server.ip()
+                } else {
+                    IpAddr::V4(*a.ip())
+                };
+                SocketAddr::new(ip, a.port())
+            }
+            _ => return None,
+        };
+        let sock = UdpSocket::bind("127.0.0.1:0").await.ok()?;
+        sock.connect(relay).await.ok()?;
+        Some(Upstream {
+            _ctl: c,
+            sock: Arc::new(sock),
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), fut)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Serve one SOCKS5 UDP ASSOCIATE. `ctl` is the TCP control connection; the
@@ -130,31 +224,57 @@ pub async fn serve_udp_associate(mut ctl: TcpStream, shim: Arc<Shim>) {
         return;
     }
     let mut buf = vec![0u8; 65_535];
+    let mut ubuf = vec![0u8; 65_535];
     let mut ctl_buf = [0u8; 64];
+    let mut upstream: Option<Upstream> = None;
+    let mut upstream_tried = false;
+    let mut client: Option<SocketAddr> = None;
     loop {
+        let up_sock = upstream.as_ref().map(|u| u.sock.clone());
         tokio::select! {
             r = ctl.read(&mut ctl_buf) => {
                 match r { Ok(0) | Err(_) => return, Ok(_) => {} }
             }
+            r = async {
+                match &up_sock {
+                    Some(s) => s.recv(&mut ubuf).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // a datagram coming back from Aether is already SOCKS5-framed
+                if let (Ok(n), Some(to)) = (r, client) {
+                    let _ = sock.send_to(&ubuf[..n], to).await;
+                }
+            }
             r = sock.recv_from(&mut buf) => {
                 let Ok((n, from)) = r else { return };
+                client = Some(from);
                 if n < 10 || buf[2] != 0 { continue; } // fragments are not supported
                 let Some((dst, used)) = socks::parse_target(&buf[3..n]) else { continue };
-                let payload = buf[3 + used..n].to_vec();
-                match dst.port() {
-                    53 => {
-                        let shim = shim.clone();
-                        let sock = sock.clone();
-                        tokio::spawn(async move {
-                            if let Some(ans) = shim.answer_dns(&payload).await {
-                                let mut pkt = udp_reply_header(&dst);
-                                pkt.extend_from_slice(&ans);
-                                let _ = sock.send_to(&pkt, from).await;
-                            }
-                        });
+                if dst.port() == 53 {
+                    let payload = buf[3 + used..n].to_vec();
+                    let shim = shim.clone();
+                    let sock = sock.clone();
+                    tokio::spawn(async move {
+                        if let Some(ans) = shim.answer_dns(&payload).await {
+                            let mut pkt = udp_reply_header(&dst);
+                            pkt.extend_from_slice(&ans);
+                            let _ = sock.send_to(&pkt, from).await;
+                        }
+                    });
+                } else if let Some(server) = shim.udp_upstream {
+                    if upstream.is_none() && !upstream_tried {
+                        upstream_tried = true;
+                        upstream = open_upstream(server).await;
                     }
-                    443 => { shim.stats.quic_rejected.fetch_add(1, Ordering::Relaxed); }
-                    _ => { shim.stats.udp_dropped.fetch_add(1, Ordering::Relaxed); }
+                    match &upstream {
+                        Some(u) => { let _ = u.sock.send(&buf[..n]).await; }
+                        None => { shim.stats.udp_dropped.fetch_add(1, Ordering::Relaxed); }
+                    }
+                } else if dst.port() == 443 {
+                    shim.stats.quic_rejected.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    shim.stats.udp_dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -231,5 +351,117 @@ mod tests {
         assert!(n > 10 + 12);
         assert_eq!(&buf[10..12], &[0x12, 0x34]);
         assert_eq!(shim.stats.quic_rejected.load(Ordering::Relaxed), 1);
+    }
+
+    /// A fake Aether: SOCKS5 UDP ASSOCIATE that echoes every datagram.
+    async fn fake_aether() -> SocketAddr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut c, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut g = [0u8; 3];
+                    c.read_exact(&mut g).await.unwrap();
+                    c.write_all(&[5, 0]).await.unwrap();
+                    let mut rq = [0u8; 10];
+                    c.read_exact(&mut rq).await.unwrap();
+                    assert_eq!(rq[1], 3, "UDP ASSOCIATE expected");
+                    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    let port = relay.local_addr().unwrap().port().to_be_bytes();
+                    c.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, port[0], port[1]])
+                        .await
+                        .unwrap();
+                    let mut b = [0u8; 2048];
+                    loop {
+                        tokio::select! {
+                            r = relay.recv_from(&mut b) => {
+                                let (n, from) = r.unwrap();
+                                relay.send_to(&b[..n], from).await.unwrap();
+                            }
+                            r = c.read(&mut g) => { if matches!(r, Ok(0) | Err(_)) { return; } }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn aether_only_relays_non_dns_udp_and_still_answers_dns() {
+        // regression: Aether-only + TUN sent 198.18.0.2:53 straight to Aether (DNS black hole)
+        let aether = fake_aether().await;
+        let egress = Arc::new(RwLock::new(aether));
+        let shim = Shim::build(
+            egress,
+            Arc::new(RouteIndex::load(false, true)),
+            true,
+            Some(aether),
+            None,
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let sh = shim.clone();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            serve_udp_associate(s, sh).await;
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let mut rep = [0u8; 10];
+        c.read_exact(&mut rep).await.unwrap();
+        let relay = SocketAddr::new(
+            Ipv4Addr::LOCALHOST.into(),
+            u16::from_be_bytes([rep[8], rep[9]]),
+        );
+        let u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // QUIC is carried by Aether in this mode, not rejected
+        let mut p = vec![0, 0, 0, 1, 1, 1, 1, 1, 0x01, 0xBB];
+        p.extend_from_slice(b"quic-initial");
+        u.send_to(&p, relay).await.unwrap();
+        let mut buf = [0u8; 512];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), u.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], &p[..], "echoed through the upstream association");
+        assert_eq!(shim.stats.quic_rejected.load(Ordering::Relaxed), 0);
+        // the virtual resolver is answered locally (AAAA needs no network)
+        let mut d = vec![0, 0, 0, 1, 198, 18, 0, 2, 0, 53];
+        d.extend_from_slice(&build_query(0x4321, "example.com", TYPE_AAAA));
+        u.send_to(&d, relay).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), u.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 22);
+        assert_eq!(&buf[10..12], &[0x43, 0x21]);
+    }
+
+    #[tokio::test]
+    async fn direct_domains_are_reported_for_the_kernel_bypass_set() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BypassMsg>();
+        let egress = Arc::new(RwLock::new("127.0.0.1:9".parse().unwrap()));
+        let shim = Shim::build(
+            egress,
+            Arc::new(RouteIndex::load(true, false)),
+            true,
+            None,
+            Some(tx),
+        );
+        let mut r = build_query(1, "digikala.ir", TYPE_A);
+        r[2] = 0x81;
+        r[3] = 0x80;
+        r[7] = 1;
+        r.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 5, 6, 7, 8]);
+        shim.note_direct("example.org", TYPE_A, &r).await;
+        assert!(rx.try_recv().is_err(), "foreign domains are never bypassed");
+        let helper = tokio::spawn(async move {
+            let (ips, ack) = rx.recv().await.unwrap();
+            ack.send(()).unwrap();
+            ips
+        });
+        shim.note_direct("digikala.ir", TYPE_A, &r).await;
+        assert_eq!(helper.await.unwrap(), vec![Ipv4Addr::new(5, 6, 7, 8)]);
     }
 }

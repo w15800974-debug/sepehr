@@ -1,6 +1,7 @@
 //! Minimal DNS wire helpers for the TUN shim: question parsing, synthetic
 //! NODATA / NXDOMAIN answers, DNS-over-TCP framing and a small cache.
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -155,6 +156,60 @@ pub fn build_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     v
 }
 
+/// Skip a (possibly compressed) domain name; returns the offset just past it.
+fn skip_name(p: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        let l = *p.get(i)? as usize;
+        if l == 0 {
+            return Some(i + 1);
+        }
+        if l & 0xC0 == 0xC0 {
+            p.get(i + 1)?;
+            return Some(i + 2);
+        }
+        if l & 0xC0 != 0 {
+            return None;
+        }
+        i += 1 + l;
+    }
+}
+
+/// The IPv4 addresses in the answer section of a DNS response.
+pub fn answer_ipv4s(p: &[u8]) -> Vec<Ipv4Addr> {
+    let mut out = vec![];
+    if p.len() < 12 {
+        return out;
+    }
+    let qd = u16::from_be_bytes([p[4], p[5]]) as usize;
+    let an = u16::from_be_bytes([p[6], p[7]]) as usize;
+    let mut i = 12;
+    for _ in 0..qd.min(8) {
+        let Some(n) = skip_name(p, i) else {
+            return out;
+        };
+        i = n + 4;
+    }
+    for _ in 0..an.min(64) {
+        let Some(n) = skip_name(p, i) else {
+            return out;
+        };
+        if n + 10 > p.len() {
+            return out;
+        }
+        let t = u16::from_be_bytes([p[n], p[n + 1]]);
+        let rdlen = u16::from_be_bytes([p[n + 8], p[n + 9]]) as usize;
+        let rd = n + 10;
+        if rd + rdlen > p.len() {
+            return out;
+        }
+        if t == TYPE_A && rdlen == 4 {
+            out.push(Ipv4Addr::new(p[rd], p[rd + 1], p[rd + 2], p[rd + 3]));
+        }
+        i = rd + rdlen;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +273,23 @@ mod tests {
         c.put("x.y", TYPE_A, &ans);
         let hit = c.get("x.y", TYPE_A, [0xAB, 0xCD]).unwrap();
         assert_eq!(&hit[0..2], &[0xAB, 0xCD]);
+    }
+
+    #[test]
+    fn extracts_ipv4_answers_with_compression_pointers() {
+        let mut r = build_query(9, "digikala.ir", TYPE_A);
+        r[2] = 0x81;
+        r[3] = 0x80;
+        r[7] = 2; // two answers
+        for ip in [[5u8, 6, 7, 8], [9, 9, 9, 9]] {
+            r.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            r.extend_from_slice(&ip);
+        }
+        assert_eq!(
+            answer_ipv4s(&r),
+            vec![Ipv4Addr::new(5, 6, 7, 8), Ipv4Addr::new(9, 9, 9, 9)]
+        );
+        assert!(answer_ipv4s(&r[..20]).is_empty(), "truncated input is safe");
+        assert!(answer_ipv4s(&[1, 2]).is_empty());
     }
 }

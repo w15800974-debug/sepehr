@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Sepehr portable installer: binaries + Polkit policy + systemd units.
 #   sudo ./install.sh [--prefix /usr/local] [--user NAME]
-# --user NAME adds NAME to the 'sepehr' group and enables the helper socket, so TUN
-# mode connects without a Polkit prompt. Without it, TUN mode asks Polkit (pkexec).
+# The helper socket is enabled and the user ($SUDO_USER, or --user NAME) is added to the
+# 'sepehr' group, so TUN mode connects without a Polkit prompt.
 set -euo pipefail
 PREFIX=/usr/local; USER_NAME=""
 while [ $# -gt 0 ]; do
@@ -37,9 +37,14 @@ getent group sepehr >/dev/null || groupadd -r sepehr
 if command -v setcap >/dev/null; then setcap cap_net_admin+ep "$LIBEXEC/aether" || echo "warning: setcap failed (TUN mode will ask the helper to grant it)"; else echo "warning: setcap not found; install libcap2-bin / libcap"; fi
 install -Dm644 "$HERE/share/sepehr.desktop" /usr/share/applications/sepehr.desktop
 install -Dm644 "$HERE/share/sepehr.png" /usr/share/icons/hicolor/512x512/apps/sepehr.png
-if [ -n "$USER_NAME" ]; then
-  usermod -aG sepehr "$USER_NAME"
-  [ -d /run/systemd/system ] && systemctl enable --now sepehr-helper.socket
-  echo "added $USER_NAME to group 'sepehr' (log out and in again)"
+# the helper socket is always enabled: without it TUN mode has nothing to talk to
+if [ -d /run/systemd/system ]; then systemctl enable --now sepehr-helper.socket || echo "warning: could not enable sepehr-helper.socket"; fi
+# --user NAME, else the user who ran sudo, joins the group 'sepehr'
+[ -n "$USER_NAME" ] || USER_NAME="${SUDO_USER:-}"
+if [ -n "$USER_NAME" ] && [ "$USER_NAME" != root ] && id "$USER_NAME" >/dev/null 2>&1; then
+  usermod -aG sepehr "$USER_NAME" 2>/dev/null || gpasswd -a "$USER_NAME" sepehr >/dev/null
+  echo "added $USER_NAME to group 'sepehr' - log out and in again so TUN mode works without a Polkit prompt"
+else
+  echo "TUN without a Polkit prompt: sudo usermod -aG sepehr \$USER   (then log in again)"
 fi
 echo "Sepehr installed under $PREFIX. Try:  sepehr connect --mode chain --region DE --tun"

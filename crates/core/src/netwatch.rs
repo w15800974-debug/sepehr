@@ -1,6 +1,7 @@
-//! Network-change and wake-from-sleep detection without D-Bus: polls the
-//! default route and interface state, and notices wall-clock jumps (a laptop
-//! that slept for a while).
+//! Network-change and wake-from-sleep detection. Event-driven when possible
+//! (rtnetlink through `ip monitor`, logind `PrepareForSleep` through `busctl`),
+//! always backed by a polling fingerprint of the default route and a wall-clock
+//! jump detector, so it also works on minimal systems.
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,15 +28,130 @@ pub fn fingerprint() -> String {
     parts.join("|")
 }
 
+/// A hint from an event source; the fingerprint decides whether it matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Poke {
+    /// Route / link change reported by the kernel (`ip monitor`).
+    Net,
+    /// logind says the machine just woke up (`PrepareForSleep false`).
+    Resume,
+}
+
+/// `ip -4 monitor route link`: every line is a kernel (rtnetlink) notification.
+fn classify_ip_monitor(_state: &mut bool, line: &str) -> Option<Poke> {
+    (!line.trim().is_empty()).then_some(Poke::Net)
+}
+
+/// `busctl monitor` output for logind's `PrepareForSleep(b)`: the header line
+/// names the member, a later line carries `BOOLEAN true|false;`.
+fn classify_prepare_for_sleep(awaiting: &mut bool, line: &str) -> Option<Poke> {
+    if line.contains("Member=PrepareForSleep") {
+        *awaiting = true;
+        return None;
+    }
+    if *awaiting && line.contains("BOOLEAN") {
+        *awaiting = false;
+        return line.contains("false").then_some(Poke::Resume);
+    }
+    None
+}
+
+/// Aborts the event-source tasks (and, through `kill_on_drop`, their child
+/// processes) when the watcher goes away.
+struct Sources(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for Sources {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
+type Classifier = fn(&mut bool, &str) -> Option<Poke>;
+
+fn spawn_source(
+    cmd: &str,
+    args: &[&str],
+    tx: tokio::sync::mpsc::UnboundedSender<Poke>,
+    classify: Classifier,
+) -> Option<tokio::task::JoinHandle<()>> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut child = tokio::process::Command::new(cmd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let out = child.stdout.take()?;
+    Some(tokio::spawn(async move {
+        let mut lines = BufReader::new(out).lines();
+        let mut state = false;
+        while let Ok(Some(l)) = lines.next_line().await {
+            if let Some(p) = classify(&mut state, &l) {
+                if tx.send(p).is_err() {
+                    break;
+                }
+            }
+        }
+        // the source died: polling (below) keeps working on its own
+        let _ = child.wait().await;
+    }))
+}
+
 /// Emit events until the receiver is dropped.
+///
+/// Event-driven where the system allows it (rtnetlink via `ip monitor`, logind
+/// `PrepareForSleep` via `busctl`), with the old polling loop always running
+/// as a safe fallback (slower when an event source is alive).
 pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
+    let (poke_tx, mut poke_rx) = tokio::sync::mpsc::unbounded_channel::<Poke>();
+    let mut sources = Sources(vec![]);
+    if let Some(h) = spawn_source(
+        "ip",
+        &["-4", "monitor", "route", "link"],
+        poke_tx.clone(),
+        classify_ip_monitor,
+    ) {
+        sources.0.push(h);
+    }
+    if let Some(h) = spawn_source(
+        "busctl",
+        &[
+            "monitor",
+            "--system",
+            "--match",
+            "type=signal,interface=org.freedesktop.login1.Manager,member=PrepareForSleep",
+        ],
+        poke_tx.clone(),
+        classify_prepare_for_sleep,
+    ) {
+        sources.0.push(h);
+    }
+    let poll = if sources.0.is_empty() {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(5)
+    };
+
     let mut last_fp = fingerprint();
     let mut last_wall = SystemTime::now();
     let mut last_mono = Instant::now();
     let mut stable_since = Instant::now();
     let mut pending = false;
     loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let wait = if pending {
+            Duration::from_secs(1)
+        } else {
+            poll
+        };
+        let mut poke = None;
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            p = poke_rx.recv() => { poke = p; }
+        }
         let wall_gap = SystemTime::now()
             .duration_since(last_wall)
             .unwrap_or_default();
@@ -43,7 +159,7 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
         last_wall = SystemTime::now();
         last_mono = Instant::now();
         // CLOCK_MONOTONIC stops during suspend on Linux, so wall >> monotonic after a wake.
-        if wall_gap > mono_gap + Duration::from_secs(10) {
+        if poke == Some(Poke::Resume) || wall_gap > mono_gap + Duration::from_secs(10) {
             if tx.send(Event::Resumed).await.is_err() {
                 return;
             }
@@ -72,5 +188,33 @@ mod tests {
     #[test]
     fn fingerprint_never_panics() {
         let _ = fingerprint();
+    }
+
+    #[test]
+    fn ip_monitor_lines_are_net_pokes() {
+        let mut st = false;
+        assert_eq!(
+            classify_ip_monitor(&mut st, "default via 192.168.1.1 dev wlan0 proto dhcp"),
+            Some(Poke::Net)
+        );
+        assert_eq!(classify_ip_monitor(&mut st, "   "), None);
+    }
+
+    #[test]
+    fn prepare_for_sleep_false_means_resume() {
+        let mut st = false;
+        let hdr = "\u{2023} Type=signal  Endian=l  Path=/org/freedesktop/login1  Interface=org.freedesktop.login1.Manager  Member=PrepareForSleep";
+        assert_eq!(classify_prepare_for_sleep(&mut st, hdr), None);
+        assert_eq!(
+            classify_prepare_for_sleep(&mut st, "    BOOLEAN true;"),
+            None,
+            "going to sleep is not a wake-up"
+        );
+        assert_eq!(classify_prepare_for_sleep(&mut st, hdr), None);
+        assert_eq!(
+            classify_prepare_for_sleep(&mut st, "    BOOLEAN false;"),
+            Some(Poke::Resume)
+        );
+        assert_eq!(classify_prepare_for_sleep(&mut st, "BOOLEAN false;"), None);
     }
 }

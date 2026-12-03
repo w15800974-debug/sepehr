@@ -109,6 +109,9 @@ fn handle(st: Arc<State>, stream: UnixStream) {
     }
     let mut r = BufReader::new(stream);
     let mut line = String::new();
+    // only the connection that installed the anti-WebRTC block may lift it
+    // (v0.1.0 lifted it whenever *any* client disconnected)
+    let mut owns_udp_block = false;
     loop {
         line.clear();
         match r.read_line(&mut line) {
@@ -162,15 +165,25 @@ fn handle(st: Arc<State>, stream: UnixStream) {
                     Response::err("a client may only restrict its own uid")
                 } else {
                     match tun::block_udp(target) {
-                        Ok(()) => Response::ok(),
+                        Ok(()) => {
+                            owns_udp_block = true;
+                            Response::ok()
+                        }
                         Err(e) => Response::err(format!("{e:#}")),
                     }
                 }
             }
             Ok(Request::UnblockUdp) => {
-                tun::unblock_udp();
+                if owns_udp_block {
+                    tun::unblock_udp();
+                    owns_udp_block = false;
+                }
                 Response::ok()
             }
+            Ok(Request::BypassAdd { ips }) => match tun::bypass_add(&ips) {
+                Ok(()) => Response::ok(),
+                Err(e) => Response::err(format!("{e:#}")),
+            },
             Ok(Request::GrantMarkCap { path }) => match tun::grant_mark_cap(&path, uid) {
                 Ok(()) => Response::ok(),
                 Err(e) => Response::err(format!("{e:#}")),
@@ -182,7 +195,9 @@ fn handle(st: Arc<State>, stream: UnixStream) {
     }
     // lease over (clean exit or crash of the client)
     teardown_if_owner(&st, conn);
-    tun::unblock_udp();
+    if owns_udp_block {
+        tun::unblock_udp();
+    }
     if st.once {
         std::process::exit(0);
     }

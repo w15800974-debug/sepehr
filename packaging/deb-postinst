@@ -1,6 +1,31 @@
 #!/bin/sh
+# Sepehr post-install (shared by the .deb and the .rpm %post).
+# 1. group 'sepehr'  2. CAP_NET_ADMIN for Aether  3. helper socket enabled and started
+# 4. the installing user is added to the group so TUN mode needs no Polkit prompt.
 set -e
 getent group sepehr >/dev/null || groupadd -r sepehr || true
 if command -v setcap >/dev/null 2>&1; then setcap cap_net_admin+ep /usr/libexec/sepehr/aether || true; fi
-if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+  systemctl enable --now sepehr-helper.socket || echo "Sepehr: could not enable sepehr-helper.socket (run: sudo systemctl enable --now sepehr-helper.socket)"
+fi
+
+# who installed this package?
+SEPEHR_USER="${SUDO_USER:-}"
+if [ -z "$SEPEHR_USER" ] && [ -n "${PKEXEC_UID:-}" ]; then
+  SEPEHR_USER="$(getent passwd "$PKEXEC_UID" | cut -d: -f1)"
+fi
+if [ -z "$SEPEHR_USER" ] && command -v who >/dev/null 2>&1; then
+  # a single logged-in human user is almost certainly the installer
+  CANDIDATES="$(who | awk '{print $1}' | sort -u | grep -v '^root$' || true)"
+  if [ "$(echo "$CANDIDATES" | grep -c .)" = "1" ]; then SEPEHR_USER="$CANDIDATES"; fi
+fi
+if [ -n "$SEPEHR_USER" ] && [ "$SEPEHR_USER" != "root" ] && id "$SEPEHR_USER" >/dev/null 2>&1; then
+  if usermod -aG sepehr "$SEPEHR_USER" 2>/dev/null || gpasswd -a "$SEPEHR_USER" sepehr >/dev/null 2>&1; then
+    echo "Sepehr: user '$SEPEHR_USER' was added to the group 'sepehr' (TUN mode without a Polkit prompt)."
+    echo "Sepehr: log out and in again for the new group to take effect."
+  fi
+else
+  echo "Sepehr: to use TUN mode without a Polkit prompt, run:  sudo usermod -aG sepehr \$USER  (then log in again)."
+fi
 exit 0

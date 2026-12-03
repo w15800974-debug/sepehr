@@ -4,14 +4,20 @@
 //! ever passed through a shell.
 use anyhow::{anyhow, bail, Context, Result};
 use sepehr_core::ipc::UpParams;
+use sepehr_core::routes::CidrSet;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const RUN_DIR: &str = "/run/sepehr";
 pub const TABLE: u32 = 7777;
+/// Packets to Iran / LAN / split destinations are marked with this value by the
+/// `sepehr_rt` nftables set (O(log N) in the kernel) and routed through `main`.
+pub const BYPASS_MARK: u32 = 0xfe;
 const PRIO_BYPASS: u32 = 90;
 const PRIO_UID: u32 = 95;
 const PRIO_MARK: u32 = 100;
@@ -21,11 +27,15 @@ const _: () = assert!(PRIO_BYPASS < PRIO_UID && PRIO_UID < PRIO_MARK && PRIO_MAR
 const NFT_MAIN: &str = "sepehr";
 const NFT_KS: &str = "sepehr_ks";
 const NFT_UDP: &str = "sepehr_udp";
+const NFT_RT: &str = "sepehr_rt";
+const NM_DROPIN: &str = "/run/NetworkManager/conf.d/90-sepehr-dns.conf";
+const RP_ALL: &str = "/proc/sys/net/ipv4/conf/all/rp_filter";
 
 pub struct Tun {
     hev: Child,
     name: String,
     resolver: Resolver,
+    rp_all: Option<String>,
 }
 
 enum Resolver {
@@ -33,7 +43,60 @@ enum Resolver {
     File {
         backup: PathBuf,
         was_link: Option<PathBuf>,
+        guard: ResolvGuard,
     },
+}
+
+/// Keeps `/etc/resolv.conf` pointing at the virtual resolver even if
+/// NetworkManager (or a DHCP client) rewrites it behind our back.
+struct ResolvGuard {
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ResolvGuard {
+    fn start(dns: Ipv4Addr) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let join = std::thread::spawn(move || {
+            let want = format!("nameserver {dns}");
+            'outer: loop {
+                for _ in 0..6 {
+                    if flag.load(Ordering::Relaxed) {
+                        break 'outer;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                let ok = fs::read_to_string("/etc/resolv.conf")
+                    .map(|c| c.lines().any(|l| l.trim() == want))
+                    .unwrap_or(false);
+                if !ok {
+                    let _ = write_resolv_conf(dns);
+                }
+            }
+        });
+        Self {
+            stop,
+            join: Some(join),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn write_resolv_conf(dns: Ipv4Addr) -> Result<()> {
+    let tmp = Path::new("/etc/resolv.conf.sepehr");
+    fs::write(
+        tmp,
+        format!("# managed by sepehr-helper; restored on disconnect\nnameserver {dns}\n"),
+    )?;
+    fs::rename(tmp, "/etc/resolv.conf")?;
+    Ok(())
 }
 
 fn run(cmd: &str, args: &[&str]) -> Result<String> {
@@ -94,7 +157,7 @@ pub fn validate(p: &UpParams) -> Result<(SocketAddr, Ipv4Addr)> {
     if !(576..=1500).contains(&p.mtu) {
         bail!("invalid MTU");
     }
-    if p.mark == 0 || p.mark > 0xffff {
+    if p.mark == 0 || p.mark > 0xffff || p.mark == BYPASS_MARK {
         bail!("invalid fwmark");
     }
     let relay: SocketAddr = p
@@ -128,9 +191,17 @@ pub fn hev_config(p: &UpParams, relay: SocketAddr) -> String {
 }
 
 /// `ip -batch` lines that install the policy routing.
+///
+/// Iran/LAN/split destinations are deliberately **not** listed here any more:
+/// thousands of `ip rule to <cidr>` entries are slow to install, slow to walk
+/// and can make `ip -batch` fail half-way. They live in an nftables interval
+/// set ([`nft_route`]) that marks the packets, and one rule routes the mark.
 pub fn route_batch(p: &UpParams, add: bool) -> String {
     let verb = if add { "add" } else { "del" };
     let mut b = String::new();
+    b.push_str(&format!(
+        "rule {verb} priority {PRIO_BYPASS} fwmark 0x{BYPASS_MARK:x} lookup main\n"
+    ));
     b.push_str(&format!(
         "rule {verb} priority {PRIO_MARK} fwmark 0x{:x} lookup main\n",
         p.mark
@@ -141,12 +212,89 @@ pub fn route_batch(p: &UpParams, add: bool) -> String {
             "rule {verb} priority {PRIO_UID} uidrange {u}-{u} lookup main\n"
         ));
     }
-    for c in p.bypass_cidrs.iter().chain(p.keep_direct.iter()) {
-        b.push_str(&format!(
-            "rule {verb} priority {PRIO_BYPASS} to {c} lookup main\n"
+    b
+}
+
+/// Merged, non-overlapping CIDRs (an nftables interval set rejects overlaps).
+pub fn bypass_elements(p: &UpParams) -> Vec<String> {
+    let text = p
+        .bypass_cidrs
+        .iter()
+        .chain(p.keep_direct.iter())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    CidrSet::parse(&text).to_cidrs()
+}
+
+/// GID of the `sepehr` group: `sepehr bypass <cmd>` runs a program with that
+/// group so its sockets skip the tunnel.
+pub fn sepehr_gid() -> Option<u32> {
+    let g = fs::read_to_string("/etc/group").ok()?;
+    g.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() > 2 && f[0] == "sepehr").then(|| f[2].parse().ok())?
+    })
+}
+
+/// The policy-routing marker: an `interval` set of direct destinations, a
+/// dynamic set (filled from DNS answers of Iranian domains) and the per-group
+/// bypass. Needs `table ip` — the `route` hook (re-route after a mark change)
+/// does not exist in the `inet` family.
+pub fn nft_route(p: &UpParams, gid: Option<u32>) -> String {
+    let m = p.mark;
+    let mut s =
+        format!("table ip {NFT_RT} {{\n  set bypass4 {{\n    type ipv4_addr; flags interval;\n");
+    let els = bypass_elements(p);
+    if !els.is_empty() {
+        s.push_str(&format!("    elements = {{ {} }}\n", els.join(", ")));
+    }
+    s.push_str("  }\n  set dyn_bypass4 {\n    type ipv4_addr; flags timeout; timeout 15m; size 16384;\n  }\n");
+    s.push_str("  chain route_out {\n    type route hook output priority -150; policy accept;\n");
+    // engine sockets (mark 0xff) are never touched
+    s.push_str(&format!(
+        "    meta mark != 0x{m:x} ip daddr @bypass4 meta mark set 0x{BYPASS_MARK:x}\n"
+    ));
+    s.push_str(&format!(
+        "    meta mark != 0x{m:x} ip daddr @dyn_bypass4 meta mark set 0x{BYPASS_MARK:x}\n"
+    ));
+    if let Some(g) = gid {
+        s.push_str(&format!(
+            "    meta mark != 0x{m:x} meta skgid {g} meta mark set 0x{BYPASS_MARK:x}\n"
         ));
     }
-    b
+    s.push_str("  }\n}\n");
+    s
+}
+
+/// DNS-aware bypass: add the addresses of an Iranian domain to the dynamic set.
+pub fn bypass_add(ips: &[String]) -> Result<()> {
+    let list: Vec<Ipv4Addr> = ips
+        .iter()
+        .filter_map(|i| i.parse::<Ipv4Addr>().ok())
+        .filter(|i| !i.is_loopback() && !i.is_unspecified() && !i.is_multicast())
+        .take(128)
+        .collect();
+    if list.is_empty() {
+        return Ok(());
+    }
+    let els = list
+        .iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    run(
+        "nft",
+        &[
+            "add",
+            "element",
+            "ip",
+            NFT_RT,
+            "dyn_bypass4",
+            &format!("{{ {els} }}"),
+        ],
+    )
+    .map(|_| ())
 }
 
 /// The nftables ruleset: IPv6/QUIC rejection, DNS-leak guard, optional kill switch.
@@ -174,7 +322,7 @@ pub fn nft_main(p: &UpParams) -> String {
 
 pub fn nft_killswitch(p: &UpParams) -> String {
     let name = &p.tun_name;
-    let mut s = format!("table inet {NFT_KS} {{\n  chain out {{\n    type filter hook output priority 10; policy accept;\n    oifname \"lo\" accept\n    oifname \"{name}\" accept\n    meta mark 0x{:x} accept\n", p.mark);
+    let mut s = format!("table inet {NFT_KS} {{\n  chain out {{\n    type filter hook output priority 10; policy accept;\n    oifname \"lo\" accept\n    oifname \"{name}\" accept\n    meta mark 0x{:x} accept\n    meta mark 0x{BYPASS_MARK:x} accept\n", p.mark);
     s.push_str("    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } accept\n");
     s.push_str("    udp sport 68 udp dport 67 accept\n");
     if !p.bypass_uids.is_empty() {
@@ -256,22 +404,56 @@ fn set_dns(name: &str, dns: Ipv4Addr) -> Result<Resolver> {
         )?;
     }
     fs::copy(conf, &backup).ok();
-    let tmp = Path::new("/etc/resolv.conf.sepehr");
-    fs::write(
-        tmp,
-        format!("# managed by sepehr-helper; restored on disconnect\nnameserver {dns}\n"),
-    )?;
-    fs::rename(tmp, conf)?;
-    Ok(Resolver::File { backup, was_link })
+    nm_hands_off(true);
+    write_resolv_conf(dns)?;
+    let guard = ResolvGuard::start(dns);
+    Ok(Resolver::File {
+        backup,
+        was_link,
+        guard,
+    })
 }
 
-fn restore_dns(r: &Resolver, name: &str) {
+/// NetworkManager would rewrite /etc/resolv.conf (`rc-manager=file|symlink`)
+/// whenever a lease or link changes. A runtime drop-in tells it to keep its
+/// hands off while the tunnel is up; [`ResolvGuard`] is the second line of defence.
+fn nm_hands_off(on: bool) {
+    let active = Command::new("systemctl")
+        .args(["is-active", "--quiet", "NetworkManager"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if on {
+        if !active {
+            return;
+        }
+        let _ = fs::create_dir_all("/run/NetworkManager/conf.d");
+        let _ = fs::write(NM_DROPIN, "[main]\nrc-manager=unmanaged\n");
+    } else if fs::remove_file(NM_DROPIN).is_err() {
+        return;
+    }
+    let _ = Command::new("nmcli")
+        .args(["general", "reload", "conf"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn restore_dns(r: &mut Resolver, name: &str) {
     match r {
         Resolver::Resolved => {
             let _ = run("resolvectl", &["revert", name]);
             let _ = run("resolvectl", &["flush-caches"]);
         }
-        Resolver::File { backup, was_link } => restore_resolv_conf(backup, was_link.as_deref()),
+        Resolver::File {
+            backup,
+            was_link,
+            guard,
+        } => {
+            guard.stop();
+            restore_resolv_conf(backup, was_link.as_deref());
+            nm_hands_off(false);
+        }
     }
 }
 
@@ -291,9 +473,9 @@ fn nft_apply(rules: &str) -> Result<()> {
     run_stdin("nft", &["-f", "-"], rules)
 }
 
-fn nft_drop(table: &str) {
+fn nft_drop(family: &str, table: &str) {
     let _ = Command::new("nft")
-        .args(["delete", "table", "inet", table])
+        .args(["delete", "table", family, table])
         .stderr(Stdio::null())
         .status();
 }
@@ -309,6 +491,30 @@ fn ip_batch(batch: &str, force: bool) -> Result<()> {
     run("ip", &args).map(|_| ())
 }
 
+fn rp_iface_path(name: &str) -> String {
+    format!("/proc/sys/net/ipv4/conf/{name}/rp_filter")
+}
+
+/// Ubuntu/Debian ship `rp_filter=1` (strict). The effective value is
+/// `max(all, <iface>)`, so strict mode would silently drop policy-routed
+/// packets on the TUN. Loosen `all` to 2 if it is 1 and return the old value
+/// so teardown can put it back.
+fn rp_all_relax() -> Option<String> {
+    let cur = fs::read_to_string(RP_ALL).ok()?.trim().to_string();
+    if cur == "1" && fs::write(RP_ALL, "2").is_ok() {
+        return Some(cur);
+    }
+    None
+}
+
+fn rp_all_restore(prev: Option<&str>) {
+    if let Some(v) = prev {
+        if v.len() == 1 && v.chars().all(|c| c.is_ascii_digit()) {
+            let _ = fs::write(RP_ALL, v);
+        }
+    }
+}
+
 pub fn up(p: &UpParams) -> Result<Tun> {
     let (relay, dns) = validate(p)?;
     for c in ["ip", "nft"] {
@@ -318,11 +524,16 @@ pub fn up(p: &UpParams) -> Result<Tun> {
     }
     fs::create_dir_all(RUN_DIR)?;
     cleanup_stale(); // never stack on top of leftovers
-    let hev_bin = find_trusted_binary("hev-socks5-tunnel").ok_or_else(|| {
-        anyhow!(
-            "hev-socks5-tunnel is not installed in a root-owned directory (/usr/libexec/sepehr)"
-        )
-    })?;
+    let rp_all = rp_all_relax();
+    let hev_bin = match find_trusted_binary("hev-socks5-tunnel") {
+        Some(b) => b,
+        None => {
+            rp_all_restore(rp_all.as_deref());
+            bail!(
+                "hev-socks5-tunnel is not installed in a root-owned directory (/usr/libexec/sepehr)"
+            );
+        }
+    };
     let cfg = Path::new(RUN_DIR).join("hev.yml");
     fs::write(&cfg, hev_config(p, relay))?;
     let mut cmd = Command::new(&hev_bin);
@@ -348,6 +559,8 @@ pub fn up(p: &UpParams) -> Result<Tun> {
         }
         let mtu = p.mtu.to_string();
         run("ip", &["link", "set", "dev", &name, "mtu", &mtu, "up"])?;
+        // best effort: a missing sysctl must not abort the connection
+        let _ = fs::write(rp_iface_path(&name), "0");
         run("ip", &["addr", "replace", "198.18.0.1/15", "dev", &name])?;
         run(
             "ip",
@@ -361,6 +574,7 @@ pub fn up(p: &UpParams) -> Result<Tun> {
                 &TABLE.to_string(),
             ],
         )?;
+        nft_apply(&nft_route(p, sepehr_gid()))?;
         ip_batch(&route_batch(p, true), false)?;
         nft_apply(&nft_main(p))?;
         if p.kill_switch {
@@ -372,26 +586,30 @@ pub fn up(p: &UpParams) -> Result<Tun> {
         Ok(resolver) => {
             let _ = fs::write(
                 Path::new(RUN_DIR).join("state.json"),
-                serde_json::json!({"tun": name, "batch": route_batch(p, false)}).to_string(),
+                serde_json::json!({"tun": name, "batch": route_batch(p, false), "rp_all": rp_all})
+                    .to_string(),
             );
             Ok(Tun {
                 hev,
                 name,
                 resolver,
+                rp_all,
             })
         }
         Err(e) => {
             let _ = hev.kill();
             let _ = hev.wait();
-            teardown_system(&name, Some(&route_batch(p, false)));
+            teardown_system(&name, Some(&route_batch(p, false)), rp_all.as_deref());
             Err(e)
         }
     }
 }
 
-fn teardown_system(name: &str, batch: Option<&str>) {
-    nft_drop(NFT_KS);
-    nft_drop(NFT_MAIN);
+fn teardown_system(name: &str, batch: Option<&str>, rp_all: Option<&str>) {
+    nft_drop("inet", NFT_KS);
+    nft_drop("inet", NFT_MAIN);
+    nft_drop("ip", NFT_RT);
+    rp_all_restore(rp_all);
     if let Some(b) = batch {
         let _ = ip_batch(b, true);
     }
@@ -416,10 +634,14 @@ impl Tun {
 
     /// Idempotent full teardown.
     pub fn down(mut self, p: &UpParams) {
-        restore_dns(&self.resolver, &self.name);
+        restore_dns(&mut self.resolver, &self.name);
         let _ = self.hev.kill();
         let _ = self.hev.wait();
-        teardown_system(&self.name, Some(&route_batch(p, false)));
+        teardown_system(
+            &self.name,
+            Some(&route_batch(p, false)),
+            self.rp_all.as_deref(),
+        );
         let _ = fs::remove_file(Path::new(RUN_DIR).join("state.json"));
     }
 }
@@ -427,16 +649,17 @@ impl Tun {
 /// Undo whatever a crashed helper left behind.
 pub fn cleanup_stale() {
     let state = Path::new(RUN_DIR).join("state.json");
-    let (name, batch) = fs::read_to_string(&state)
+    let (name, batch, rp_all) = fs::read_to_string(&state)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .map(|v| {
             (
                 v["tun"].as_str().unwrap_or("sepehr0").to_string(),
                 v["batch"].as_str().map(|s| s.to_string()),
+                v["rp_all"].as_str().map(|s| s.to_string()),
             )
         })
-        .unwrap_or_else(|| ("sepehr0".into(), None));
+        .unwrap_or_else(|| ("sepehr0".into(), None, None));
     if !valid_ifname(&name) {
         return;
     }
@@ -453,19 +676,20 @@ pub fn cleanup_stale() {
                 .map(PathBuf::from);
             restore_resolv_conf(&bak, link.as_deref());
         }
-        teardown_system(&name, batch.as_deref());
+        nm_hands_off(false);
+        teardown_system(&name, batch.as_deref(), rp_all.as_deref());
         let _ = fs::remove_file(&state);
     }
-    nft_drop(NFT_UDP);
+    nft_drop("inet", NFT_UDP);
 }
 
 pub fn block_udp(uid: u32) -> Result<()> {
-    nft_drop(NFT_UDP);
+    nft_drop("inet", NFT_UDP);
     nft_apply(&nft_block_udp(uid))
 }
 
 pub fn unblock_udp() {
-    nft_drop(NFT_UDP);
+    nft_drop("inet", NFT_UDP);
 }
 
 /// `setcap cap_net_admin+ep` on a user copy of Aether (needed for `--mark`).
@@ -558,15 +782,65 @@ mod tests {
     }
 
     #[test]
-    fn route_batch_has_fwmark_rule_and_is_symmetric() {
+    fn route_batch_has_fwmark_rules_and_is_symmetric() {
         let up = route_batch(&params(), true);
         let down = route_batch(&params(), false);
         assert!(up.contains("rule add priority 100 fwmark 0xff lookup main"));
+        assert!(up.contains("rule add priority 90 fwmark 0xfe lookup main"));
         assert!(up.contains("rule add priority 120 lookup 7777"));
         assert!(up.contains("uidrange 1000-1000"));
         assert_eq!(up.lines().count(), down.lines().count());
         assert!(down.lines().all(|l| l.starts_with("rule del")));
-        // bypass rules must sort before the mark rule so LAN/Iran stay direct
+    }
+
+    #[test]
+    fn iran_cidrs_are_never_individual_ip_rules() {
+        // regression: thousands of `ip rule to <cidr>` made ip -batch slow and fragile
+        let mut p = params();
+        p.bypass_cidrs = sepehr_core::routes::RouteIndex::builtin_iran_cidrs();
+        assert!(p.bypass_cidrs.len() > 100);
+        let batch = route_batch(&p, true);
+        assert!(!batch.contains(" to "), "no per-CIDR rules");
+        assert!(batch.lines().count() < 10);
+    }
+
+    #[test]
+    fn nft_route_uses_a_merged_interval_set_and_the_route_hook() {
+        let mut p = params();
+        p.bypass_cidrs = vec![
+            "10.0.0.0/8".into(),
+            "10.1.0.0/16".into(), // overlaps: must be merged away
+            "5.22.0.0/17".into(),
+        ];
+        let r = nft_route(&p, None);
+        assert!(
+            r.starts_with("table ip sepehr_rt"),
+            "route hook needs the ip family"
+        );
+        assert!(r.contains("type ipv4_addr; flags interval;"));
+        assert!(r.contains("type route hook output"));
+        assert!(r.contains("ip daddr @bypass4 meta mark set 0xfe"));
+        assert!(r.contains("ip daddr @dyn_bypass4 meta mark set 0xfe"));
+        assert!(r.contains("5.22.0.0/17") && r.contains("10.0.0.0/8"));
+        assert!(!r.contains("10.1.0.0/16"));
+        assert!(!r.contains("skgid"));
+        assert!(nft_route(&p, Some(990)).contains("meta skgid 990 meta mark set 0xfe"));
+        // the engine's own mark is never overwritten
+        assert!(r.contains("meta mark != 0xff ip daddr @bypass4"));
+    }
+
+    #[test]
+    fn the_bypass_mark_cannot_collide_with_the_engine_mark() {
+        let mut p = params();
+        p.mark = BYPASS_MARK;
+        assert!(validate(&p).is_err());
+    }
+
+    #[test]
+    fn dynamic_bypass_input_is_validated() {
+        // nothing valid → nothing to run (no nft needed)
+        assert!(bypass_add(&["not an ip".into(), "127.0.0.1".into(), "0.0.0.0".into()]).is_ok());
+        assert!(bypass_add(&[]).is_ok());
     }
 
     #[test]
@@ -590,6 +864,10 @@ mod tests {
                 && k.contains("drop")
         );
         assert!(k.contains("meta skuid { 1000 } accept"));
+        assert!(
+            k.contains("meta mark 0xfe accept"),
+            "Iran/LAN bypass survives the kill switch"
+        );
         assert!(nft_block_udp(1000).contains("19302-19309"));
     }
 }

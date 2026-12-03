@@ -17,6 +17,8 @@ out = ["# Third-party notices", "",
  f"| hev-socks5-tunnel (heiher) | MIT | https://github.com/heiher/hev-socks5-tunnel @ `{commit('hev.commit')}` |", "",
  "psiphon-tunnel-core is GPL-3.0: it runs as a separate process (`/usr/libexec/sepehr/psiphon-tunnel-core`) and its complete corresponding source is the repository and commit above.", "",
  "## Data", "",
+ "* **Vazirmatn** font (Saber Rastikerdar), SIL Open Font License 1.1, bundled as `apps/desktop/ui/fonts/*.woff2`.", "",
+ "* **flag-icons** (Panayiotis Lipiridis), MIT, bundled as `apps/desktop/ui/flags/*.svg`.", "",
  "* `assets/routing/*` and `assets/psiphon/server_entries.txt` come from the QW-AI-Code/Aether_Desktop reference project (MIT, (c) 2026 Cluvex Studio).", "",
  "## Rust crates linked into Sepehr", "", "| Crate | Version | License |", "|---|---|---|"]
 out += [f"| [{n}]({r}) | {v} | {l} |" if r else f"| {n} | {v} | {l} |" for n, v, l, r in rows]

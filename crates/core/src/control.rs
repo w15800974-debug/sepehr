@@ -90,6 +90,15 @@ pub async fn request(cmd: Value) -> Result<Value> {
     Ok(serde_json::from_str(&line)?)
 }
 
+/// Status of the session owned by another process (CLI), for the GUI to show
+/// and control. `None` when nobody is running or the answer is unusable.
+pub async fn attached_status() -> Option<Status> {
+    let r = request(json!({"cmd": "status"})).await.ok()?;
+    let mut st: Status = serde_json::from_value(r.get("status")?.clone()).ok()?;
+    st.attached = true;
+    Some(st)
+}
+
 pub async fn is_running() -> bool {
     UnixStream::connect(paths::control_socket()).await.is_ok()
 }
@@ -110,6 +119,8 @@ mod tests {
         let (ctx, mut crx) = watch::channel(false);
         let g = serve(rx, Arc::new(ctx)).await.unwrap();
         assert!(is_running().await);
+        let a = attached_status().await.unwrap();
+        assert!(a.attached && a.message == "hello");
         let r = request(json!({"cmd": "status"})).await.unwrap();
         assert_eq!(r["status"]["message"], "hello");
         let r = request(json!({"cmd": "disconnect"})).await.unwrap();
