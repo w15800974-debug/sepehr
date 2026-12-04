@@ -198,7 +198,16 @@ impl Engine {
             let serving = self.ready.is_serving();
             let elapsed = self.alive_ms();
             if let Ok(Some(status)) = self.child.try_wait() {
-                let fatal = self.ready.fatal_line();
+                // stderr is read by its own task: give it a moment to deliver the last
+                // (fatal) line, otherwise a fast crash loses its real reason
+                let mut fatal = self.ready.fatal_line();
+                for _ in 0..8 {
+                    if fatal.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    fatal = self.ready.fatal_line();
+                }
                 return Err(Failure {
                     reason: fatal
                         .clone()
