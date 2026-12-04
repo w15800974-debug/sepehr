@@ -95,7 +95,7 @@ Modules (all in `sepehr-core` unless noted):
 | `wgudp.rs` | local UDP relay; direct or SOCKS5 `UDP ASSOCIATE` through Aether; destination port is switchable; re-associates when Aether restarts its carrier |
 | `wgstack.rs` | userspace WireGuard: `boringtun::Tunn` + `smoltcp` (IP medium) + SOCKS5 server; DNS inside the tunnel; handshake age for health |
 | `session.rs` | `establish` (stage 1 optional, stage 2 = Psiphon or Windscribe), `hot_add/remove_windscribe`, `switch_kind` planner, kernel/userspace monitoring |
-| `sepehr-helper` `tun.rs` | `up_wg` (`ip link add … type wireguard`, `wg set` with key *files*, table 7777, `sepehr_rt`, guard, `sepehr_ks`), `wg_endpoint`, handshake age in `Status` |
+| `sepehr-helper` `tun.rs` | `up_wg` (`ip link add … type wireguard`, `wg setconf <if> /dev/stdin` fed through a root-owned pipe (no secret file, no argv; `/etc/wireguard` file fallback), table 7777, `sepehr_rt`, guard, `sepehr_ks`), `wg_endpoint`, handshake age in `Status` |
 
 Decisions:
 - **Kernel first.** With `--tun` the kernel carries the packets; the local bridge and the shim are not started at all
@@ -108,8 +108,14 @@ Decisions:
   from `Live.tun_params`, and only if that fails the session reconnects (`SwitchFail.restart`).
 - **Ports** are searched at session level (`search_ports`): the handshake is the success criterion; the kernel
   peer is moved with `wg set … endpoint`, the relay by `Relay::set_port`.
-- Secrets: private/preshared keys only cross the root-only helper socket, are written to `0600` files for one command
-  and deleted; `Debug`/log redaction hides them; the password is never stored.
+- Secrets: private/preshared keys only cross the root-only helper socket and reach `wg` through a pipe the helper creates
+  (`wg setconf <if> /dev/stdin`, v0.4.3): never argv, never a file under `/run/sepehr` (Ubuntu's AppArmor profile for `wg`
+  only lets it open files below `/etc/wireguard`; a root-owned pipe is allowed). Only if the pipe is also refused with
+  `Permission denied` is a `0600` file used inside `/etc/wireguard` for one command and deleted at once. `wg`'s error text is
+  scrubbed of both keys; `Debug`/log redaction hides them; the password is never stored.
+- Other `wg` calls (`wg show <if> latest-handshakes`, `wg set <if> peer <pub> endpoint <ip:port>`) open no file at all —
+  they only use netlink with `CAP_NET_ADMIN` and a public key — so the AppArmor profile does not affect them;
+  `ip link add/del/set` and `modprobe` have no profile.
 
 ### Windscribe API contract (v0.4.2)
 

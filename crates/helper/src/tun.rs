@@ -695,53 +695,144 @@ pub fn validate_wg(w: &WgParams) -> Result<()> {
     Ok(())
 }
 
-/// The `wg set` argument list. Keys are passed as **file paths** (never on the
-/// command line, where `ps` could see them).
-pub fn wg_set_args(
-    p: &UpParams,
-    w: &WgParams,
-    key_file: &str,
-    psk_file: Option<&str>,
-) -> Vec<String> {
-    let mut a: Vec<String> = vec![
-        "set".into(),
-        p.tun_name.clone(),
-        "private-key".into(),
-        key_file.into(),
-        "fwmark".into(),
-        p.mark.to_string(),
-        "peer".into(),
-        w.peer_public_key.clone(),
-    ];
-    if let Some(f) = psk_file {
-        a.push("preshared-key".into());
-        a.push(f.into());
+/// The `wg setconf` text for `sepehrwg0`: private key, fwmark, and the single
+/// Windscribe peer (preshared key, endpoint, keepalive). It carries secrets, so it
+/// only ever travels through a pipe (or, as a fallback, a 0600 file) and is never
+/// logged or put on a command line.
+pub fn wg_conf(p: &UpParams, w: &WgParams) -> String {
+    let mut c = format!(
+        "[Interface]\nPrivateKey = {}\nFwMark = {}\n\n[Peer]\nPublicKey = {}\n",
+        w.private_key, p.mark, w.peer_public_key
+    );
+    if !w.preshared_key.is_empty() {
+        c.push_str(&format!("PresharedKey = {}\n", w.preshared_key));
     }
-    a.extend([
-        "endpoint".into(),
-        w.endpoint.clone(),
-        "allowed-ips".into(),
-        "0.0.0.0/0".into(),
-        "persistent-keepalive".into(),
-        w.keepalive.max(1).to_string(),
-    ]);
-    a
+    c.push_str(&format!(
+        "Endpoint = {}\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = {}\n",
+        w.endpoint,
+        w.keepalive.max(1)
+    ));
+    c
 }
 
-/// Create a 0600 file under `/run/sepehr` holding a secret.
-fn write_secret(name: &str, secret: &str) -> Result<PathBuf> {
+/// The only place the distribution's AppArmor profile for `wg`
+/// (`/etc/apparmor.d/wg`, Ubuntu 25.10+/26.04) lets `wg` open files from.
+const WG_ALLOWED_DIR: &str = "/etc/wireguard";
+
+/// `wg` echoes the offending line / key in some parse errors; never let a secret
+/// reach an error message or a log.
+fn redact_wg(text: &str, w: &WgParams) -> String {
+    let mut t = text.trim().to_string();
+    for secret in [&w.private_key, &w.preshared_key] {
+        if !secret.is_empty() {
+            t = t.replace(secret.as_str(), "<redacted>");
+        }
+    }
+    t
+}
+
+/// `wg setconf <if> /dev/stdin`, the configuration written to a pipe that the
+/// (root) helper itself creates. A root-owned pipe is what the AppArmor profile of
+/// `wg` accepts: it never has to open `/run/sepehr/...` (denied by the profile)
+/// and needs no DAC capability. The secrets never touch the disk on this path.
+fn wg_setconf_pipe(name: &str, conf: &str) -> std::result::Result<(), String> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = Path::new(RUN_DIR).join(name);
+    let mut c = Command::new("wg")
+        .args(["setconf", name, "/dev/stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run wg: {e}"))?;
+    if let Some(mut si) = c.stdin.take() {
+        // a write error (EPIPE) just means wg already exited; its status explains why
+        let _ = si.write_all(conf.as_bytes());
+    }
+    let out = c.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+fn wg_leftover_file(name: &str) -> PathBuf {
+    Path::new(WG_ALLOWED_DIR).join(format!(".sepehr-{name}.conf"))
+}
+
+/// Fallback for a system whose profile also refuses the pipe: a 0600 file inside
+/// `/etc/wireguard`, which the profile (and every other setup) allows `wg` to read.
+/// It exists for the duration of one command and is removed right after; the
+/// directory is removed again too when we had to create it.
+fn wg_setconf_file(name: &str, conf: &str) -> std::result::Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = Path::new(WG_ALLOWED_DIR);
+    let created = !dir.exists();
+    if created {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("cannot create {WG_ALLOWED_DIR}: {e}"))?;
+    }
+    let path = wg_leftover_file(name);
     let _ = fs::remove_file(&path);
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    f.write_all(secret.as_bytes())?;
-    f.write_all(b"\n")?;
-    Ok(path)
+    let result = (|| -> std::result::Result<(), String> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        f.write_all(conf.as_bytes()).map_err(|e| e.to_string())?;
+        drop(f);
+        let out = Command::new("wg")
+            .arg("setconf")
+            .arg(name)
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run wg: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    })();
+    let _ = fs::remove_file(&path);
+    if created {
+        let _ = fs::remove_dir(dir); // only succeeds while it is empty
+    }
+    result
+}
+
+/// Configure `name` (key, fwmark, peer) without ever handing `wg` a secret as an
+/// argument. Order: pipe first (works with and without AppArmor), then, only if
+/// that is refused with `Permission denied`, the allowed-directory file.
+fn wg_apply(name: &str, conf: &str, w: &WgParams) -> Result<()> {
+    let first = match wg_setconf_pipe(name, conf) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    if !first.to_ascii_lowercase().contains("permission denied") {
+        bail!("wg setconf {name} failed: {}", redact_wg(&first, w));
+    }
+    wg_setconf_file(name, conf).map_err(|second| {
+        anyhow!(
+            "wg setconf {name} failed (pipe: {}; file: {})",
+            redact_wg(&first, w),
+            redact_wg(&second, w)
+        )
+    })
+}
+
+/// Remove files an older helper (<= 0.4.2) or a crash may have left behind.
+fn wg_remove_leftovers() {
+    let _ = fs::remove_file(Path::new(RUN_DIR).join("wg.key"));
+    let _ = fs::remove_file(Path::new(RUN_DIR).join("wg.psk"));
+    let _ = fs::remove_file(wg_leftover_file("sepehrwg0"));
+    let _ = fs::remove_dir(WG_ALLOWED_DIR); // only if empty (we created it)
 }
 
 /// Kernel WireGuard backend: `sepehrwg0` + the same policy routing, bypass set,
@@ -760,26 +851,7 @@ fn up_wg(p: &UpParams, w: &WgParams, rp_all: Option<String>, dns: Ipv4Addr) -> R
             .status();
         run("ip", &["link", "add", "dev", &name, "type", "wireguard"])
             .map_err(|e| anyhow!("kernel WireGuard is unavailable: {e}"))?;
-        let key = write_secret("wg.key", &w.private_key)?;
-        let psk = if w.preshared_key.is_empty() {
-            None
-        } else {
-            Some(write_secret("wg.psk", &w.preshared_key)?)
-        };
-        let args = wg_set_args(
-            p,
-            w,
-            &key.display().to_string(),
-            psk.as_ref().map(|f| f.display().to_string()).as_deref(),
-        );
-        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let r = run("wg", &refs);
-        // the secrets live on disk for the duration of one command only
-        let _ = fs::remove_file(&key);
-        if let Some(f) = &psk {
-            let _ = fs::remove_file(f);
-        }
-        r?;
+        wg_apply(&name, &wg_conf(p, w), w)?;
         run("ip", &["addr", "add", &w.address, "dev", &name])?;
         run(
             "ip",
@@ -821,8 +893,7 @@ fn up_wg(p: &UpParams, w: &WgParams, rp_all: Option<String>, dns: Ipv4Addr) -> R
             })
         }
         Err(e) => {
-            let _ = fs::remove_file(Path::new(RUN_DIR).join("wg.key"));
-            let _ = fs::remove_file(Path::new(RUN_DIR).join("wg.psk"));
+            wg_remove_leftovers();
             teardown_system(&name, Some(&route_batch(p, false)), rp_all.as_deref());
             Err(e)
         }
@@ -958,6 +1029,7 @@ pub fn cleanup_stale() {
         teardown_system(&name, batch.as_deref(), rp_all.as_deref());
         let _ = fs::remove_file(&state);
     }
+    wg_remove_leftovers();
     nft_drop("inet", NFT_UDP);
 }
 
@@ -1187,22 +1259,46 @@ mod tests {
     }
 
     #[test]
-    fn kernel_wg_args_use_key_files_fwmark_and_the_chosen_endpoint() {
+    fn kernel_wg_conf_has_fwmark_the_chosen_endpoint_and_both_keys() {
         let mut p = params();
         p.tun_name = "sepehrwg0".into();
         p.mtu = 1420;
         let w = wg_params();
-        let a = wg_set_args(&p, &w, "/run/sepehr/wg.key", Some("/run/sepehr/wg.psk"));
-        let j = a.join(" ");
-        assert!(j.starts_with("set sepehrwg0 private-key /run/sepehr/wg.key fwmark 255 peer "));
-        assert!(j.contains("preshared-key /run/sepehr/wg.psk"));
-        assert!(
-            j.contains("endpoint 203.0.113.9:443 allowed-ips 0.0.0.0/0 persistent-keepalive 25")
+        let c = wg_conf(&p, &w);
+        assert!(c.starts_with("[Interface]\nPrivateKey = "));
+        assert!(c.contains("\nFwMark = 255\n"));
+        assert!(c.contains(&format!("PublicKey = {}\n", w.peer_public_key)));
+        assert!(c.contains(&format!("PresharedKey = {}\n", w.preshared_key)));
+        assert!(c.contains(
+            "Endpoint = 203.0.113.9:443\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n"
+        ));
+        // no Address/DNS/MTU keys: `wg setconf` rejects them (the helper uses `ip` for those)
+        assert!(!c.contains("Address") && !c.contains("DNS") && !c.contains("MTU"));
+        let mut none = w.clone();
+        none.preshared_key.clear();
+        assert!(!wg_conf(&p, &none).contains("PresharedKey"));
+        // a zero keepalive still keeps the NAT mapping alive
+        none.keepalive = 0;
+        assert!(wg_conf(&p, &none).contains("PersistentKeepalive = 1\n"));
+    }
+
+    #[test]
+    fn wg_secrets_are_redacted_from_errors() {
+        let mut w = wg_params();
+        w.private_key = "P".repeat(43) + "=";
+        w.preshared_key = "Q".repeat(43) + "=";
+        let msg = format!(
+            "Key is not the correct length or format: `{}` / `{}`",
+            w.private_key, w.preshared_key
         );
-        // the private key itself is never an argument
-        assert!(!a.contains(&w.private_key));
-        let none = wg_set_args(&p, &w, "/k", None);
-        assert!(!none.join(" ").contains("preshared-key"));
+        let r = redact_wg(&msg, &w);
+        assert!(!r.contains(&w.private_key) && !r.contains(&w.preshared_key));
+        assert!(r.contains("<redacted>"));
+    }
+
+    #[test]
+    fn wg_leftover_file_lives_where_the_apparmor_profile_allows() {
+        assert!(wg_leftover_file("sepehrwg0").starts_with("/etc/wireguard"));
     }
 
     #[test]
@@ -1258,9 +1354,9 @@ mod tests {
             );
             // the kernel carries QUIC: no chain-mode rejection
             assert!(!main.contains("udp dport 443 reject"), "{main}");
-            let a = wg_set_args(&p, p.wg.as_ref().unwrap(), "/run/sepehr/k", None);
-            assert!(a.join(" ").contains(&format!("endpoint {ep}")));
-            assert!(a.join(" ").contains("fwmark 255"));
+            let c = wg_conf(&p, p.wg.as_ref().unwrap());
+            assert!(c.contains(&format!("Endpoint = {ep}\n")));
+            assert!(c.contains("FwMark = 255\n"));
         }
     }
 

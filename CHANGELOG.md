@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.4.3 — 2026-12-06 (Kernel WireGuard under AppArmor)
+
+Bug-fix release: connecting to Windscribe in Kernel WireGuard mode (`sepehrwg0`) failed on current Ubuntu with
+`wg set sepehrwg0 private-key /run/sepehr/wg.key … failed: fopen: Permission denied`. Login, the CAPTCHA, the server list
+and the WireGuard key request already worked in 0.4.2.
+
+### Cause
+Recent Ubuntu releases ship an enforcing AppArmor profile for `/usr/bin/wg` (`/etc/apparmor.d/wg`). It only lets `wg` open
+files below `/etc/wireguard` and grants no `dac_override`, so even the root helper's `wg` could not `fopen`
+`/run/sepehr/wg.key` / `wg.psk`.
+
+### Fixed
+- The helper no longer gives `wg` any file path under `/run/sepehr`. The interface is configured with
+  `wg setconf sepehrwg0 /dev/stdin`, the configuration (private key, `FwMark`, peer with preshared key, endpoint, allowed IPs,
+  keepalive) being written to a **pipe created by the root helper**. Such a pipe is accepted by the AppArmor profile, and it
+  works unchanged on Fedora, Arch, Debian and every system without AppArmor. No user ever has to edit
+  `/etc/apparmor.d`. As a bonus the secrets no longer touch the disk at all.
+- Safety net: if a (stricter) profile also refuses the pipe with `Permission denied`, the helper falls back to a `0600`
+  file inside `/etc/wireguard` (the one place the profile allows), used for a single `wg setconf` and removed immediately
+  (the directory too, when the helper had to create it). Leftovers from a crash or from 0.4.2 are removed by `cleanup`.
+- Reviewed the later steps: `wg show <if> latest-handshakes` and `wg set <if> peer <pub> endpoint <ip:port>` (port search /
+  hot switch) open no file and only use netlink, `ip link add/set/del` and `modprobe` have no profile — no similar limit exists.
+
+### Security / privacy
+- The private key and the preshared key are still never on a command line (argv) and never logged. `wg`'s own error text
+  (which can echo a key) is scrubbed of both keys before it becomes an error message.
+
+### Tests
+- New unit tests: the `wg setconf` text (FwMark, endpoint, keepalive, optional preshared key, no keys rejected by `setconf`),
+  redaction of both keys from `wg` errors, and the location of the fallback file.
+
+Unchanged: the four connection modes, Proxy and TUN, the GPU/CPU diet, WebView teardown on tray close, no Quick
+Presets / auto-start, «فلسطین اشغالی» for `IL`, Linux only.
+
+
 ## 0.4.2 — 2026-12-05 (Windscribe CAPTCHA login)
 
 Bug-fix release: logging in to Windscribe failed with *«ویندسکرایب برای ورود کپچا خواسته است که در برنامه قابل حل نیست»*
