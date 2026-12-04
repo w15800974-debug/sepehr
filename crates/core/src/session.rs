@@ -957,6 +957,7 @@ async fn finish_establish(
             bypass_uids: settings.split_bypass_uids.clone(),
             hev_bin: paths::find_binary("hev-socks5-tunnel").map(|p| p.display().to_string()),
             keep_direct: vec![],
+            wg: None,
         };
         let h = helper
             .as_mut()

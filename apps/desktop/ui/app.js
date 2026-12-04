@@ -66,6 +66,20 @@
     [/not listed in SHA256SUMS/, "فایل در SHA256SUMS.txt نیست؛ نصب انجام نشد."],
     [/cannot reach GitHub/, "دسترسی به GitHub ممکن نیست (اینترنت یا فیلترینگ)."],
     [/cancelled or failed \(pkexec/, "نصب لغو شد یا ناموفق بود (pkexec)."],
+    // ---- 0.4.0: Aether tunnel errors and Windscribe account errors ----
+    [/Aether could not establish a tunnel: abandoned early: UDP carrier silent/i, "اتر نتوانست تونل بسازد: مسیر UDP پاسخی نداد و تلاش زودهنگام رها شد. احتمالاً UDP روی این اینترنت بسته است؛ دوباره امتحان کنید تا سپهر خودکار به حامل‌های TCP برود."],
+    [/Aether could not establish a tunnel/i, "اتر نتوانست تونل بسازد؛ چند لحظه بعد دوباره تلاش کنید."],
+    [/Windscribe: wrong username or password/i, "ویندسکرایب: نام کاربری یا رمز عبور اشتباه است."],
+    [/Windscribe: a 2FA code is required/i, "ویندسکرایب: کد تأیید دو مرحله‌ای (2FA) لازم است؛ کد را وارد کنید."],
+    [/Windscribe: the 2FA code is wrong/i, "ویندسکرایب: کد دو مرحله‌ای اشتباه یا منقضی است."],
+    [/Windscribe: rate limited/i, "ویندسکرایب: تعداد تلاش‌ها زیاد بود؛ کمی بعد دوباره امتحان کنید."],
+    [/Windscribe: account disabled/i, "ویندسکرایب: این حساب غیرفعال یا مسدود شده است."],
+    [/Windscribe: session expired/i, "ویندسکرایب: نشست منقضی شده؛ دوباره وارد شوید."],
+    [/Windscribe: login needs a CAPTCHA/i, "ویندسکرایب برای ورود کپچا خواسته است که در برنامه قابل حل نیست؛ چند دقیقه بعد یا از طریق اتر دوباره امتحان کنید."],
+    [/Windscribe: WireGuard key limit/i, "ویندسکرایب: سقف کلیدهای WireGuard حساب پر است."],
+    [/Windscribe: free data quota used up/i, "ویندسکرایب: حجم رایگان این ماه تمام شده؛ تا تاریخ ریست صبر کنید یا به Pro ارتقا دهید."],
+    [/Windscribe: network error/i, "ویندسکرایب: خطای شبکه؛ اتصال اینترنت یا فیلترینگ را بررسی کنید (گزینه «ورود از طریق اتر» کمک می‌کند)."],
+    [/Windscribe: not logged in/i, "ابتدا وارد حساب ویندسکرایب شوید."],
   ];
   function msgFa(m) {
     if (lang !== "fa" || !m) return m;

@@ -76,3 +76,14 @@ One `Health` object is shared by the bridges and whichever Psiphon instance exis
 x86_64 only; the AppImage depends on the host WebKitGTK. Domain bypass in TUN mode trusts the shim's (tunnelled) DNS answer for Iranian domains, so
 CDN addresses shared with foreign sites can become direct for 15 minutes. `sepehr bypass` in TUN mode needs `sg` and membership of the group `sepehr`.
 `netwatch.rs` is event-driven where possible (`ip monitor`, logind `PrepareForSleep` via `busctl`) with route + clock polling as the fallback.
+
+
+## Windscribe (0.4.0 work in progress)
+
+```text
+ login/status/locations  ──►  core::windscribe::Api ──direct──► api.windscribe.com
+                                      └─(filtered)─► Aether SOCKS5 127.0.0.1:1819 ─► api.windscribe.com
+ TUN, Windscribe direct  ──►  helper UpParams.wg ──► sepehrwg0 (kernel WireGuard, MTU 1420, fwmark 0xff)
+                              table 7777 · sepehr_rt bypass · sepehr nft guard · sepehr_ks kill switch
+```
+Planned (not yet implemented): userspace WireGuard for proxy mode, WireGuard over Aether SOCKS5 UDP ASSOCIATE.

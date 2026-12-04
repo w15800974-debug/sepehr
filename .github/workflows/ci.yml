@@ -54,11 +54,13 @@ jobs:
       - name: nft -c -f on every generated ruleset (both modes)
         run: |
           set -euo pipefail
-          for flag in "" "--chain"; do
-            for name in route main main-replace killswitch block-udp; do
-              ./target/debug/sepehr-helper print-nft $flag "$name" > "/tmp/$name.nft"
-              test -s "/tmp/$name.nft"
-              echo "== nft -c: $name ${flag:-(aether-only)}"
-              sudo unshare -n nft -c -f "/tmp/$name.nft"
+          for iface in "" "--wg"; do
+            for flag in "" "--chain"; do
+              for name in route main main-replace killswitch block-udp; do
+                ./target/debug/sepehr-helper print-nft $iface $flag "$name" > "/tmp/$name.nft"
+                test -s "/tmp/$name.nft"
+                echo "== nft -c: $name ${iface:-sepehr0} ${flag:-(aether-only)}"
+                sudo unshare -n nft -c -f "/tmp/$name.nft"
+              done
             done
           done

@@ -34,6 +34,7 @@ pub mod sysproxy;
 pub mod tunshim;
 pub mod updater;
 pub mod uplink;
+pub mod windscribe;
 
 /// `false` while the GUI window is closed (tray only). Background probing then
 /// slows down: nobody is watching the numbers and an idle link needs no pings.
