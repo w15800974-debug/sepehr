@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.4.2 — 2026-12-05 (Windscribe CAPTCHA login)
+
+Bug-fix release: logging in to Windscribe failed with *«ویندسکرایب برای ورود کپچا خواسته است که در برنامه قابل حل نیست»*
+(`Windscribe: login needs a CAPTCHA`) because the API now asks for a CAPTCHA on (almost) every login and v0.4.1 could only
+report it.
+
+### Fixed
+- **The CAPTCHA is shown inside Sepehr and the login continues.** Following `Windscribe/wsnet` and `Windscribe/Desktop-App`
+  (`authTokenLogin`, `buildCaptchaParams`, the CLI's ASCII CAPTCHA) and checked against the live API:
+  - `POST /AuthToken/login` now sends `captcha_type=ascii`; the answer carries `captcha.ascii_art` (base64 text drawing of
+    four digits). The GUI shows it in a monospace box, the user types the digits.
+  - If the server returns the slider puzzle anyway (`background`, `slider`, `top`), the GUI shows it too: drag the piece, the answer
+    (offset in background pixels) and the pointer trail are sent on release, like the official client.
+  - The answer goes into `POST /Session` as `captcha_solution` (+ `captcha_trail[x|y][i]`) next to `secure_token` / `secure_token_sig`.
+  - A wrong answer (`708 Invalid CAPTCHA solution`) or an expired token simply yields a new CAPTCHA (also a «کپچای جدید» button).
+  - An optional 2FA field sits next to the CAPTCHA so a 2FA account does not have to solve it twice.
+- **CLI**: `sepehr windscribe login` prints the CAPTCHA as text and asks for the digits (`$SEPEHR_WS_CAPTCHA` answers the first one in scripts).
+- CAPTCHA data is validated before it reaches the page (base64 only, size limits, control characters stripped from the text art).
+- Persian (`msgFa`) and English strings for the new UI; the error for an unsupported CAPTCHA kind is reworded.
+
+### Security / privacy
+- A waiting login keeps the password in memory only, never on disk, and drops it on success, failure and cancel. Password, session
+  token, secure token and WireGuard keys are still never logged; the session file is still written with mode `0600`.
+
+### Tests
+- New unit tests: the live ASCII CAPTCHA answer, slider answers and rejection of non-base64 images, unknown CAPTCHA kinds, `708`
+  wrong-answer detection, `captcha_*` form fields (3-decimal trail, last 50 points, non-finite values), redacted `Debug` of tickets.
+- `check.js` verifies the CAPTCHA elements, the commands used by the page and that the CAPTCHA UI stays flat (no filters/shadows).
+
+Unchanged: the four connection modes, Proxy and TUN, the GPU/CPU diet, WebView teardown on tray close, no Quick
+Presets / auto-start, «فلسطین اشغالی» for `IL`, Linux only.
+
 ## 0.4.1 — 2026-12-04 (Windscribe login fix)
 
 Bug-fix release: logging in to Windscribe with v0.4.0 failed immediately with

@@ -409,10 +409,10 @@ mod tests {
     #[test]
     fn asset_follows_the_install_kind() {
         let a: Vec<(String, String)> = [
-            "sepehr_0.4.1_amd64.deb",
-            "sepehr-0.4.1-1.x86_64.rpm",
-            "Sepehr-0.4.1-x86_64.AppImage",
-            "sepehr-0.4.1-linux-x86_64.tar.gz",
+            "sepehr_0.4.2_amd64.deb",
+            "sepehr-0.4.2-1.x86_64.rpm",
+            "Sepehr-0.4.2-x86_64.AppImage",
+            "sepehr-0.4.2-linux-x86_64.tar.gz",
             "SHA256SUMS.txt",
         ]
         .iter()
@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn asset_names_cannot_escape_the_cache() {
-        assert!(safe_name("sepehr_0.4.1_amd64.deb"));
+        assert!(safe_name("sepehr_0.4.2_amd64.deb"));
         assert!(!safe_name("../etc/passwd"));
         assert!(!safe_name("a/b"));
         assert!(!safe_name(".hidden"));

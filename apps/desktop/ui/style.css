@@ -229,3 +229,16 @@ select.input { appearance: auto; }
 .region .pro { font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: #fbbf24; color: #1b1300; }
 .region.locked { opacity: .55; } .region.locked .pro { background: var(--field); color: var(--muted); }
 .region .grp { color: var(--muted); font-size: 11px; }
+
+/* ---- 0.4.2 Windscribe CAPTCHA (flat: no filters, no shadows, only transforms while dragging) ---- */
+.captcha-art { margin: 8px auto; padding: 10px 14px; width: max-content; max-width: 100%; overflow-x: auto; border-radius: 10px;
+  background: var(--field); font-family: "DejaVu Sans Mono", "Liberation Mono", ui-monospace, monospace; font-size: 17px;
+  line-height: 1.1; white-space: pre; text-align: left; user-select: none; }
+.captcha-art[hidden] { display: none; }
+.cs { position: relative; width: 274px; max-width: 100%; margin: 8px auto 12px; touch-action: none; user-select: none; }
+.cs-pic { position: relative; overflow: hidden; border-radius: 8px; background: var(--field); }
+.cs-pic img { display: block; max-width: none; pointer-events: none; }
+.cs-pic #ws-cs-piece { position: absolute; left: 0; top: 0; cursor: grab; }
+.cs-bar { position: relative; height: 24px; margin-top: 12px; border-radius: 12px; background: var(--field); display: flex;
+  align-items: center; justify-content: center; font-size: 11px; color: var(--muted); }
+.cs-knob { position: absolute; left: 0; top: -4px; width: 32px; height: 32px; border-radius: 50%; background: #75fc89; cursor: grab; }

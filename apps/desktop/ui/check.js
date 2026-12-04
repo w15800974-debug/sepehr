@@ -38,6 +38,12 @@ if (/windows|darwin|macos/i.test(js)) fail("Linux-only: no Windows/macOS code in
 if (!/\[hidden\]\s*\{\s*display\s*:\s*none\s*!important/.test(css)) fail("style.css needs [hidden] { display: none !important; }");
 for (const k of ["UDP carrier silent", "2FA", "CAPTCHA", "API error 500: Missing client authentication", "API error 1337"]) if (!js.includes(k)) fail("msgFa lacks a translation for: " + k);
 
+// v0.4.2: the Windscribe CAPTCHA is solved inside the app (text digits and slider fallback)
+for (const id of ["ws-captcha", "ws-captcha-art", "ws-captcha-answer", "ws-captcha-2fa", "btn-ws-captcha-ok", "btn-ws-captcha-new", "btn-ws-captcha-cancel", "ws-cs", "ws-cs-bg", "ws-cs-piece", "ws-cs-knob"]) if (!ids.has(id)) fail("index.html lacks #" + id);
+for (const c of ["ws_login_captcha", "ws_login_captcha_new", "ws_login_cancel"]) if (!js.includes('"' + c + '"')) fail("app.js must call " + c);
+for (const k of ["ws_captcha_hint", "ws_captcha_slide", "ws_captcha_ph", "ws_captcha_ok", "ws_captcha_new", "ws_captcha_cancel", "ws_captcha_wrong"]) if (!fa.includes(k)) fail("missing i18n key " + k);
+if (!/r\.captcha/.test(js)) fail("the login result handler must show a CAPTCHA");
+
 // GPU / CPU rules (v0.3.0)
 if (/backdrop-filter/.test(css)) fail("style.css must not use backdrop-filter");
 if (/drop-shadow\(/.test(css)) fail("style.css must not use drop-shadow()");

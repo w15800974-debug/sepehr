@@ -22,6 +22,7 @@
   let ws = { logged_in: false }; // Windscribe account view (the backend never sends secrets)
   let wsInv = null; // { premium, ports, locations } for the Countries tab
   let wsNeed2fa = false;
+  let wsCaptcha = null; // the CAPTCHA the login waits for ({kind, ...}), null when none
   let wsStatusAt = 0;
   let chainDirect = null; // chain diagram layout currently drawn
   const hist = { down: [], up: [] };
@@ -92,7 +93,10 @@
     [/Windscribe: rate limited/i, "ویندسکرایب: تعداد تلاش‌ها زیاد بود؛ کمی بعد دوباره امتحان کنید."],
     [/Windscribe: account disabled/i, "ویندسکرایب: این حساب غیرفعال یا مسدود شده است."],
     [/Windscribe: session expired/i, "ویندسکرایب: نشست منقضی شده؛ دوباره وارد شوید."],
-    [/Windscribe: login needs a CAPTCHA/i, "ویندسکرایب برای ورود کپچا خواسته است که در برنامه قابل حل نیست؛ چند دقیقه بعد یا از طریق اتر دوباره امتحان کنید."],
+    [/Windscribe: login needs a CAPTCHA/i, "ویندسکرایب کپچایی خواسته که سپهر نمی‌تواند نشان بدهد؛ چند دقیقه بعد یا از طریق اتر دوباره امتحان کنید."],
+    [/Windscribe: the CAPTCHA answer was wrong/i, "پاسخ کپچا اشتباه بود؛ کپچای تازه را وارد کنید."],
+    [/Windscribe: enter the CAPTCHA answer/i, "پاسخ کپچا را وارد کنید."],
+    [/Windscribe: no login is waiting for a CAPTCHA/i, "ورودی در انتظار کپچا نیست؛ دوباره وارد شوید."],
     [/Windscribe: WireGuard key limit/i, "ویندسکرایب: سقف کلیدهای WireGuard حساب پر است."],
     [/Windscribe: free data quota used up/i, "ویندسکرایب: حجم رایگان این ماه تمام شده؛ تا تاریخ ریست صبر کنید یا به Pro ارتقا دهید."],
     [/Windscribe: network error/i, "ویندسکرایب: خطای شبکه؛ اتصال اینترنت یا فیلترینگ را بررسی کنید (گزینه «ورود از طریق اتر» کمک می‌کند)."],
@@ -485,7 +489,8 @@
   }
   function renderWsAccount() {
     placeWsCard();
-    $("ws-login").hidden = !!ws.logged_in;
+    $("ws-login").hidden = !!ws.logged_in || !!wsCaptcha;
+    $("ws-captcha").hidden = !wsCaptcha || !!ws.logged_in;
     $("ws-account").hidden = !ws.logged_in;
     $("ws-2fa").hidden = !wsNeed2fa;
     if (!ws.logged_in) return;
@@ -502,6 +507,29 @@
     setT("ws-usage", unl ? fmtGB(used) + " / " + t("ws_unlimited") : fmtGB(used) + " / " + fmtGB(max));
     setT("ws-reset", ws.last_reset ? t("ws_reset") + ": " + ws.last_reset : ws.exhausted ? t("ws_exhausted") : "");
   }
+  // One answer of the backend to a login step: logged in, 2FA wanted, or a CAPTCHA to solve.
+  function wsLoginResult(r) {
+    if (r.captcha) {
+      wsShowCaptcha(r.captcha);
+      if (r.wrong) toast(t("ws_captcha_wrong"), true);
+      return;
+    }
+    wsHideCaptcha();
+    if (r.need_2fa) {
+      wsNeed2fa = true;
+      renderWsAccount();
+      $("ws-2fa").focus();
+      toast(t("ws_2fa_needed"));
+    } else {
+      ws = r.account;
+      wsNeed2fa = false;
+      $("ws-pass").value = "";
+      $("ws-2fa").value = "";
+      toast(t("ws_logged_in"));
+      renderWsAccount();
+      loadWsLocations(true);
+    }
+  }
   async function wsLogin() {
     const user = $("ws-user").value.trim(), pass = $("ws-pass").value;
     if (!user || !pass) return toast(t("ws_fill"), true);
@@ -510,23 +538,134 @@
     const btn = $("btn-ws-login");
     btn.disabled = true;
     try {
-      const r = await invoke("ws_login", { username: user, password: pass, code: $("ws-2fa").value.trim() || null, viaAether: via });
-      if (r.need_2fa) {
-        wsNeed2fa = true;
-        renderWsAccount();
-        $("ws-2fa").focus();
-        toast(t("ws_2fa_needed"));
-      } else {
-        ws = r.account;
-        wsNeed2fa = false;
-        $("ws-pass").value = "";
-        $("ws-2fa").value = "";
-        toast(t("ws_logged_in"));
-        renderWsAccount();
-        loadWsLocations(true);
-      }
+      wsLoginResult(await invoke("ws_login", { username: user, password: pass, code: $("ws-2fa").value.trim() || null, viaAether: via }));
     } catch (e) { toast(String(e), true); }
     btn.disabled = false;
+  }
+
+  // ---- Windscribe CAPTCHA: the text variant (digits drawn with characters) and the slider puzzle ----
+  const CS_W = 274, CS_KNOB = 32; // same geometry as the official client
+  let csDrag = null;
+  function wsShowCaptcha(c) {
+    wsCaptcha = c;
+    const ascii = c.kind === "ascii";
+    $("ws-captcha-art").hidden = !ascii;
+    $("ws-cs").hidden = ascii;
+    $("ws-captcha-hint").dataset.i18n = ascii ? "ws_captcha_hint" : "ws_captcha_slide";
+    setT("ws-captcha-hint", t(ascii ? "ws_captcha_hint" : "ws_captcha_slide"));
+    $("ws-captcha-answer").hidden = !ascii;
+    $("ws-captcha-answer").value = "";
+    $("ws-captcha-2fa").value = $("ws-2fa").value;
+    $("btn-ws-captcha-ok").hidden = !ascii;
+    if (ascii) {
+      $("ws-captcha-art").textContent = c.art || "";
+      $("ws-captcha-answer").focus();
+    } else wsSliderSetup(c);
+    renderWsAccount();
+  }
+  function wsHideCaptcha() {
+    if (!wsCaptcha) return;
+    wsCaptcha = null;
+    csDrag = null;
+    $("ws-captcha-art").textContent = "";
+    $("ws-cs-bg").removeAttribute("src");
+    $("ws-cs-piece").removeAttribute("src");
+    renderWsAccount();
+  }
+  async function wsCaptchaSend(answer, trail) {
+    const btns = ["btn-ws-captcha-ok", "btn-ws-captcha-new", "btn-ws-captcha-cancel"].map($);
+    btns.forEach((b) => (b.disabled = true));
+    try {
+      wsLoginResult(await invoke("ws_login_captcha", {
+        answer, trailX: trail ? trail.x : null, trailY: trail ? trail.y : null, code: $("ws-captcha-2fa").value.trim() || null,
+      }));
+    } catch (e) {
+      toast(String(e), true);
+      // after a network error the CAPTCHA stays valid; any other error ended the attempt
+      if (!/network error/i.test(String(e))) wsHideCaptcha();
+      else if (wsCaptcha && wsCaptcha.kind === "slider") wsSliderReset();
+    }
+    btns.forEach((b) => (b.disabled = false));
+  }
+  function wsCaptchaOk() {
+    const a = $("ws-captcha-answer").value.replace(/\s+/g, "");
+    if (!a) return toast(t("ws_captcha_fill"), true);
+    wsCaptchaSend(a, null);
+  }
+  async function wsCaptchaNew() {
+    const b = $("btn-ws-captcha-new");
+    b.disabled = true;
+    try { wsLoginResult(await invoke("ws_login_captcha_new")); }
+    catch (e) { toast(String(e), true); if (!/network error/i.test(String(e))) wsHideCaptcha(); }
+    b.disabled = false;
+  }
+  async function wsCaptchaCancel() {
+    wsHideCaptcha();
+    try { await invoke("ws_login_cancel"); } catch (_) { /* nothing is pending anyway */ }
+  }
+  // slider: the piece and the knob move together with a cheap transform; the answer goes out when
+  // the pointer is released (answer = offset in background pixels, plus the pointer trail)
+  function wsSliderSetup(c) {
+    csDrag = null;
+    const bg = $("ws-cs-bg"), pc = $("ws-cs-piece");
+    const ready = () => {
+      const k = CS_W / (bg.naturalWidth || CS_W);
+      bg.style.width = CS_W + "px";
+      $("ws-cs-pic").style.height = Math.round(bg.naturalHeight * k) + "px";
+      pc.style.width = Math.round(pc.naturalWidth * k) + "px";
+      pc.style.top = Math.round((c.top || 0) * k) + "px";
+      csDrag = { k, left: 0, x0: 0, trail: { x: [], y: [] }, down: false };
+      wsSliderReset();
+    };
+    let n = 0;
+    const one = () => { if (++n === 2) ready(); };
+    bg.onload = one; pc.onload = one;
+    bg.src = "data:image/png;base64," + c.background;
+    pc.src = "data:image/png;base64," + c.slider;
+  }
+  function wsSliderMove(left) {
+    csDrag.left = left;
+    $("ws-cs-piece").style.transform = "translateX(" + left + "px)";
+    $("ws-cs-knob").style.transform = "translateX(" + left + "px)";
+  }
+  function wsSliderReset() {
+    if (!csDrag) return;
+    csDrag.trail = { x: [], y: [] };
+    wsSliderMove(0);
+  }
+  function wsSliderBind() {
+    const box = $("ws-cs");
+    const pos = (e) => { const r = box.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+    const down = (e) => {
+      if (!csDrag || csDrag.down) return;
+      csDrag.down = true;
+      csDrag.x0 = pos(e)[0] - csDrag.left;
+      csDrag.trail = { x: [], y: [] };
+      e.currentTarget.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    };
+    const move = (e) => {
+      if (!csDrag || !csDrag.down) return;
+      const [x, y] = pos(e), tr = csDrag.trail, n = tr.x.length;
+      wsSliderMove(Math.max(0, Math.min(CS_W - 2 * (CS_KNOB / 2), x - csDrag.x0)));
+      if (!n || Math.abs(tr.x[n - 1] - x) > 0.49 || Math.abs(tr.y[n - 1] - y) > 0.49) {
+        tr.x.push(x); tr.y.push(y);
+        if (tr.x.length > 50) { tr.x.shift(); tr.y.shift(); }
+      }
+    };
+    const up = () => {
+      if (!csDrag || !csDrag.down) return;
+      csDrag.down = false;
+      if (csDrag.left < 1) return;
+      wsCaptchaSend(String(Math.round(csDrag.left / csDrag.k)), csDrag.trail);
+    };
+    for (const id of ["ws-cs-knob", "ws-cs-piece"]) {
+      const e = $(id);
+      e.addEventListener("pointerdown", down);
+      e.addEventListener("pointermove", move);
+      e.addEventListener("pointerup", up);
+      e.addEventListener("pointercancel", up);
+    }
   }
   async function wsRefresh() {
     const b = $("btn-ws-refresh");
@@ -955,6 +1094,11 @@
     $("btn-ws-login").addEventListener("click", wsLogin);
     $("ws-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") wsLogin(); });
     $("ws-2fa").addEventListener("keydown", (e) => { if (e.key === "Enter") wsLogin(); });
+    $("btn-ws-captcha-ok").addEventListener("click", wsCaptchaOk);
+    $("btn-ws-captcha-new").addEventListener("click", wsCaptchaNew);
+    $("btn-ws-captcha-cancel").addEventListener("click", wsCaptchaCancel);
+    $("ws-captcha-answer").addEventListener("keydown", (e) => { if (e.key === "Enter") wsCaptchaOk(); });
+    wsSliderBind();
     $("btn-ws-refresh").addEventListener("click", wsRefresh);
     $("btn-ws-logout").addEventListener("click", wsLogout);
     $("btn-ws-locs").addEventListener("click", () => loadWsLocations(true));

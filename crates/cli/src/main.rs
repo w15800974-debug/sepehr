@@ -63,9 +63,10 @@ CONNECT OPTIONS:
   --detach                     run in the background and return once connected
   --save                       save these options as the defaults
 
-Windscribe account (v0.4.1):
+Windscribe account (v0.4.2):
   sepehr windscribe login --user NAME [--2fa CODE] [--via-aether]
-                               the password is read from $SEPEHR_WS_PASSWORD or prompted
+                               the password is read from $SEPEHR_WS_PASSWORD or prompted; a CAPTCHA is shown as text
+                               (type the digits; $SEPEHR_WS_CAPTCHA answers the first one for scripts)
                                (never a command-line argument); --via-aether sends the
                                login only through the running Aether proxy (filtered networks)
   sepehr windscribe status     plan, data used / quota, reset date (refreshes from the API)
@@ -606,17 +607,53 @@ async fn windscribe_cmd(args: &[String]) -> Result<i32> {
             };
             let api = ws_api(flag("--via-aether"));
             let mut code = opt("--2fa").unwrap_or_default();
+            // a CAPTCHA answer given up front (scripts) is used for the first challenge only
+            let mut preset_answer = std::env::var("SEPEHR_WS_CAPTCHA")
+                .ok()
+                .filter(|a| !a.is_empty());
+            let mut step = api.login_begin(user.trim(), &pass, &code).await;
+            let mut captchas = 0;
             loop {
-                match api.login(user.trim(), &pass, &code).await {
-                    Ok(_) => {
+                match step {
+                    Ok(ws::LoginStep::Done(_)) => {
                         print_ws_status();
                         return Ok(0);
+                    }
+                    Ok(ws::LoginStep::Captcha { ticket, wrong }) => {
+                        captchas += 1;
+                        if captchas > 5 {
+                            bail!("Windscribe: too many CAPTCHA attempts, try again later");
+                        }
+                        let ws::Challenge::Ascii { art } = &ticket.challenge else {
+                            bail!("{}", ws::WsError::Captcha);
+                        };
+                        if wrong {
+                            eprintln!("The CAPTCHA answer was wrong; here is a new one.");
+                        }
+                        let answer = match preset_answer.take() {
+                            Some(a) => a,
+                            None => {
+                                eprintln!("\nWindscribe wants a CAPTCHA:\n\n{art}\n");
+                                read_secret("Type the digits above: ", false)?
+                            }
+                        };
+                        if answer.trim().is_empty() {
+                            bail!("no CAPTCHA answer entered");
+                        }
+                        let sol = ws::Solution {
+                            answer,
+                            ..Default::default()
+                        };
+                        step = api
+                            .login_solve((user.trim(), &pass, &code), &ticket, &sol)
+                            .await;
                     }
                     Err(ws::WsError::Need2fa) if code.is_empty() => {
                         code = read_secret("2FA code: ", false)?;
                         if code.trim().is_empty() {
                             bail!("{}", ws::WsError::Need2fa);
                         }
+                        step = api.login_begin(user.trim(), &pass, &code).await;
                     }
                     Err(e) => bail!("{e}"),
                 }

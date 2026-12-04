@@ -33,6 +33,17 @@ struct App {
     session: Mutex<Option<(Session, control::Guard)>>,
     /// Settings live in memory; the tray loop never re-reads settings.json.
     settings: Mutex<Option<Settings>>,
+    /// A Windscribe login that waits for the user's CAPTCHA answer. Lives in memory only (the
+    /// password is never written anywhere) and is dropped on success, failure and cancel.
+    ws_pending: Mutex<Option<PendingLogin>>,
+}
+
+struct PendingLogin {
+    username: String,
+    password: String,
+    code: String,
+    via_aether: bool,
+    ticket: windscribe::Ticket,
 }
 
 fn cached(app: &App) -> Settings {
@@ -215,10 +226,41 @@ fn ws_api(via_aether: bool) -> windscribe::Api {
     }
 }
 
+/// JSON for the page after a login step: `{ok, account}`, `{need_2fa}` or `{captcha, wrong}`.
+/// A CAPTCHA keeps the credentials in memory (`ws_pending`) until it is answered or cancelled.
+fn ws_step(
+    app: &App,
+    step: Result<windscribe::LoginStep, windscribe::WsError>,
+    (username, password, code, via_aether): (String, String, String, bool),
+) -> Result<Value, String> {
+    let mut pending = app.ws_pending.lock().unwrap_or_else(|e| e.into_inner());
+    *pending = None;
+    match step {
+        Ok(windscribe::LoginStep::Done(_)) => {
+            Ok(json!({"ok": true, "account": windscribe::public_view()}))
+        }
+        Ok(windscribe::LoginStep::Captcha { ticket, wrong }) => {
+            let view = json!({"captcha": ticket.challenge.view(), "wrong": wrong});
+            *pending = Some(PendingLogin {
+                username,
+                password,
+                code,
+                via_aether,
+                ticket,
+            });
+            Ok(view)
+        }
+        Err(windscribe::WsError::Need2fa) if code.is_empty() => Ok(json!({"need_2fa": true})),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Log in. The password is only sent to Windscribe, never stored or logged. Returns
-/// `{need_2fa: true}` when the account asks for a code.
+/// `{need_2fa: true}` when the account asks for a code and `{captcha: {...}}` when Windscribe wants
+/// a CAPTCHA first (answer it with `ws_login_captcha`).
 #[tauri::command]
 async fn ws_login(
+    app: State<'_, App>,
     username: String,
     password: String,
     code: Option<String>,
@@ -227,20 +269,87 @@ async fn ws_login(
     if username.trim().is_empty() || password.is_empty() {
         return Err("Windscribe: enter the username and the password".into());
     }
-    match ws_api(via_aether)
-        .login(
-            username.trim(),
-            &password,
-            code.as_deref().unwrap_or("").trim(),
-        )
-        .await
-    {
-        Ok(_) => Ok(json!({"ok": true, "account": windscribe::public_view()})),
-        Err(windscribe::WsError::Need2fa) if code.as_deref().unwrap_or("").trim().is_empty() => {
-            Ok(json!({"need_2fa": true}))
+    let creds = (
+        username.trim().to_string(),
+        password,
+        code.unwrap_or_default().trim().to_string(),
+        via_aether,
+    );
+    let step = ws_api(via_aether)
+        .login_begin(&creds.0, &creds.1, &creds.2)
+        .await;
+    ws_step(&app, step, creds)
+}
+
+/// Take the waiting login out of its slot (so two clicks never answer the same CAPTCHA twice).
+fn ws_take_pending(app: &App) -> Result<PendingLogin, String> {
+    app.ws_pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .ok_or_else(|| "Windscribe: no login is waiting for a CAPTCHA".to_string())
+}
+
+/// Result of a step that continues a waiting login. After a transport error the CAPTCHA is still
+/// valid: it stays pending so the user can send the answer again.
+fn ws_after(
+    app: &App,
+    step: Result<windscribe::LoginStep, windscribe::WsError>,
+    p: PendingLogin,
+) -> Result<Value, String> {
+    if let Err(e) = &step {
+        if e.is_network() {
+            let msg = e.to_string();
+            *app.ws_pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+            return Err(msg);
         }
-        Err(e) => Err(e.to_string()),
     }
+    ws_step(app, step, (p.username, p.password, p.code, p.via_aether))
+}
+
+/// Answer the CAPTCHA of the waiting login. `trail_*` is the pointer path of the slider variant
+/// (empty for the text variant); `code` an optional 2FA code typed next to the CAPTCHA.
+#[tauri::command]
+async fn ws_login_captcha(
+    app: State<'_, App>,
+    answer: String,
+    trail_x: Option<Vec<f32>>,
+    trail_y: Option<Vec<f32>>,
+    code: Option<String>,
+) -> Result<Value, String> {
+    let answer = answer.trim().to_string();
+    if answer.is_empty() || answer.chars().count() > 32 {
+        return Err("Windscribe: enter the CAPTCHA answer".into());
+    }
+    let mut p = ws_take_pending(&app)?;
+    if let Some(c) = code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        p.code = c.to_string();
+    }
+    let solution = windscribe::Solution {
+        answer,
+        trail_x: trail_x.unwrap_or_default().into_iter().take(500).collect(),
+        trail_y: trail_y.unwrap_or_default().into_iter().take(500).collect(),
+    };
+    let step = ws_api(p.via_aether)
+        .login_solve((&p.username, &p.password, &p.code), &p.ticket, &solution)
+        .await;
+    ws_after(&app, step, p)
+}
+
+/// A fresh CAPTCHA for the waiting login (the current one is unreadable).
+#[tauri::command]
+async fn ws_login_captcha_new(app: State<'_, App>) -> Result<Value, String> {
+    let p = ws_take_pending(&app)?;
+    let step = ws_api(p.via_aether)
+        .login_again((&p.username, &p.password, &p.code), &p.ticket, false)
+        .await;
+    ws_after(&app, step, p)
+}
+
+/// Give up the waiting login (the password leaves memory).
+#[tauri::command]
+fn ws_login_cancel(app: State<'_, App>) {
+    *app.ws_pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// The saved account; `refresh` asks the API for the current plan and data usage.
@@ -510,6 +619,9 @@ fn main() {
             check_update,
             install_update,
             ws_login,
+            ws_login_captcha,
+            ws_login_captcha_new,
+            ws_login_cancel,
             ws_status,
             ws_logout,
             ws_locations,

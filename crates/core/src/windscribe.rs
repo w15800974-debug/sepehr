@@ -23,6 +23,11 @@
 //!   empty values (e.g. an empty `2fa_code`) are dropped, exactly like wsnet does.
 //! * login = `AuthToken/login` (username) → `secure_token`, then `POST /Session` with
 //!   `secure_token` + `secure_token_sig = SHA-256(secure_token + salt)`.
+//! * CAPTCHA (v0.4.2): the API often answers `AuthToken/login` with a `captcha` object. `captcha_type=ascii`
+//!   asks for the text variant (`ascii_art`, base64; the user types the digits), the default is a slider
+//!   puzzle (`background`, `slider`, `top`). Either way the solution goes into `POST /Session` as
+//!   `captcha_solution` (+ `captcha_trail[x|y][i]` for the slider) next to `secure_token(_sig)`. A wrong answer
+//!   is `708 Invalid CAPTCHA solution` and simply yields a fresh challenge.
 //! * `time` + `client_auth_hash = MD5(shared key + time)` and a `session_auth_hash` parameter are
 //!   the pre-v2.17.1 contract; they are only used as an automatic fallback when the API still
 //!   answers "Missing client authentication values" to the Bearer form.
@@ -84,8 +89,10 @@ pub enum WsError {
     Disabled(String),
     /// 701 — the stored session is no longer valid.
     SessionInvalid,
-    /// The login endpoint wants a CAPTCHA (cannot be solved without a browser).
+    /// A CAPTCHA of a kind this client cannot show (or a block page in front of the API).
     Captcha,
+    /// 708 — the CAPTCHA answer was wrong.
+    CaptchaWrong,
     /// 1313 — all WireGuard key slots of the account are used.
     KeyLimit,
     /// Free quota used up.
@@ -106,7 +113,11 @@ impl std::fmt::Display for WsError {
             WsError::RateLimited => write!(f, "Windscribe: rate limited, try again later (707)"),
             WsError::Disabled(m) => write!(f, "Windscribe: account disabled: {m}"),
             WsError::SessionInvalid => write!(f, "Windscribe: session expired, log in again (701)"),
-            WsError::Captcha => write!(f, "Windscribe: login needs a CAPTCHA"),
+            WsError::Captcha => write!(
+                f,
+                "Windscribe: login needs a CAPTCHA of an unsupported kind"
+            ),
+            WsError::CaptchaWrong => write!(f, "Windscribe: the CAPTCHA answer was wrong (708)"),
             WsError::KeyLimit => write!(f, "Windscribe: WireGuard key limit reached (1313)"),
             WsError::QuotaExceeded => write!(f, "Windscribe: free data quota used up"),
             WsError::Network(m) => write!(f, "Windscribe: network error: {m}"),
@@ -130,6 +141,10 @@ impl WsError {
     /// `1337 Unexpected client version`: the API does not accept our `app_version`.
     pub fn is_bad_version(&self) -> bool {
         matches!(self, WsError::Api(1337, _))
+    }
+    /// The secure token (or its CAPTCHA) was refused: a fresh `AuthToken/login` fixes it.
+    pub fn is_stale_token(&self) -> bool {
+        matches!(self, WsError::CaptchaWrong | WsError::Api(708, _))
     }
 }
 
@@ -424,6 +439,7 @@ pub fn api_error(v: &Value) -> Option<WsError> {
         1313 => WsError::KeyLimit,
         1340 => WsError::Need2fa,
         1341 => WsError::Bad2fa,
+        708 if low.contains("captcha") => WsError::CaptchaWrong,
         _ if low.contains("captcha") || low.contains("secure_token") => WsError::Captcha,
         _ if low.contains("bandwidth") || (low.contains("traffic") && low.contains("limit")) => {
             WsError::QuotaExceeded
@@ -469,8 +485,128 @@ pub fn parse_session(v: &Value) -> std::result::Result<(String, SessionInfo), Ws
     Ok((s("session_auth_hash"), info))
 }
 
-/// `AuthToken/login` answer: the secure token, or `Captcha` when the API wants a CAPTCHA solved.
-pub fn parse_auth_token(v: &Value) -> std::result::Result<String, WsError> {
+/// A CAPTCHA the login endpoint wants solved.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Challenge {
+    /// Digits drawn with characters (`captcha_type=ascii`); the user types what they read.
+    Ascii { art: String },
+    /// Slider puzzle: base64 PNGs (`background` 700x400, `slider` piece) and the piece's vertical
+    /// offset `top` in background pixels. The answer is the horizontal offset in background pixels.
+    Slider {
+        background: String,
+        slider: String,
+        top: i64,
+    },
+}
+
+impl std::fmt::Debug for Challenge {
+    // never dump the (large) images
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Challenge::Ascii { art } => write!(f, "Challenge::Ascii({} bytes)", art.len()),
+            Challenge::Slider { top, .. } => write!(f, "Challenge::Slider(top {top})"),
+        }
+    }
+}
+
+impl Challenge {
+    /// What the GUI needs to show the CAPTCHA (no token, nothing secret).
+    pub fn view(&self) -> Value {
+        match self {
+            Challenge::Ascii { art } => serde_json::json!({"kind": "ascii", "art": art}),
+            Challenge::Slider {
+                background,
+                slider,
+                top,
+            } => serde_json::json!({
+                "kind": "slider", "background": background, "slider": slider, "top": top,
+            }),
+        }
+    }
+}
+
+/// A secure token together with the CAPTCHA that guards it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Ticket {
+    token: String,
+    /// The `app_version` the token was issued for (the login must reuse it).
+    version: String,
+    pub challenge: Challenge,
+}
+
+impl std::fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Ticket({:?}, token redacted)", self.challenge)
+    }
+}
+
+/// The user's answer to a [`Challenge`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Solution {
+    /// Typed digits (ascii) or the slider offset in background pixels.
+    pub answer: String,
+    /// Pointer trail of the slider (what the official client sends); empty for the ascii variant.
+    pub trail_x: Vec<f32>,
+    pub trail_y: Vec<f32>,
+}
+
+/// Outcome of a login step.
+pub enum LoginStep {
+    Done(Box<Stored>),
+    /// The API wants a CAPTCHA first. `wrong`: the previous answer was refused (this is a new one).
+    Captcha {
+        ticket: Ticket,
+        wrong: bool,
+    },
+}
+
+/// The official client keeps the last 50 trail points (`CaptchaItem::kMaxTrailSize`).
+const MAX_TRAIL: usize = 50;
+/// Sanity limit for the images / art we accept from the network.
+const MAX_CAPTCHA_B64: usize = 600 * 1024;
+
+fn b64_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_CAPTCHA_B64
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
+}
+
+/// `ascii_art` is base64 of the drawing; accept plain text too. Control characters (ANSI escapes,
+/// carriage returns) are dropped, the drawing is trimmed to its content.
+fn decode_ascii_art(raw: &str) -> Option<String> {
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok());
+    let text = decoded.unwrap_or_else(|| raw.to_string());
+    let clean: String = text
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect();
+    let clean = clean.trim_matches('\n').trim_end().to_string();
+    (!clean.trim().is_empty() && clean.len() <= 8192).then_some(clean)
+}
+
+fn parse_challenge(c: &Value) -> Option<Challenge> {
+    if let Some(art) = c.get("ascii_art").map(text).filter(|a| !a.is_empty()) {
+        return decode_ascii_art(&art).map(|art| Challenge::Ascii { art });
+    }
+    let background = c.get("background").map(text).unwrap_or_default();
+    let slider = c.get("slider").map(text).unwrap_or_default();
+    if b64_ok(&background) && b64_ok(&slider) {
+        let top = c.get("top").map(int).unwrap_or(0).clamp(0, 4096);
+        return Some(Challenge::Slider {
+            background,
+            slider,
+            top,
+        });
+    }
+    None
+}
+
+/// `AuthToken/login` answer: the secure token and, when the API wants one, its CAPTCHA.
+pub fn parse_auth_ticket(v: &Value) -> std::result::Result<(String, Option<Challenge>), WsError> {
     if let Some(e) = api_error(v) {
         return Err(e);
     }
@@ -479,10 +615,12 @@ pub fn parse_auth_token(v: &Value) -> std::result::Result<String, WsError> {
     if token.is_empty() {
         return Err(WsError::Network("AuthToken/login: no token".into()));
     }
-    if d.get("captcha").is_some() {
-        return Err(WsError::Captcha);
+    match d.get("captcha").filter(|c| !c.is_null()) {
+        None => Ok((token, None)),
+        Some(c) => parse_challenge(c)
+            .map(|ch| (token, Some(ch)))
+            .ok_or(WsError::Captcha),
     }
-    Ok(token)
 }
 
 pub fn parse_locations(v: &Value) -> std::result::Result<Vec<Location>, WsError> {
@@ -817,6 +955,22 @@ pub fn secure_token_sig(token: &str) -> String {
     ))
 }
 
+/// Form fields of a CAPTCHA answer, like wsnet's `buildCaptchaParams` (trail values with 3 decimals,
+/// at most the last [`MAX_TRAIL`] points).
+pub fn captcha_params(sol: &Solution) -> Vec<(String, String)> {
+    let answer: String = sol.answer.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut out = vec![("captcha_solution".to_string(), answer)];
+    for (axis, pts) in [("x", &sol.trail_x), ("y", &sol.trail_y)] {
+        let skip = pts.len().saturating_sub(MAX_TRAIL);
+        for (i, v) in pts.iter().skip(skip).enumerate() {
+            if v.is_finite() {
+                out.push((format!("captcha_trail[{axis}][{i}]"), format!("{v:.3}")));
+            }
+        }
+    }
+    out
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1021,17 +1175,19 @@ impl Api {
         Err(last)
     }
 
-    /// `AuthToken/login`: the secure token the login must present (wsnet `authTokenLogin`).
-    async fn secure_token(
+    /// `AuthToken/login`: the secure token the login must present (wsnet `authTokenLogin`) and the
+    /// CAPTCHA that guards it. We always ask for the text variant (`captcha_type=ascii`, what the
+    /// official Linux CLI does): it needs no image decoding and no pointer trail.
+    async fn auth_ticket(
         &self,
         username: &str,
         version: &str,
-    ) -> std::result::Result<String, WsError> {
+    ) -> std::result::Result<(String, Option<Challenge>), WsError> {
         let v = self
             .call_v(
                 Method::Post,
                 "AuthToken/login",
-                &[("username", username)],
+                &[("username", username), ("captcha_type", "ascii")],
                 None,
                 version,
             )
@@ -1041,58 +1197,36 @@ impl Api {
                 WsError::Api(502, _) => WsError::BadCredentials,
                 e => e,
             })?;
-        parse_auth_token(&v)
+        parse_auth_ticket(&v)
     }
 
-    /// Log in. The raw password is only sent, never stored.
-    pub async fn login(
+    /// `POST /Session` with a secure token (and the CAPTCHA solution, if there was a CAPTCHA).
+    async fn session_login(
         &self,
-        username: &str,
-        password: &str,
-        code_2fa: &str,
-    ) -> std::result::Result<Stored, WsError> {
-        let mut last = WsError::Api(1337, "Unexpected client version".into());
-        let mut answer = None;
-        for version in APP_VERSIONS {
-            let token = match self.secure_token(username, version).await {
-                Ok(t) => t,
-                Err(e) if e.is_bad_version() => {
-                    last = e;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let sig = secure_token_sig(&token);
-            let r = self
-                .call_v(
-                    Method::Post,
-                    "Session",
-                    &[
-                        ("username", username),
-                        ("password", password),
-                        ("2fa_code", code_2fa),
-                        ("session_type_id", SESSION_TYPE_ID),
-                        ("secure_token", &token),
-                        ("secure_token_sig", &sig),
-                    ],
-                    None,
-                    version,
-                )
-                .await;
-            match r {
-                Err(e) if e.is_bad_version() => {
-                    log::warn(TAG, &format!("app_version {version} was not accepted"));
-                    last = e;
-                }
-                Err(e) => return Err(e),
-                Ok(v) => {
-                    answer = Some(v);
-                    break;
-                }
-            }
+        (username, password, code_2fa): (&str, &str, &str),
+        (token, version): (&str, &str),
+        solution: Option<&Solution>,
+    ) -> std::result::Result<Value, WsError> {
+        let sig = secure_token_sig(token);
+        let mut form: Vec<(String, String)> = vec![
+            ("username".into(), username.into()),
+            ("password".into(), password.into()),
+            ("2fa_code".into(), code_2fa.into()),
+            ("session_type_id".into(), SESSION_TYPE_ID.into()),
+            ("secure_token".into(), token.into()),
+            ("secure_token_sig".into(), sig),
+        ];
+        if let Some(sol) = solution {
+            form.extend(captcha_params(sol));
         }
-        let v = answer.ok_or(last)?;
-        let (hash, info) = parse_session(&v)?;
+        let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        self.call_v(Method::Post, "Session", &form, None, version)
+            .await
+    }
+
+    /// Turn the `POST /Session` answer into a stored session.
+    fn finish_login(username: &str, v: &Value) -> std::result::Result<LoginStep, WsError> {
+        let (hash, info) = parse_session(v)?;
         if hash.is_empty() {
             return Err(WsError::Api(0, "no session_auth_hash in the answer".into()));
         }
@@ -1108,7 +1242,121 @@ impl Api {
         };
         st.save().map_err(|e| WsError::Network(e.to_string()))?;
         log::info(TAG, &format!("logged in as {}", st.username));
-        Ok(st)
+        Ok(LoginStep::Done(Box::new(st)))
+    }
+
+    /// First step of the login. Either the session (no CAPTCHA wanted) or the CAPTCHA to solve; the
+    /// answer then goes to [`Api::login_solve`]. The raw password is only sent, never stored.
+    pub async fn login_begin(
+        &self,
+        username: &str,
+        password: &str,
+        code_2fa: &str,
+    ) -> std::result::Result<LoginStep, WsError> {
+        let mut last = WsError::Api(1337, "Unexpected client version".into());
+        for version in APP_VERSIONS {
+            let (token, challenge) = match self.auth_ticket(username, version).await {
+                Ok(t) => t,
+                Err(e) if e.is_bad_version() => {
+                    last = e;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(challenge) = challenge {
+                log::info(TAG, "the login needs a CAPTCHA");
+                return Ok(LoginStep::Captcha {
+                    ticket: Ticket {
+                        token,
+                        version: version.to_string(),
+                        challenge,
+                    },
+                    wrong: false,
+                });
+            }
+            match self
+                .session_login((username, password, code_2fa), (&token, version), None)
+                .await
+            {
+                Err(e) if e.is_bad_version() => {
+                    log::warn(TAG, &format!("app_version {version} was not accepted"));
+                    last = e;
+                }
+                Err(e) => return Err(e),
+                Ok(v) => return Self::finish_login(username, &v),
+            }
+        }
+        Err(last)
+    }
+
+    /// Second step: log in with the answer to the CAPTCHA of `ticket`. A wrong (or expired) answer
+    /// gives a fresh CAPTCHA (`wrong: true`) instead of an error.
+    pub async fn login_solve(
+        &self,
+        (username, password, code_2fa): (&str, &str, &str),
+        ticket: &Ticket,
+        solution: &Solution,
+    ) -> std::result::Result<LoginStep, WsError> {
+        let creds = (username, password, code_2fa);
+        match self
+            .session_login(creds, (&ticket.token, &ticket.version), Some(solution))
+            .await
+        {
+            Ok(v) => Self::finish_login(username, &v),
+            Err(e) if e.is_stale_token() => {
+                let wrong = e == WsError::CaptchaWrong;
+                log::info(
+                    TAG,
+                    if wrong {
+                        "the CAPTCHA answer was refused; asking for a new one"
+                    } else {
+                        "the secure token expired; asking for a new CAPTCHA"
+                    },
+                );
+                self.login_again(creds, ticket, wrong).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A new CAPTCHA for the same login (the user cannot read this one, or the answer was wrong).
+    pub async fn login_again(
+        &self,
+        (username, password, code_2fa): (&str, &str, &str),
+        old: &Ticket,
+        wrong: bool,
+    ) -> std::result::Result<LoginStep, WsError> {
+        match self.auth_ticket(username, &old.version).await? {
+            (token, Some(challenge)) => Ok(LoginStep::Captcha {
+                ticket: Ticket {
+                    token,
+                    version: old.version.clone(),
+                    challenge,
+                },
+                wrong,
+            }),
+            // the API stopped asking
+            (token, None) => {
+                let v = self
+                    .session_login((username, password, code_2fa), (&token, &old.version), None)
+                    .await?;
+                Self::finish_login(username, &v)
+            }
+        }
+    }
+
+    /// Non-interactive login: a CAPTCHA is reported as [`WsError::Captcha`]. GUI and CLI use
+    /// [`Api::login_begin`] / [`Api::login_solve`] instead.
+    pub async fn login(
+        &self,
+        username: &str,
+        password: &str,
+        code_2fa: &str,
+    ) -> std::result::Result<Stored, WsError> {
+        match self.login_begin(username, password, code_2fa).await? {
+            LoginStep::Done(st) => Ok(*st),
+            LoginStep::Captcha { .. } => Err(WsError::Captcha),
+        }
     }
 
     /// Refresh `SessionStatus` and persist it.
@@ -1698,15 +1946,158 @@ mod tests {
             r#"{"data":{"success":1,"token":"abc","token_sig":"x","expires_at":1,"entropy":{"e":"1","s":"2"}}}"#,
         )
         .unwrap();
-        assert_eq!(parse_auth_token(&ok).unwrap(), "abc");
-        let captcha: Value = serde_json::from_str(
-            r#"{"data":{"token":"abc","captcha":{"background":"AAAA","slider":"BBBB","top":12}}}"#,
+        assert_eq!(parse_auth_ticket(&ok).unwrap(), ("abc".to_string(), None));
+        let limited = serde_json::json!({"errorCode": 707, "errorMessage": "slow down"});
+        assert_eq!(parse_auth_ticket(&limited), Err(WsError::RateLimited));
+        assert!(parse_auth_ticket(&serde_json::json!({"data": {}})).is_err());
+        // `"captcha": null` is no CAPTCHA
+        let null: Value =
+            serde_json::from_str(r#"{"data":{"token":"abc","captcha":null}}"#).unwrap();
+        assert_eq!(parse_auth_ticket(&null).unwrap().1, None);
+    }
+
+    /// Shape of the live API (checked against api.windscribe.com, `captcha_type=ascii`).
+    const LIVE_ASCII: &str = r#"{"data":{"captcha":{"type":"ascii","ascii_art":"Ky0rICArLSsgICstKyAgKy0rCnwgfCAgICB8ICB8IHwgICAgfAorLSsgICstKyAgKy0rICArLSsKfCB8ICAgIHwgIHwgfCAgICB8CistKyAgKy0rICArLSsgICstKw==","style":"lines"},"success":1,"token":"tok","token_sig":"s","expires_at":1}}"#;
+
+    #[test]
+    fn ascii_captcha_of_the_live_api_is_decoded() {
+        let v: Value = serde_json::from_str(LIVE_ASCII).unwrap();
+        let (token, ch) = parse_auth_ticket(&v).unwrap();
+        assert_eq!(token, "tok");
+        let Some(Challenge::Ascii { art }) = ch else {
+            panic!("expected the text CAPTCHA");
+        };
+        assert_eq!(art.lines().count(), 5);
+        assert!(art.starts_with("+-+  +-+"));
+        assert!(!art.contains('\r'));
+    }
+
+    #[test]
+    fn slider_captcha_is_parsed_and_validated() {
+        let v: Value = serde_json::from_str(
+            r#"{"data":{"token":"abc","captcha":{"type":"image","background":"AAAA","slider":"BBBB","top":12}}}"#,
         )
         .unwrap();
-        assert_eq!(parse_auth_token(&captcha), Err(WsError::Captcha));
-        let limited = serde_json::json!({"errorCode": 707, "errorMessage": "slow down"});
-        assert_eq!(parse_auth_token(&limited), Err(WsError::RateLimited));
-        assert!(parse_auth_token(&serde_json::json!({"data": {}})).is_err());
+        let (_, ch) = parse_auth_ticket(&v).unwrap();
+        assert_eq!(
+            ch,
+            Some(Challenge::Slider {
+                background: "AAAA".into(),
+                slider: "BBBB".into(),
+                top: 12
+            })
+        );
+        // data that is not base64 must never reach the page
+        let bad: Value = serde_json::from_str(
+            r#"{"data":{"token":"abc","captcha":{"background":"\"><script>","slider":"BBBB","top":1}}}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_auth_ticket(&bad), Err(WsError::Captcha));
+        // an unknown kind of CAPTCHA is reported, not mistaken for success
+        let unknown: Value =
+            serde_json::from_str(r#"{"data":{"token":"abc","captcha":{"type":"hologram"}}}"#)
+                .unwrap();
+        assert_eq!(parse_auth_ticket(&unknown), Err(WsError::Captcha));
+    }
+
+    #[test]
+    fn ascii_art_accepts_plain_text_and_strips_control_codes() {
+        assert_eq!(decode_ascii_art("+-+\n| |\n+-+").unwrap(), "+-+\n| |\n+-+");
+        let b64 = base64::engine::general_purpose::STANDARD.encode("\u{1b}[31m+-+\r\n| |\n\n");
+        assert_eq!(decode_ascii_art(&b64).unwrap(), "[31m+-+\n| |");
+        assert_eq!(decode_ascii_art("   "), None);
+    }
+
+    #[test]
+    fn wrong_captcha_answer_is_recognised() {
+        let v: Value = serde_json::from_str(
+            r#"{"errorCode":708,"errorMessage":"Invalid CAPTCHA solution - try again","errorDescription":"Invalid or expired token.","logStatus":null}"#,
+        )
+        .unwrap();
+        let e = api_error(&v).unwrap();
+        assert_eq!(e, WsError::CaptchaWrong);
+        assert!(e.is_stale_token());
+        // a bad signature is also a stale token, but it is a plain API error
+        let sig = serde_json::json!({"errorCode": 708, "errorMessage": "Invalid security token signature"});
+        let e = api_error(&sig).unwrap();
+        assert!(matches!(e, WsError::Api(708, _)));
+        assert!(e.is_stale_token());
+        assert!(!WsError::BadCredentials.is_stale_token());
+    }
+
+    #[test]
+    fn captcha_answer_fields_follow_wsnet() {
+        let ascii = Solution {
+            answer: " 83 17\n".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            captcha_params(&ascii),
+            vec![("captcha_solution".to_string(), "8317".to_string())]
+        );
+        let slider = Solution {
+            answer: "412".into(),
+            trail_x: vec![1.0, 2.5, f32::NAN, 7.123_45],
+            trail_y: vec![3.0, 3.0],
+        };
+        let p = captcha_params(&slider);
+        let get = |k: &str| p.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("captcha_solution"), Some("412"));
+        assert_eq!(get("captcha_trail[x][0]"), Some("1.000"));
+        assert_eq!(get("captcha_trail[x][1]"), Some("2.500"));
+        assert_eq!(
+            get("captcha_trail[x][2]"),
+            None,
+            "non-finite points are skipped"
+        );
+        assert_eq!(get("captcha_trail[x][3]"), Some("7.123"));
+        assert_eq!(get("captcha_trail[y][1]"), Some("3.000"));
+        // only the last MAX_TRAIL points are sent
+        let long = Solution {
+            answer: "1".into(),
+            trail_x: (0..80).map(|i| i as f32).collect(),
+            trail_y: vec![],
+        };
+        let p = captcha_params(&long);
+        assert_eq!(p.len(), 1 + MAX_TRAIL);
+        assert_eq!(
+            p.iter()
+                .find(|(k, _)| k == "captcha_trail[x][0]")
+                .map(|(_, v)| v.as_str()),
+            Some("30.000")
+        );
+    }
+
+    #[test]
+    fn challenge_view_carries_only_what_the_gui_shows() {
+        let a = Challenge::Ascii { art: "+-+".into() }.view();
+        assert_eq!(a, serde_json::json!({"kind": "ascii", "art": "+-+"}));
+        let s = Challenge::Slider {
+            background: "B".into(),
+            slider: "S".into(),
+            top: 7,
+        }
+        .view();
+        assert_eq!(s["kind"], "slider");
+        assert_eq!(s["top"], 7);
+    }
+
+    #[test]
+    fn captcha_tickets_never_print_the_token_or_images() {
+        let t = Ticket {
+            token: "SECRET-TOKEN".into(),
+            version: "2.26.6".into(),
+            challenge: Challenge::Slider {
+                background: "B".repeat(1000),
+                slider: "S".repeat(1000),
+                top: 5,
+            },
+        };
+        let d = format!("{t:?}");
+        assert!(
+            !d.contains("SECRET-TOKEN") && !d.contains("BBBB") && d.len() < 100,
+            "{d}"
+        );
     }
 
     #[test]

@@ -206,6 +206,23 @@
               <label class="check"><input type="checkbox" id="ws-via" /> <span data-i18n="ws_via_aether">ورود از طریق اتر</span></label>
               <div class="sw-row"><button class="btn" id="btn-ws-login" data-i18n="ws_login">ورود</button></div>
             </div>
+            <div id="ws-captcha" hidden>
+              <p class="hint" id="ws-captcha-hint" data-i18n="ws_captcha_hint"></p>
+              <pre id="ws-captcha-art" class="captcha-art" dir="ltr" aria-label="CAPTCHA"></pre>
+              <div id="ws-cs" class="cs" dir="ltr" hidden>
+                <div class="cs-pic" id="ws-cs-pic"><img id="ws-cs-bg" alt="" /><img id="ws-cs-piece" alt="" /></div>
+                <div class="cs-bar" id="ws-cs-bar"><span data-i18n="ws_captcha_slide">Slide</span><i class="cs-knob" id="ws-cs-knob"></i></div>
+              </div>
+              <div class="ws-form">
+                <input id="ws-captcha-answer" class="input" dir="ltr" inputmode="numeric" autocomplete="off" spellcheck="false" data-i18n-ph="ws_captcha_ph" placeholder="CAPTCHA" />
+                <input id="ws-captcha-2fa" class="input" dir="ltr" inputmode="numeric" autocomplete="one-time-code" data-i18n-ph="ws_captcha_2fa_ph" placeholder="2FA" />
+              </div>
+              <div class="sw-row">
+                <button class="btn" id="btn-ws-captcha-ok" data-i18n="ws_captcha_ok">تأیید و ورود</button>
+                <button class="btn small ghost" id="btn-ws-captcha-new" data-i18n="ws_captcha_new">کپچای جدید</button>
+                <button class="btn small ghost" id="btn-ws-captcha-cancel" data-i18n="ws_captcha_cancel">انصراف</button>
+              </div>
+            </div>
             <div id="ws-account" hidden>
               <div class="row">
                 <div class="row-t"><b id="ws-name" dir="ltr"></b><small id="ws-email" dir="ltr"></small></div>

@@ -111,13 +111,24 @@ Decisions:
 - Secrets: private/preshared keys only cross the root-only helper socket, are written to `0600` files for one command
   and deleted; `Debug`/log redaction hides them; the password is never stored.
 
-### Windscribe API contract (v0.4.1)
+### Windscribe API contract (v0.4.2)
 
 Taken from `Windscribe/wsnet` and `Windscribe/Desktop-App` (v2.26.x), then checked against the live API:
 `Authorization: Bearer <session_auth_hash | 0>` on every call; `platform` (`linux_deb_x64`) and `app_version` in the
 query (GET/DELETE) or the form (POST); empty values dropped; login = `AuthToken/login` → `secure_token` +
 `secure_token_sig` → `POST /Session`. `time` + `client_auth_hash` + `session_auth_hash` parameters (wsnet <= 2.16.14)
 remain only as an automatic retry when the API answers "Missing client authentication values".
+
+**CAPTCHA (v0.4.2).** `AuthToken/login` is sent with `captcha_type=ascii` (what the official Linux CLI does) and the answer is
+`{data: {token, captcha: {type: "ascii", ascii_art: <base64>, style}}}`; without the parameter the server returns a slider puzzle
+(`{type: "image", background, slider, top}`, base64 PNGs). Both are supported: `windscribe::Challenge`. The solution goes into
+`POST /Session` as `captcha_solution` (+ `captcha_trail[x|y][i]`, 3 decimals, last 50 points, for the slider) next to
+`secure_token` / `secure_token_sig`. A wrong answer is `708 Invalid CAPTCHA solution` → `Api::login_solve` fetches a fresh challenge
+(`LoginStep::Captcha { wrong: true }`). Flow: `login_begin` → (`Captcha` → user → `login_solve`)* → session. The GUI keeps the
+credentials of a waiting login in memory only (`App::ws_pending`, dropped on success / failure / cancel; kept after a network error so
+the answer can be re-sent); commands `ws_login`, `ws_login_captcha`, `ws_login_captcha_new`, `ws_login_cancel`. The text CAPTCHA is a
+`<pre>`; the slider moves two elements with `transform` only (no filters, no animation loop). Images are validated as base64 in the
+core before they reach the page (CSP `img-src data:`).
 
 ## Known limits (v0.4.0)
 Windscribe was only exercised against fake nodes in CI (no account available while developing). Userspace WireGuard

@@ -36,7 +36,7 @@ jobs:
       - name: Release notes from CHANGELOG.md
         run: |
           v="${GITHUB_REF_NAME#v}"
-          awk -v v="$v" '$0 ~ "^## "v"$" {on=1; next} /^## / {on=0} on' CHANGELOG.md > RELEASE_NOTES.md
+          awk -v v="$v" '$0 == "## "v || index($0, "## "v" ") == 1 {on=1; next} /^## / {on=0} on' CHANGELOG.md > RELEASE_NOTES.md
           test -s RELEASE_NOTES.md || echo "Sepehr $v" > RELEASE_NOTES.md
       - name: Build Aether, Psiphon and hev-socks5-tunnel from source
         run: scripts/build-engines.sh
