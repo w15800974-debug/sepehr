@@ -12,7 +12,9 @@
 
 use sepehr_core::config::{Mode, Settings};
 use sepehr_core::session::{Command, Phase, Session, Status};
-use sepehr_core::{control, diagnose, lan, memory, regions, sysproxy, updater, windscribe};
+use sepehr_core::{
+    control, diagnose, lan, memory, regions, sysproxy, updater, windscribe, wsaccounts, wsproto,
+};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -36,6 +38,15 @@ struct App {
     /// A Windscribe login that waits for the user's CAPTCHA answer. Lives in memory only (the
     /// password is never written anywhere) and is dropped on success, failure and cancel.
     ws_pending: Mutex<Option<PendingLogin>>,
+    /// A hashed-account sign-up that waits for the CAPTCHA (memory only, like `ws_pending`).
+    ws_signup: Mutex<Option<PendingSignup>>,
+}
+
+struct PendingSignup {
+    username: String,
+    password: String,
+    via_aether: bool,
+    ticket: windscribe::Ticket,
 }
 
 struct PendingLogin {
@@ -363,7 +374,164 @@ async fn ws_status(refresh: bool) -> Value {
     }
     let mut v = windscribe::public_view();
     v["error"] = err;
+    v["accounts"] = wsaccounts::public_list()["accounts"].clone();
     v
+}
+
+// ---- accounts (v0.5.0) ----
+
+/// Saved accounts (no hashes, no passwords) and what the protocol picker needs.
+#[tauri::command]
+fn ws_accounts() -> Value {
+    let mut v = wsaccounts::public_list();
+    v["strongswan"] = json!(wsproto::strongswan_installed());
+    v["install_hint"] = json!(wsproto::INSTALL_HINT);
+    v
+}
+
+/// Refresh plan and usage of every saved account (one request each).
+#[tauri::command]
+async fn ws_accounts_refresh() -> Value {
+    let failed = wsaccounts::refresh_all(&ws_api(false)).await;
+    let mut v = wsaccounts::public_list();
+    v["failed"] = json!(failed);
+    v
+}
+
+#[tauri::command]
+fn ws_account_use(id: String) -> Result<Value, String> {
+    wsaccounts::activate(&id)?;
+    Ok(
+        json!({"account": windscribe::public_view(), "accounts": wsaccounts::public_list()["accounts"]}),
+    )
+}
+
+#[tauri::command]
+fn ws_account_remove(id: String) -> Value {
+    wsaccounts::remove(&id);
+    json!({"account": windscribe::public_view(), "accounts": wsaccounts::public_list()["accounts"]})
+}
+
+/// The hash of one saved account, for the copy button (stays on this machine; never logged).
+#[tauri::command]
+fn ws_account_reveal(id: String) -> Result<String, String> {
+    wsaccounts::reveal_hash(&id).ok_or_else(|| "no such account".to_string())
+}
+
+/// Log in with an account hash instead of a password.
+#[tauri::command]
+async fn ws_login_hash(hash: String, via_aether: bool) -> Result<Value, String> {
+    let hash = hash.trim().to_string();
+    if !windscribe::valid_account_hash(&hash) {
+        return Err(
+            "Windscribe: the account hash is not valid (it is 32+ letters and digits)".into(),
+        );
+    }
+    ws_api(via_aether)
+        .login_hash(&hash)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"ok": true, "account": windscribe::public_view()}))
+}
+
+/// JSON after a sign-up step: `{ok, created, account}` or `{captcha, wrong}`.
+fn ws_signup_json(
+    app: &App,
+    step: Result<windscribe::SignupStep, windscribe::WsError>,
+    (username, password, via_aether): (String, String, bool),
+) -> Result<Value, String> {
+    let mut pending = app.ws_signup.lock().unwrap_or_else(|e| e.into_inner());
+    *pending = None;
+    match step {
+        Ok(windscribe::SignupStep::Done(_, made)) => Ok(json!({
+            "ok": true,
+            "created": {"username": made.username, "password": made.password, "hash": made.hash},
+            "account": windscribe::public_view(),
+        })),
+        Ok(windscribe::SignupStep::Captcha { ticket, wrong }) => {
+            let view = json!({"captcha": ticket.challenge.view(), "wrong": wrong});
+            *pending = Some(PendingSignup {
+                username,
+                password,
+                via_aether,
+                ticket,
+            });
+            Ok(view)
+        }
+        Err(e) => Err(match windscribe::signup_refusal(&e) {
+            Some(why) => format!("{e} — {why}"),
+            None => e.to_string(),
+        }),
+    }
+}
+
+/// Create a hashed (anonymous) account online: generated name and password, then the CAPTCHA.
+#[tauri::command]
+async fn ws_signup(app: State<'_, App>, via_aether: bool) -> Result<Value, String> {
+    let api = ws_api(via_aether);
+    let (user, pass) = api.generate_credentials().await;
+    let step = api.signup_begin((&user, &pass)).await;
+    ws_signup_json(&app, step, (user, pass, via_aether))
+}
+
+fn ws_take_signup(app: &App) -> Result<PendingSignup, String> {
+    app.ws_signup
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .ok_or_else(|| "Windscribe: no sign-up is waiting for a CAPTCHA".to_string())
+}
+
+fn ws_signup_after(
+    app: &App,
+    step: Result<windscribe::SignupStep, windscribe::WsError>,
+    p: PendingSignup,
+) -> Result<Value, String> {
+    if let Err(e) = &step {
+        if e.is_network() {
+            let msg = e.to_string();
+            *app.ws_signup.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+            return Err(msg);
+        }
+    }
+    ws_signup_json(app, step, (p.username, p.password, p.via_aether))
+}
+
+#[tauri::command]
+async fn ws_signup_captcha(
+    app: State<'_, App>,
+    answer: String,
+    trail_x: Option<Vec<f32>>,
+    trail_y: Option<Vec<f32>>,
+) -> Result<Value, String> {
+    let answer = answer.trim().to_string();
+    if answer.is_empty() || answer.chars().count() > 32 {
+        return Err("Windscribe: enter the CAPTCHA answer".into());
+    }
+    let p = ws_take_signup(&app)?;
+    let solution = windscribe::Solution {
+        answer,
+        trail_x: trail_x.unwrap_or_default().into_iter().take(500).collect(),
+        trail_y: trail_y.unwrap_or_default().into_iter().take(500).collect(),
+    };
+    let step = ws_api(p.via_aether)
+        .signup_solve((&p.username, &p.password), &p.ticket, &solution)
+        .await;
+    ws_signup_after(&app, step, p)
+}
+
+#[tauri::command]
+async fn ws_signup_captcha_new(app: State<'_, App>) -> Result<Value, String> {
+    let p = ws_take_signup(&app)?;
+    let step = ws_api(p.via_aether)
+        .signup_again((&p.username, &p.password), &p.ticket, false)
+        .await;
+    ws_signup_after(&app, step, p)
+}
+
+#[tauri::command]
+fn ws_signup_cancel(app: State<'_, App>) {
+    *app.ws_signup.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 #[tauri::command]
@@ -625,6 +793,16 @@ fn main() {
             ws_status,
             ws_logout,
             ws_locations,
+            ws_accounts,
+            ws_accounts_refresh,
+            ws_account_use,
+            ws_account_remove,
+            ws_account_reveal,
+            ws_login_hash,
+            ws_signup,
+            ws_signup_captcha,
+            ws_signup_captcha_new,
+            ws_signup_cancel,
             reset_memory,
             connect,
             disconnect,

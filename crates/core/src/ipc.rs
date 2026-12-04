@@ -35,6 +35,35 @@ pub struct UpParams {
     /// hev-socks5-tunnel (no proxy, no local bridge on the data path).
     #[serde(default)]
     pub wg: Option<WgParams>,
+    /// Windscribe IKEv2 (strongSwan + an XFRM interface) instead of WireGuard / hev (v0.5.0).
+    #[serde(default)]
+    pub ike: Option<IkeParams>,
+}
+
+/// IKEv2 (EAP-MSCHAPv2) parameters for `sepehrike0`. The password travels over the local
+/// root-only Unix socket once and is never printed (`Debug` redacts it).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IkeParams {
+    /// IPv4 address of the Windscribe node.
+    pub server: String,
+    /// The node's host name: the IKE identity the server certificate must carry.
+    pub remote_id: String,
+    pub username: String,
+    pub password: String,
+    /// Resolver inside the tunnel.
+    pub dns: String,
+}
+
+impl std::fmt::Debug for IkeParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IkeParams")
+            .field("server", &self.server)
+            .field("remote_id", &self.remote_id)
+            .field("username", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("dns", &self.dns)
+            .finish()
+    }
 }
 
 /// Kernel WireGuard peer for `sepehrwg0`. The private key travels over the

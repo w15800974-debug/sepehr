@@ -352,7 +352,7 @@ pub fn session_file() -> std::path::PathBuf {
     paths::data_dir().join("windscribe.json")
 }
 
-fn inventory_file() -> std::path::PathBuf {
+pub fn inventory_file() -> std::path::PathBuf {
     paths::data_dir().join("windscribe-inventory.json")
 }
 
@@ -382,13 +382,26 @@ impl Stored {
         let s: Stored = serde_json::from_slice(&b).ok()?;
         (!s.auth_hash.is_empty()).then_some(s)
     }
-    pub fn save(&self) -> std::io::Result<()> {
+    /// The active session file only (the account vault is not touched).
+    pub fn write_session(&self) -> std::io::Result<()> {
         write_private(
             &session_file(),
             &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?,
         )
     }
+    /// Save the active session and mirror it into the account vault (v0.5.0).
+    pub fn save(&self) -> std::io::Result<()> {
+        self.write_session()?;
+        crate::wsaccounts::sync(self);
+        Ok(())
+    }
+    /// Forget the active account (session file, location cache and its vault entry).
     pub fn clear() {
+        crate::wsaccounts::forget_active();
+        Self::clear_files();
+    }
+    /// Remove the active-session files only.
+    pub fn clear_files() {
         let _ = std::fs::remove_file(session_file());
         let _ = std::fs::remove_file(inventory_file());
     }
@@ -1183,10 +1196,20 @@ impl Api {
         username: &str,
         version: &str,
     ) -> std::result::Result<(String, Option<Challenge>), WsError> {
+        self.auth_ticket_at("AuthToken/login", username, version)
+            .await
+    }
+
+    async fn auth_ticket_at(
+        &self,
+        path: &str,
+        username: &str,
+        version: &str,
+    ) -> std::result::Result<(String, Option<Challenge>), WsError> {
         let v = self
             .call_v(
                 Method::Post,
-                "AuthToken/login",
+                path,
                 &[("username", username), ("captcha_type", "ascii")],
                 None,
                 version,
@@ -1373,7 +1396,9 @@ impl Api {
                 Ok(st)
             }
             Err(WsError::SessionInvalid) => {
-                Stored::clear();
+                // keep the entry (flagged) so the user can see which account expired
+                crate::wsaccounts::mark_invalid_active();
+                Stored::clear_files();
                 Err(WsError::SessionInvalid)
             }
             Err(e) => Err(e),
@@ -1491,6 +1516,368 @@ impl Api {
         let cfg = build_config(&st, &init, &connect, dc, node)?;
         log::info(TAG, &format!("WireGuard config ready: {cfg:?}"));
         Ok(cfg)
+    }
+}
+
+// ------------------------------------------------- hashed / anonymous accounts --
+
+/// A hashed account's key: the account's `session_auth_hash` (what the official clients keep
+/// after a login and send as the Bearer token). The API accepts only plain token characters.
+pub fn valid_account_hash(h: &str) -> bool {
+    let h = h.trim();
+    (16..=128).contains(&h.len())
+        && h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.~+/=".contains(c))
+}
+
+/// What a freshly created account looks like to the user (shown once, in the GUI).
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewAccount {
+    pub username: String,
+    pub password: String,
+    /// The account's hash: log in with it later instead of the password.
+    pub hash: String,
+}
+
+impl std::fmt::Debug for NewAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewAccount")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("hash", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Where the sign-up stands.
+pub enum SignupStep {
+    Done(Box<Stored>, NewAccount),
+    /// Solve this, then call [`Api::signup_solve`].
+    Captcha {
+        ticket: Ticket,
+        wrong: bool,
+    },
+}
+
+fn urandom(n: usize) -> Vec<u8> {
+    use std::io::Read;
+    let mut b = vec![0u8; n];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut b);
+    }
+    b
+}
+
+/// Random lower-case/digit string (usernames) or a mixed one (passwords) of `n` characters.
+pub fn random_text(n: usize, mixed: bool) -> String {
+    const LOWER: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    const MIXED: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let set = if mixed { MIXED } else { LOWER };
+    urandom(n)
+        .iter()
+        .map(|b| set[*b as usize % set.len()] as char)
+        .collect()
+}
+
+/// `data.<key>` of a `CredGenerator` answer when it is a sane credential.
+pub fn parse_generated(v: &Value, key: &str) -> Option<String> {
+    let s = v.get("data")?.get(key)?.as_str()?.trim().to_string();
+    (!s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then_some(s)
+}
+
+/// Does this API answer mean "no more accounts / too many sign-ups from here"?
+pub fn signup_refusal(e: &WsError) -> Option<&'static str> {
+    match e {
+        WsError::RateLimited => Some("too many attempts from this network; wait and try later"),
+        WsError::Api(_, m) => {
+            let m = m.to_ascii_lowercase();
+            if m.contains("attestation") || m.contains("installer") {
+                Some("Windscribe only creates accounts from its official apps on this network")
+            } else if m.contains("limit") || m.contains("too many") || m.contains("already") {
+                Some("Windscribe refused the sign-up (limit reached or name taken)")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+impl Api {
+    /// Log in with an account hash. Only the hash is stored (it is the session). The account
+    /// becomes the active one.
+    pub async fn login_hash(&self, hash: &str) -> std::result::Result<Stored, WsError> {
+        let hash = hash.trim();
+        if !valid_account_hash(hash) {
+            return Err(WsError::SessionInvalid);
+        }
+        let v = self.call(Method::Get, "Session", &[], Some(hash)).await?;
+        let (_, info) = parse_session(&v)?;
+        let st = Stored {
+            auth_hash: hash.to_string(),
+            username: info.username.clone(),
+            info,
+            ..Default::default()
+        };
+        crate::wsaccounts::mark_hashed(&st.auth_hash);
+        st.save().map_err(|e| WsError::Network(e.to_string()))?;
+        log::info(TAG, &format!("hashed login: {}", st.username));
+        Ok(st)
+    }
+
+    /// Refresh the plan and the data usage of any account (not only the active one).
+    pub async fn refresh_stored(&self, st: &mut Stored) -> std::result::Result<(), WsError> {
+        let v = self
+            .call(Method::Get, "Session", &[], Some(&st.auth_hash))
+            .await?;
+        let (_, info) = parse_session(&v)?;
+        st.info = info;
+        Ok(())
+    }
+
+    /// A random username + password from the server (`CredGenerator`), local random as fallback.
+    pub async fn generate_credentials(&self) -> (String, String) {
+        let u = self
+            .call(Method::Get, "CredGenerator/username", &[], None)
+            .await
+            .ok()
+            .and_then(|v| parse_generated(&v, "username"))
+            .unwrap_or_else(|| format!("sp{}", random_text(10, false)));
+        let p = self
+            .call(Method::Get, "CredGenerator/password", &[], None)
+            .await
+            .ok()
+            .and_then(|v| parse_generated(&v, "password"))
+            .unwrap_or_else(|| random_text(20, true));
+        (u, p)
+    }
+
+    async fn users_signup(
+        &self,
+        (username, password): (&str, &str),
+        (token, version): (&str, &str),
+        solution: Option<&Solution>,
+    ) -> std::result::Result<Value, WsError> {
+        let sig = secure_token_sig(token);
+        let mut form: Vec<(String, String)> = vec![
+            ("username".into(), username.into()),
+            ("password".into(), password.into()),
+            ("session_type_id".into(), SESSION_TYPE_ID.into()),
+            ("installer".into(), "none".into()),
+            ("secure_token".into(), token.into()),
+            ("secure_token_sig".into(), sig),
+        ];
+        if let Some(sol) = solution {
+            form.extend(captcha_params(sol));
+        }
+        let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        self.call_v(Method::Post, "Users", &form, None, version)
+            .await
+    }
+
+    fn finish_signup(
+        (username, password): (&str, &str),
+        v: &Value,
+    ) -> std::result::Result<SignupStep, WsError> {
+        let (hash, info) = parse_session(v)?;
+        if hash.is_empty() {
+            return Err(WsError::Api(0, "no session_auth_hash in the answer".into()));
+        }
+        let st = Stored {
+            auth_hash: hash.clone(),
+            username: if info.username.is_empty() {
+                username.to_string()
+            } else {
+                info.username.clone()
+            },
+            info,
+            ..Default::default()
+        };
+        crate::wsaccounts::mark_hashed(&st.auth_hash);
+        st.save().map_err(|e| WsError::Network(e.to_string()))?;
+        log::info(TAG, &format!("hashed account created: {}", st.username));
+        let made = NewAccount {
+            username: st.username.clone(),
+            password: password.to_string(),
+            hash,
+        };
+        Ok(SignupStep::Done(Box::new(st), made))
+    }
+
+    /// Create a hashed (anonymous, e-mail-less) account: `AuthToken/signup` → (CAPTCHA) → `POST /Users`.
+    /// The user name and password are generated (`creds`) unless the caller chose them.
+    pub async fn signup_begin(
+        &self,
+        creds: (&str, &str),
+    ) -> std::result::Result<SignupStep, WsError> {
+        let mut last = WsError::Api(1337, "Unexpected client version".into());
+        for version in APP_VERSIONS {
+            let (token, challenge) = match self
+                .auth_ticket_at("AuthToken/signup", creds.0, version)
+                .await
+            {
+                Ok(t) => t,
+                Err(e) if e.is_bad_version() => {
+                    last = e;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(challenge) = challenge {
+                return Ok(SignupStep::Captcha {
+                    ticket: Ticket {
+                        token,
+                        version: version.to_string(),
+                        challenge,
+                    },
+                    wrong: false,
+                });
+            }
+            match self.users_signup(creds, (&token, version), None).await {
+                Err(e) if e.is_bad_version() => last = e,
+                Err(e) => return Err(e),
+                Ok(v) => return Self::finish_signup(creds, &v),
+            }
+        }
+        Err(last)
+    }
+
+    /// Answer the sign-up CAPTCHA. A wrong/expired answer gives a new CAPTCHA.
+    pub async fn signup_solve(
+        &self,
+        creds: (&str, &str),
+        ticket: &Ticket,
+        solution: &Solution,
+    ) -> std::result::Result<SignupStep, WsError> {
+        match self
+            .users_signup(creds, (&ticket.token, &ticket.version), Some(solution))
+            .await
+        {
+            Ok(v) => Self::finish_signup(creds, &v),
+            Err(e) if e.is_stale_token() => {
+                let wrong = e == WsError::CaptchaWrong;
+                self.signup_again(creds, ticket, wrong).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A new CAPTCHA for the same sign-up.
+    pub async fn signup_again(
+        &self,
+        creds: (&str, &str),
+        old: &Ticket,
+        wrong: bool,
+    ) -> std::result::Result<SignupStep, WsError> {
+        match self
+            .auth_ticket_at("AuthToken/signup", creds.0, &old.version)
+            .await?
+        {
+            (token, Some(challenge)) => Ok(SignupStep::Captcha {
+                ticket: Ticket {
+                    token,
+                    version: old.version.clone(),
+                    challenge,
+                },
+                wrong,
+            }),
+            (token, None) => {
+                let v = self
+                    .users_signup(creds, (&token, &old.version), None)
+                    .await?;
+                Self::finish_signup(creds, &v)
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------- IKEv2 --
+
+/// Everything needed to bring an IKEv2 tunnel up. `Debug` never prints the credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IkeConfig {
+    pub server: Ipv4Addr,
+    /// The node's host name (the IKE identity of the server).
+    pub remote_id: String,
+    pub username: String,
+    pub password: String,
+    pub dns: String,
+}
+
+impl std::fmt::Debug for IkeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IkeConfig")
+            .field("server", &self.server)
+            .field("remote_id", &self.remote_id)
+            .field("username", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("dns", &self.dns)
+            .finish()
+    }
+}
+
+/// `ServerCredentials?type=ikev2` answer: `data.username` / `data.password`, both base64.
+pub fn parse_ike_credentials(v: &Value) -> std::result::Result<(String, String), WsError> {
+    if let Some(e) = api_error(v) {
+        return Err(e);
+    }
+    let d = v
+        .get("data")
+        .ok_or_else(|| WsError::Network("no data".into()))?;
+    let dec = |k: &str| -> Option<String> {
+        let raw = d.get(k)?.as_str()?;
+        let b = base64::engine::general_purpose::STANDARD
+            .decode(raw.trim())
+            .ok()?;
+        let s = String::from_utf8(b).ok()?;
+        (!s.is_empty()).then_some(s)
+    };
+    match (dec("username"), dec("password")) {
+        (Some(u), Some(p)) => Ok((u, p)),
+        _ => Err(WsError::Api(
+            0,
+            "the server sent no usable IKEv2 credentials".into(),
+        )),
+    }
+}
+
+/// The node address IKEv2 connects to: `ip`, then `ip2`, `ip3`.
+pub fn ike_server_of(node: &Node) -> Option<Ipv4Addr> {
+    [&node.ip, &node.ip2, &node.ip3]
+        .iter()
+        .find_map(|s| s.parse::<Ipv4Addr>().ok())
+}
+
+impl Api {
+    /// IKEv2 parameters for `dc_id` (same account / quota rules as [`Api::wg_config`]).
+    pub async fn ike_config(&self, dc_id: i64) -> Result<IkeConfig> {
+        let st = Stored::load().ok_or(WsError::NotLoggedIn)?;
+        if st.info.exhausted() {
+            return Err(WsError::QuotaExceeded.into());
+        }
+        let inv = self.inventory(false).await?;
+        let dc_id = inv
+            .pick_dc(dc_id, st.info.is_premium)
+            .ok_or_else(|| anyhow!("no usable Windscribe location for this account"))?;
+        let node = inv.best_node(dc_id).context("no server in this location")?;
+        let server = ike_server_of(node).context("no IKEv2 address for this server")?;
+        let v = self
+            .call(
+                Method::Get,
+                "ServerCredentials",
+                &[("type", "ikev2")],
+                Some(&st.auth_hash),
+            )
+            .await?;
+        let (username, password) = parse_ike_credentials(&v)?;
+        Ok(IkeConfig {
+            server,
+            remote_id: node.host.clone(),
+            username,
+            password,
+            dns: WG_DNS.into(),
+        })
     }
 }
 
@@ -2182,5 +2569,117 @@ mod tests {
         assert!(parse_wg_init(&none).is_err());
         let limit = serde_json::json!({"errorCode": 1313});
         assert_eq!(parse_wg_init(&limit), Err(WsError::KeyLimit));
+    }
+
+    #[test]
+    fn account_hash_validation_accepts_tokens_and_rejects_junk() {
+        assert!(valid_account_hash("0123456789abcdef0123456789abcdef"));
+        assert!(valid_account_hash("  Ab3-_.~+/=Ab3-_.~+/=Ab3  "));
+        for bad in [
+            "",
+            "short",
+            "has space in the middle of the hash!!",
+            "inject\nline-feed-0123456789",
+            &"a".repeat(129),
+        ] {
+            assert!(!valid_account_hash(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ike_credentials_are_base64_decoded_and_secrets_stay_out_of_debug() {
+        let b = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let v = json!({"data": {"username": b("ikeuser"), "password": b("ikepass-123")}});
+        assert_eq!(
+            parse_ike_credentials(&v).unwrap(),
+            ("ikeuser".into(), "ikepass-123".into())
+        );
+        assert!(parse_ike_credentials(&json!({"data": {"username": "###"}})).is_err());
+        assert!(parse_ike_credentials(&json!({"errorCode": 701, "errorMessage": "x"})).is_err());
+        let cfg = IkeConfig {
+            server: "1.2.3.4".parse().unwrap(),
+            remote_id: "h.example".into(),
+            username: "ikeuser".into(),
+            password: "ikepass-123".into(),
+            dns: WG_DNS.into(),
+        };
+        let d = format!("{cfg:?}");
+        assert!(!d.contains("ikeuser") && !d.contains("ikepass"), "{d}");
+        let n = NewAccount {
+            username: "u".into(),
+            password: "pw-secret".into(),
+            hash: "hash-secret-0123456789".into(),
+        };
+        let d = format!("{n:?}");
+        assert!(
+            !d.contains("pw-secret") && !d.contains("hash-secret"),
+            "{d}"
+        );
+    }
+
+    #[test]
+    fn ikev2_goes_to_the_first_valid_node_address() {
+        let n = Node {
+            ip: "not-an-ip".into(),
+            ip2: "5.6.7.8".into(),
+            ip3: "9.9.9.9".into(),
+            ..Default::default()
+        };
+        assert_eq!(ike_server_of(&n), Some("5.6.7.8".parse().unwrap()));
+        assert_eq!(ike_server_of(&Node::default()), None);
+    }
+
+    #[test]
+    fn generated_credentials_are_sanity_checked_and_random_text_is_sane() {
+        assert_eq!(
+            parse_generated(&json!({"data": {"username": "brave_otter42"}}), "username").as_deref(),
+            Some("brave_otter42")
+        );
+        assert_eq!(
+            parse_generated(&json!({"data": {"username": "bad name!"}}), "username"),
+            None
+        );
+        assert_eq!(parse_generated(&json!({"data": {}}), "password"), None);
+        let (a, b) = (random_text(20, true), random_text(20, true));
+        assert_eq!(a.len(), 20);
+        assert_ne!(a, b);
+        assert!(random_text(10, false)
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn signup_refusals_get_a_clear_reason() {
+        assert!(signup_refusal(&WsError::RateLimited)
+            .unwrap()
+            .contains("too many attempts"));
+        assert!(
+            signup_refusal(&WsError::Api(1400, "Attestation required".into()))
+                .unwrap()
+                .contains("official apps")
+        );
+        assert!(
+            signup_refusal(&WsError::Api(1401, "Signup limit reached".into()))
+                .unwrap()
+                .contains("refused the sign-up")
+        );
+        assert!(signup_refusal(&WsError::Network("x".into())).is_none());
+    }
+
+    #[test]
+    fn the_signup_request_follows_wsnet() {
+        // POST /Users: username, password, session type, installer=none, secure token (+ signature)
+        let sig = secure_token_sig("tok");
+        assert_eq!(sig.len(), 64);
+        let form: Vec<(&str, &str)> = vec![
+            ("username", "u"),
+            ("password", "p"),
+            ("installer", "none"),
+            ("email", ""),
+        ];
+        let p = prepare(AuthMode::Bearer, &form, None, "2.26.6", 0);
+        assert_eq!(has(&p, "installer"), Some("none"));
+        assert_eq!(has(&p, "email"), None, "empty values are dropped");
+        assert_eq!(p.bearer.as_deref(), Some("0"));
     }
 }

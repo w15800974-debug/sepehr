@@ -57,5 +57,14 @@ if (!/flagCode/.test(js)) fail("the flag must only be rebuilt when the country c
 for (const w of [/\btor\b/i, /xray|v2ray/i, /preset/i, /autostart|auto-start/i]) {
   if (w.test(js) || w.test(html)) fail("forbidden feature mentioned in the UI: " + w);
 }
+
+// v0.5.0: several accounts, hashed login / sign-up, protocol picker
+for (const id of ["ws-accounts-box", "ws-accounts", "btn-wsa-add", "btn-wsa-refresh", "btn-wsa-cancel", "ws-autoswitch", "ws-hash", "btn-ws-hash-login", "btn-ws-signup", "ws-created", "ws-created-user", "ws-created-pass", "ws-created-hash", "btn-ws-created-copy", "btn-ws-created-close", "ws-proto", "ws-proto-hint"]) if (!ids.has(id)) fail("index.html lacks #" + id);
+for (const c of ["ws_accounts", "ws_accounts_refresh", "ws_account_use", "ws_account_remove", "ws_account_reveal", "ws_login_hash", "ws_signup", "ws_signup_captcha", "ws_signup_captcha_new", "ws_signup_cancel"]) if (!js.includes('"' + c + '"')) fail("app.js must call " + c);
+if (!/windscribe_protocol/.test(js) || !/windscribe_auto_switch/.test(js)) fail("the protocol and auto-switch settings must be wired");
+for (const v of ["auto", "wireguard", "ikev2"]) if (!new RegExp('<option value="' + v + '"').test(html.slice(html.indexOf('id="ws-proto"')))) fail("protocol picker lacks " + v);
+for (const k of ["wsa_title", "wsa_auto", "wsh_login", "wsh_signup", "wsh_created_note", "wsp_title", "wsp_ike_missing"]) if (!fa.includes(k)) fail("missing i18n key " + k);
+for (const s of ["IKEv2 needs strongSwan", "Windscribe account switched automatically", "IKEv2 cannot run through Aether", "only creates accounts from its official apps"]) if (!js.includes(s)) fail("msgFa lacks a translation for: " + s);
+if (/\.innerHTML\s*=/.test(js)) fail("account data must reach the page through textContent only");
 if (bad) process.exit(1);
 console.log("UI checks passed (" + fa.length + " strings, " + ids.size + " elements)");

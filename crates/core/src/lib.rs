@@ -37,7 +37,9 @@ pub mod uplink;
 pub mod wgstack;
 pub mod wgudp;
 pub mod windscribe;
+pub mod wsaccounts;
 pub mod wsmode;
+pub mod wsproto;
 
 /// `false` while the GUI window is closed (tray only). Background probing then
 /// slows down: nobody is watching the numbers and an idle link needs no pings.

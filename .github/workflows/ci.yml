@@ -54,7 +54,7 @@ jobs:
       - name: nft -c -f on every generated ruleset (both modes)
         run: |
           set -euo pipefail
-          for iface in "" "--wg"; do
+          for iface in "" "--wg" "--ike"; do
             for flag in "" "--chain"; do
               for name in route main main-replace killswitch block-udp; do
                 ./target/debug/sepehr-helper print-nft $iface $flag "$name" > "/tmp/$name.nft"

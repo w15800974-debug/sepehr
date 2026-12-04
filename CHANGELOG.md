@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.5.0 — 2026-12-07 (Windscribe TUN fix, IKEv2 + Auto, several accounts, hashed accounts)
+
+### Fixed — Windscribe in TUN mode stuck at «checking the connection with a real request…»
+In Proxy mode Aether + Windscribe connected in 3 s, but with the full TUN (`sepehrwg0`) the WireGuard handshake succeeded and the
+connection test then timed out (`gate attempt 1 failed: … cp.cloudflare.com/generate_204 … operation timed out`).
+
+**Cause.** Windscribe's resolver inside the tunnel (`10.255.255.1` / `.3`, returned as `cfg.dns`) is in `10.0.0.0/8`, and the whole
+`10.0.0.0/8` is in the bypass list (nft set `@bypass4`). Every DNS packet to it was marked `0xfe`, routed through the main table (outside
+`sepehrwg0`) and then refused by the DNS-leak guard (`oifname != "sepehrwg0" udp dport 53 reject`). In addition `wsmode.rs` ignored
+`cfg.dns` and always used the constant `10.255.255.1`.
+
+**Fix.**
+- The helper carves the tunnel resolver and Windscribe's `10.255.255.0/24` out of every bypass set (`CidrSet::subtract`), puts
+  `ip daddr {…} accept` first in the `route_out` chain (never marked, whatever the sets contain) and adds an `ip rule … to <resolver range>
+  lookup 7777` (priority 85) so even split-tunnel users reach it through the tunnel. Same for `sepehrwg0`, `sepehrike0` and the hev TUN's
+  virtual resolver rules are unchanged.
+- `wsmode::dns_for(settings, cfg.dns)`: the user's DNS, else the server's own resolver, else `10.255.255.1`.
+
+### Added
+- **IKEv2 next to WireGuard, plus Auto.** Protocol choice «خودکار / WireGuard / IKEv2» (`--ws-protocol`). IKEv2 uses strongSwan
+  (`swanctl`, EAP-MSCHAPv2 credentials from `ServerCredentials?type=ikev2`, server identity = node host name, system CA bundle) with a
+  route-based XFRM interface `sepehrike0`, so it shares the WireGuard policy routing: Kill Switch, DNS guard, IPv6 rejection and the
+  Iran/LAN/split bypass. IKE/ESP to the node is routed to the main table and allowed through the kill switch. TUN mode and «ویندسکرایب خالی»
+  only; in proxy mode, behind Aether or without strongSwan the session transparently uses WireGuard and shows a Persian/English notice
+  (with the exact packages to install). **Auto** probes a userspace WireGuard handshake and a raw `IKE_SA_INIT` on the current network and
+  picks the reachable and faster protocol (WireGuard unless IKEv2 is ≥ 25 % quicker); each is the fallback of the other.
+- **Several Windscribe accounts + auto-switch.** `wsaccounts.rs`: vault `windscribe-accounts.json` (`0600`), per-account WireGuard keys,
+  plan and data used; add / activate / remove / refresh. When the active account is out of data (or its session is gone) at connect time —
+  or while connected (checked every 5 minutes) — Sepehr activates the next account that has data and reconnects. Pro / unlimited first,
+  then the most data left.
+- **Hashed (anonymous) accounts.** Log in with the account hash (`GET /Session` with the hash as the Bearer token), or create one online
+  (`AuthToken/signup` → in-app CAPTCHA → `POST /Users` with a generated user name and password); the hash is shown once for copying. Server
+  refusals (rate limit, attestation, limits) are reported clearly.
+- GUI: account list, hash field, «ساخت حساب هَش‌شده», protocol picker, auto-switch toggle; CLI: `windscribe accounts|use|remove|login-hash|signup`,
+  `--ws-protocol`, `--ws-auto-switch`.
+- CI: `print-nft --ike` is parsed by `nft -c` as well.
+
+### Security / privacy
+- Passwords, account hashes, `session_auth_hash`, WireGuard keys and IKEv2 credentials are never logged or printed (`Debug` is redacted;
+  `swanctl` gets its configuration through a pipe, its errors are scrubbed). Account / session files are `0600`.
+
+### Tests
+- Regression: the tunnel resolver in `10.0.0.0/8` is never bypassed (set, nft rule, ip rule; Windscribe `.1`, `.2`, `.3` and a custom resolver),
+  `CidrSet::subtract`, `swanctl.conf`, IKE validation, routing and kill-switch rules, `list-sas` parsing, the `IKE_SA_INIT` probe, protocol
+  choice and fall-back rules, the account vault (selection, secrecy, `0600`), hashed login / sign-up parsing and redaction.
+
+Unchanged: the four connection modes, Proxy and TUN, the GPU/CPU diet, WebView teardown on tray close, no Quick Presets / auto-start,
+«فلسطین اشغالی» for `IL`, Linux only.
+
+Known limits: IKEv2, hashed sign-up and account switching were verified by unit tests and `nft -c`, not against a live Windscribe account.
+
 ## 0.4.3 — 2026-12-06 (Kernel WireGuard under AppArmor)
 
 Bug-fix release: connecting to Windscribe in Kernel WireGuard mode (`sepehrwg0`) failed on current Ubuntu with

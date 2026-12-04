@@ -139,3 +139,18 @@ core before they reach the page (CSP `img-src data:`).
 ## Known limits (v0.4.0)
 Windscribe was only exercised against fake nodes in CI (no account available while developing). Userspace WireGuard
 carries TCP and in-tunnel DNS only. Kernel WireGuard needs `wireguard-tools` and the module.
+
+## v0.5.0
+
+**Bypass vs. tunnel resolver.** `bypass_elements()` = `bypass_cidrs − tunnel_internal(p)` (+ `keep_direct`); `tunnel_internal` = the
+tunnel's resolver `/32` and, for Windscribe, `10.255.255.0/24`. The `route_out` chain starts with `ip daddr {internal} accept`, and
+`route_batch` adds `ip rule priority 85 to <internal> lookup 7777` (priorities: 80 IKE server → main, 85 tunnel internal → table 7777,
+90 bypass mark, 95 uid, 100 engine mark, 120 tunnel table).
+
+**IKEv2** (`crates/helper/src/tun/ike.rs`): `ip link add sepehrike0 type xfrm dev lo if_id 1513`; `swanctl --load-all --file /dev/stdin`
+(pipe; `0600` file in `/etc/swanctl/conf.d` only if refused); `swanctl --initiate`; the virtual IP from `--list-sas`; default route
+`dev sepehrike0 src <vip> table 7777`; then the same nft/ip rules, DNS and kill switch as `sepehrwg0`. `Status.wg_handshake_age` is
+`0`/`100000` for an established/dead IKE SA so the session's health check is shared. `wsproto.rs` decides (`resolve`, `pick`) and probes.
+
+**Accounts** (`wsaccounts.rs`): vault + mirror of the active account into `windscribe.json` (`Stored::save` syncs), so older code paths
+are unchanged. `wsmode::with_account_failover` wraps `wg_config` / `ike_config`; `monitor()` re-checks the quota every 5 minutes.

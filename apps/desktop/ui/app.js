@@ -24,6 +24,12 @@
   let wsNeed2fa = false;
   let wsCaptcha = null; // the CAPTCHA the login waits for ({kind, ...}), null when none
   let wsStatusAt = 0;
+  let wsAccts = []; // saved accounts (no hashes, no passwords)
+  let wsAdding = false; // the add-account form is open while an account is already active
+  let wsFlow = "login"; // which flow the CAPTCHA on screen belongs to: "login" | "signup"
+  let wsCreated = null; // {username, password, hash} of a just created account, shown once
+  let wsInfo = { strongswan: true, install_hint: "" };
+  function wsSet(v) { ws = v || { logged_in: false }; if (ws.accounts) wsAccts = ws.accounts; }
   let chainDirect = null; // chain diagram layout currently drawn
   const hist = { down: [], up: [] };
   const SPARK_N = 60;
@@ -44,6 +50,18 @@
 
   // ---- Persian status / error messages (the core speaks English) ----------
   const MSG_FA = [
+    [/too many attempts from this network/i, "ویندسکرایب: از این شبکه تلاش‌های زیادی شده؛ کمی صبر کنید و دوباره امتحان کنید."],
+    [/only creates accounts from its official apps/i, "ویندسکرایب روی این شبکه حساب جدید را فقط از برنامه‌های رسمی خودش می‌سازد؛ حساب را در سایت ویندسکرایب بسازید و با هَش یا رمز وارد شوید."],
+    [/refused the sign-up/i, "ویندسکرایب ساخت حساب را نپذیرفت (محدودیت سرور یا نام تکراری)؛ بعداً دوباره امتحان کنید."],
+    [/the account hash is not valid/i, "ویندسکرایب: هَش حساب معتبر نیست (حداقل ۳۲ حرف و عدد انگلیسی)."],
+    [/IKEv2 cannot run through Aether/i, "IKEv2 از داخل اتر کار نمی‌کند؛ برای «اتر + ویندسکرایب» از WireGuard استفاده شد."],
+    [/IKEv2 needs the full-system tunnel/i, "IKEv2 فقط در حالت تونل کامل (TUN) کار می‌کند؛ در حالت پروکسی از WireGuard استفاده شد."],
+    [/IKEv2 needs strongSwan/i, "IKEv2 به strongSwan نیاز دارد که نصب نیست؛ این بسته‌ها را نصب کنید (Debian/Ubuntu: sudo apt install strongswan-swanctl charon-systemd libcharon-extauth-plugins · Fedora: sudo dnf install strongswan · Arch: sudo pacman -S strongswan). فعلاً از WireGuard استفاده شد."],
+    [/IKEv2 could not be prepared/i, "آماده‌سازی IKEv2 برای این سرور ممکن نشد؛ از WireGuard استفاده شد."],
+    [/^(wireguard|ikev2) failed \(.*\): connected with (wireguard|ikev2)/i, (m) => (m[1].toLowerCase() === "ikev2" ? "IKEv2" : "WireGuard") + " وصل نشد؛ با " + (m[2].toLowerCase() === "ikev2" ? "IKEv2" : "WireGuard") + " متصل شدیم."],
+    [/Windscribe account switched automatically to (.+)/i, (m) => "حساب ویندسکرایب به‌صورت خودکار به «" + m[1] + "» تغییر کرد."],
+    [/the Windscribe account ran out of data/i, "حجم حساب ویندسکرایب تمام شد؛ در حال رفتن به حساب بعدی…"],
+    [/no other Windscribe account has data left/i, "هیچ حساب دیگری با حجم باقی‌مانده وجود ندارد."],
     [/^starting$/, "در حال شروع…"],
     [/^connecting…$/, "در حال اتصال…"],
     [/^reconnecting…$/, "در حال اتصال مجدد…"],
@@ -428,7 +446,7 @@
     title.textContent = t(title.dataset.i18n);
     $("region-hint").textContent = w ? t("ws_loc_hint") : S.mode === "chain" ? t("region_hint_chain") : t("region_hint_aether");
   }
-  const SNAP_KEYS = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "lan_share", "race", "fragment", "ech", "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "windscribe_location", "windscribe_port", "windscribe_dns", "dns_servers"];
+  const SNAP_KEYS = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "lan_share", "race", "fragment", "ech", "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "windscribe_location", "windscribe_port", "windscribe_dns", "windscribe_protocol", "dns_servers"];
   function snapshot() {
     return JSON.stringify(SNAP_KEYS.map((k) => S[k]));
   }
@@ -489,8 +507,13 @@
   }
   function renderWsAccount() {
     placeWsCard();
-    $("ws-login").hidden = !!ws.logged_in || !!wsCaptcha;
-    $("ws-captcha").hidden = !wsCaptcha || !!ws.logged_in;
+    $("ws-login").hidden = (!!ws.logged_in && !wsAdding) || !!wsCaptcha || !!wsCreated;
+    $("btn-wsa-cancel").hidden = !(wsAdding && ws.logged_in);
+    $("ws-created").hidden = !wsCreated;
+    $("ws-captcha").hidden = !wsCaptcha || (!!ws.logged_in && !wsAdding);
+    $("ws-accounts-box").hidden = wsAccts.length === 0;
+    $("ws-autoswitch").checked = !!(S && S.windscribe_auto_switch);
+    renderWsAccounts();
     $("ws-account").hidden = !ws.logged_in;
     $("ws-2fa").hidden = !wsNeed2fa;
     if (!ws.logged_in) return;
@@ -521,16 +544,111 @@
       $("ws-2fa").focus();
       toast(t("ws_2fa_needed"));
     } else {
-      ws = r.account;
+      wsSet(r.account);
       wsNeed2fa = false;
+      wsAdding = false;
       $("ws-pass").value = "";
       $("ws-2fa").value = "";
-      toast(t("ws_logged_in"));
+      $("ws-hash").value = "";
+      if (r.created) {
+        wsCreated = r.created;
+        setT("ws-created-user", r.created.username);
+        setT("ws-created-pass", r.created.password);
+        setT("ws-created-hash", r.created.hash);
+      }
+      toast(t(r.created ? "wsh_created_toast" : "ws_logged_in"));
       renderWsAccount();
+      wsLoadAccounts();
       loadWsLocations(true);
     }
   }
+  // ---- v0.5.0: several accounts, hashed login, hashed sign-up ----
+  async function wsLoadAccounts() {
+    try {
+      const v = await invoke("ws_accounts");
+      wsAccts = v.accounts || [];
+      wsInfo = { strongswan: !!v.strongswan, install_hint: v.install_hint || "" };
+    } catch (_) { /* the list simply stays as it was */ }
+    renderWsAccount();
+    renderWsLocations();
+  }
+  function renderWsAccounts() {
+    const box = $("ws-accounts");
+    box.replaceChildren(...wsAccts.map((a) => {
+      const unl = !!a.unlimited, used = a.traffic_used || 0, max = a.traffic_max || 0;
+      const usage = a.invalid ? t("wsa_expired")
+        : (unl ? fmtGB(used) + " / " + t("ws_unlimited") : fmtGB(used) + " / " + fmtGB(max)) + (a.exhausted ? " · " + t("ws_exhausted") : "");
+      const meta = [a.plan === "pro" ? t("ws_plan_pro") : t("ws_plan_free"), a.kind === "hashed" ? t("wsa_hashed") : t("wsa_password"), usage].join(" · ");
+      const btns = el("div", { class: "acct-btns" },
+        a.active ? el("span", { class: "badge pro", text: t("wsa_active") })
+          : el("button", { class: "btn small", text: t("wsa_use"), onclick: () => wsAccountUse(a.id) }),
+        a.kind === "hashed" ? el("button", { class: "btn small ghost", text: t("wsa_copy_hash"), onclick: () => wsAccountCopyHash(a.id) }) : null,
+        el("button", { class: "btn small ghost", text: t("wsa_remove"), onclick: () => wsAccountRemove(a.id) }));
+      return el("div", { class: "region acct" + (a.active ? " sel" : "") },
+        el("div", { class: "nm" }, el("span", { text: a.username || "—", dir: "ltr" }), el("small", { text: meta })), btns);
+    }));
+  }
+  async function wsAccountUse(id) {
+    try {
+      const r = await invoke("ws_account_use", { id });
+      wsSet(r.account); wsAccts = r.accounts || wsAccts; wsInv = null;
+      toast(t("wsa_switched"));
+      renderWsAccount(); renderChip(); loadWsLocations(true);
+    } catch (e) { toast(String(e), true); }
+  }
+  async function wsAccountRemove(id) {
+    try {
+      const r = await invoke("ws_account_remove", { id });
+      wsSet(r.account); wsAccts = r.accounts || [];
+      if (!ws.logged_in) wsInv = null;
+      toast(t("wsa_removed"));
+      renderWsAccount(); renderWsLocations(); renderChip();
+    } catch (e) { toast(String(e), true); }
+  }
+  async function wsAccountCopyHash(id) {
+    try { await copyText(await invoke("ws_account_reveal", { id })); toast(t("copied")); }
+    catch (e) { toast(String(e), true); }
+  }
+  async function wsAccountsRefresh() {
+    const b = $("btn-wsa-refresh");
+    b.disabled = true;
+    try { const v = await invoke("ws_accounts_refresh"); wsAccts = v.accounts || []; renderWsAccount(); if (v.failed) toast(t("wsa_refresh_failed"), true); }
+    catch (e) { toast(String(e), true); }
+    b.disabled = false;
+  }
+  async function wsHashLogin() {
+    const hash = $("ws-hash").value.trim();
+    if (!hash) return toast(t("wsh_fill"), true);
+    const via = $("ws-via").checked;
+    if (via && !(last && last.stage1 && last.phase === "connected")) return toast(t("ws_via_need"), true);
+    const btn = $("btn-ws-hash-login");
+    btn.disabled = true;
+    try { wsLoginResult(await invoke("ws_login_hash", { hash, viaAether: via })); }
+    catch (e) { toast(String(e), true); }
+    btn.disabled = false;
+  }
+  async function wsSignup() {
+    const via = $("ws-via").checked;
+    if (via && !(last && last.stage1 && last.phase === "connected")) return toast(t("ws_via_need"), true);
+    const btn = $("btn-ws-signup");
+    btn.disabled = true;
+    wsFlow = "signup";
+    try { wsLoginResult(await invoke("ws_signup", { viaAether: via })); }
+    catch (e) { toast(String(e), true); }
+    btn.disabled = false;
+  }
+  async function wsCreatedCopy() {
+    if (!wsCreated) return;
+    await copyText("user: " + wsCreated.username + "\npassword: " + wsCreated.password + "\nhash: " + wsCreated.hash);
+    toast(t("copied"));
+  }
+  function wsCreatedClose() {
+    wsCreated = null;
+    ["ws-created-user", "ws-created-pass", "ws-created-hash"].forEach((id) => setT(id, ""));
+    renderWsAccount();
+  }
   async function wsLogin() {
+    wsFlow = "login";
     const user = $("ws-user").value.trim(), pass = $("ws-pass").value;
     if (!user || !pass) return toast(t("ws_fill"), true);
     const via = $("ws-via").checked;
@@ -576,9 +694,9 @@
     const btns = ["btn-ws-captcha-ok", "btn-ws-captcha-new", "btn-ws-captcha-cancel"].map($);
     btns.forEach((b) => (b.disabled = true));
     try {
-      wsLoginResult(await invoke("ws_login_captcha", {
-        answer, trailX: trail ? trail.x : null, trailY: trail ? trail.y : null, code: $("ws-captcha-2fa").value.trim() || null,
-      }));
+      const args = { answer, trailX: trail ? trail.x : null, trailY: trail ? trail.y : null };
+      if (wsFlow === "signup") wsLoginResult(await invoke("ws_signup_captcha", args));
+      else wsLoginResult(await invoke("ws_login_captcha", { ...args, code: $("ws-captcha-2fa").value.trim() || null }));
     } catch (e) {
       toast(String(e), true);
       // after a network error the CAPTCHA stays valid; any other error ended the attempt
@@ -595,13 +713,13 @@
   async function wsCaptchaNew() {
     const b = $("btn-ws-captcha-new");
     b.disabled = true;
-    try { wsLoginResult(await invoke("ws_login_captcha_new")); }
+    try { wsLoginResult(await invoke(wsFlow === "signup" ? "ws_signup_captcha_new" : "ws_login_captcha_new")); }
     catch (e) { toast(String(e), true); if (!/network error/i.test(String(e))) wsHideCaptcha(); }
     b.disabled = false;
   }
   async function wsCaptchaCancel() {
     wsHideCaptcha();
-    try { await invoke("ws_login_cancel"); } catch (_) { /* nothing is pending anyway */ }
+    try { await invoke(wsFlow === "signup" ? "ws_signup_cancel" : "ws_login_cancel"); } catch (_) { /* nothing is pending anyway */ }
   }
   // slider: the piece and the knob move together with a cheap transform; the answer goes out when
   // the pointer is released (answer = offset in background pixels, plus the pointer trail)
@@ -672,7 +790,7 @@
     b.disabled = true;
     try {
       const v = await invoke("ws_status", { refresh: true });
-      ws = v;
+      wsSet(v);
       wsStatusAt = Date.now();
       renderWsAccount();
       if (v.error) toast(v.error, true);
@@ -680,8 +798,9 @@
     b.disabled = false;
   }
   async function wsLogout() {
-    try { ws = await invoke("ws_logout"); } catch (e) { return toast(String(e), true); }
+    try { wsSet(await invoke("ws_logout")); } catch (e) { return toast(String(e), true); }
     wsInv = null;
+    wsLoadAccounts();
     toast(t("ws_logged_out"));
     renderWsAccount();
     renderWsLocations();
@@ -731,6 +850,9 @@
     const ports = (wsInv && wsInv.ports) || WS_PORTS;
     if (sel.options.length !== ports.length) sel.replaceChildren(...ports.map((p) => el("option", { value: String(p), text: String(p) })));
     sel.value = String(S.windscribe_port || 443);
+    $("ws-proto").value = S.windscribe_protocol || "auto";
+    setT("ws-proto-hint", (S.windscribe_protocol === "ikev2" || S.windscribe_protocol === "auto") && !wsInfo.strongswan
+      ? t("wsp_ike_missing") + " " + wsInfo.install_hint : t("wsp_hint"));
     const list = $("ws-list"), favBox = $("ws-fav-list");
     if (!isWs(S.mode)) return;
     if (!ws.logged_in || !wsInv) {
@@ -872,7 +994,7 @@
     setT("c-you", st && st.tun ? "TUN" : on ? "Proxy" : "");
     setT("c-s1", st && st.tactic ? st.tactic : "");
     setT("c-s2", isWs(mode)
-      ? (st && st.ws_port ? "WG " + st.ws_port + " · " + (st.ws_engine === "kernel" ? t("ws_engine_kernel") : t("ws_engine_user")) : "")
+      ? (st && st.ws_proto === "ikev2" ? "IKEv2 · " + t("ws_engine_kernel") : st && st.ws_port ? "WG " + st.ws_port + " · " + (st.ws_engine === "kernel" ? t("ws_engine_kernel") : t("ws_engine_user")) : "")
       : chain ? (st && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : "") : "—");
     setT("c-net", connected && st.exit_country ? st.exit_country : "");
 
@@ -889,13 +1011,13 @@
     cc.title = code;
     setT("s-ping", connected && st.ping_ms ? st.ping_ms.toFixed(0) + " ms / " + st.jitter_ms.toFixed(0) + " ms" : dash);
     setT("s-up-t", connected ? fmtTime(st.uptime_s) : dash);
-    setT("s-tactic", connected && st.tactic ? st.tactic : connected && st.ws_engine ? "WireGuard" : dash);
+    setT("s-tactic", connected && st.tactic ? st.tactic : connected && st.ws_engine ? (st.ws_proto === "ikev2" ? "IKEv2" : "WireGuard") : dash);
     setT("s-down", connected ? fmtRate(st.down_bps) : dash);
     setT("s-upl", connected ? fmtRate(st.up_bps) : dash);
     setT("s-rx", connected ? "Σ " + fmtBytes(st.rx_total) : "");
     setT("s-tx", connected ? "Σ " + fmtBytes(st.tx_total) : "");
     const shim = $("shim");
-    shim.hidden = !(connected && st.tun && st.ws_engine !== "kernel");
+    shim.hidden = !(connected && st.tun && st.ws_engine !== "kernel" && st.ws_engine !== "ikev2");
     if (!shim.hidden) {
       setT("sh-dns", st.dns_answered);
       setT("sh-ads", st.ads_blocked);
@@ -1028,7 +1150,7 @@
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
     if (name === "diag") refreshLogs();
     if (name === "regions" && S && isWs(S.mode) && ws.logged_in && !wsInv) loadWsLocations(false);
-    if (name === "settings" && ws.logged_in && Date.now() - wsStatusAt > 60000) { wsStatusAt = Date.now(); invoke("ws_status", { refresh: true }).then((v) => { ws = v; renderWsAccount(); }).catch(() => {}); }
+    if (name === "settings" && ws.logged_in && Date.now() - wsStatusAt > 60000) { wsStatusAt = Date.now(); invoke("ws_status", { refresh: true }).then((v) => { wsSet(v); renderWsAccount(); }).catch(() => {}); }
   }
   async function refreshEnv() {
     const port = parseInt($("in-port").value, 10);
@@ -1092,6 +1214,16 @@
     });
     $("region-search").addEventListener("input", () => { renderRegions(); renderWsLocations(); });
     $("btn-ws-login").addEventListener("click", wsLogin);
+    $("btn-ws-hash-login").addEventListener("click", wsHashLogin);
+    $("ws-hash").addEventListener("keydown", (e) => { if (e.key === "Enter") wsHashLogin(); });
+    $("btn-ws-signup").addEventListener("click", wsSignup);
+    $("btn-ws-created-copy").addEventListener("click", wsCreatedCopy);
+    $("btn-ws-created-close").addEventListener("click", wsCreatedClose);
+    $("btn-wsa-add").addEventListener("click", () => { wsAdding = true; wsFlow = "login"; renderWsAccount(); });
+    $("btn-wsa-cancel").addEventListener("click", () => { wsAdding = false; renderWsAccount(); });
+    $("btn-wsa-refresh").addEventListener("click", wsAccountsRefresh);
+    $("ws-autoswitch").addEventListener("change", () => { S.windscribe_auto_switch = $("ws-autoswitch").checked; persist(); });
+    $("ws-proto").addEventListener("change", () => { S.windscribe_protocol = $("ws-proto").value; persist(); renderWsLocations(); });
     $("ws-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") wsLogin(); });
     $("ws-2fa").addEventListener("keydown", (e) => { if (e.key === "Enter") wsLogin(); });
     $("btn-ws-captcha-ok").addEventListener("click", wsCaptchaOk);
@@ -1141,8 +1273,9 @@
     S = boot.settings;
     ["favorites", "windscribe_favorites", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "dns_servers"].forEach((k) => { if (!Array.isArray(S[k])) S[k] = []; });
     regions = boot.regions;
-    ws = boot.windscribe || { logged_in: false };
+    wsSet(boot.windscribe);
     wsStatusAt = Date.now();
+    wsLoadAccounts();
     lang = S.lang === "en" ? "en" : "fa";
     envText = boot.env;
     $("ver").textContent = "v" + boot.version;
@@ -1164,7 +1297,7 @@
         S = b.settings;
         if (!Array.isArray(S.favorites)) S.favorites = [];
         if (!Array.isArray(S.windscribe_favorites)) S.windscribe_favorites = [];
-        ws = b.windscribe || ws;
+        if (b.windscribe) wsSet(b.windscribe);
         writeAll();
         await poll();
       });

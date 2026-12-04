@@ -102,6 +102,33 @@ impl CidrSet {
         Self { ranges: merged }
     }
 
+    /// Everything in `self` that is not in `other` (v0.5.0: the tunnel's own resolver must
+    /// never stay inside a bypass range such as `10.0.0.0/8`).
+    pub fn subtract(&self, other: &CidrSet) -> CidrSet {
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for &(s, e) in &self.ranges {
+            let mut start = s as u64;
+            let end = e as u64;
+            for &(os, oe) in &other.ranges {
+                let (os, oe) = (os as u64, oe as u64);
+                if oe < start || os > end {
+                    continue;
+                }
+                if os > start {
+                    out.push((start as u32, (os - 1) as u32));
+                }
+                start = oe + 1;
+                if start > end {
+                    break;
+                }
+            }
+            if start <= end {
+                out.push((start as u32, end as u32));
+            }
+        }
+        CidrSet { ranges: out }
+    }
+
     pub fn len(&self) -> usize {
         self.ranges.len()
     }
@@ -254,5 +281,25 @@ mod tests {
     fn toggles_off_means_proxy() {
         let r = RouteIndex::load(false, false);
         assert_eq!(r.judge_host("digikala.ir"), Verdict::Proxy);
+    }
+
+    #[test]
+    fn subtract_carves_holes_out_of_ranges() {
+        let a = CidrSet::parse("10.0.0.0/8\n192.168.0.0/16");
+        let hole = CidrSet::parse("10.255.255.1/32\n10.255.255.0/24");
+        let r = a.subtract(&hole);
+        assert!(r.contains("10.0.0.1".parse().unwrap()));
+        assert!(r.contains("10.255.254.255".parse().unwrap()));
+        assert!(!r.contains("10.255.255.0".parse().unwrap()));
+        assert!(!r.contains("10.255.255.1".parse().unwrap()));
+        assert!(r.contains("192.168.5.5".parse().unwrap()));
+        assert_eq!(a.subtract(&CidrSet::default()).to_cidrs(), a.to_cidrs());
+        assert!(a.subtract(&CidrSet::parse("0.0.0.0/0")).is_empty());
+        let edge = CidrSet::parse("10.0.0.0/8")
+            .subtract(&CidrSet::parse("10.0.0.0/32\n10.255.255.255/32"));
+        assert!(!edge.contains("10.0.0.0".parse().unwrap()));
+        assert!(edge.contains("10.0.0.1".parse().unwrap()));
+        assert!(!edge.contains("10.255.255.255".parse().unwrap()));
+        assert!(edge.contains("10.255.255.254".parse().unwrap()));
     }
 }

@@ -169,6 +169,14 @@
               <div class="row-t"><b data-i18n="ws_port">پورت WireGuard</b><small data-i18n="ws_port_hint">...</small></div>
               <select id="ws-port" class="input" dir="ltr"></select>
             </div>
+            <div class="row">
+              <div class="row-t"><b data-i18n="wsp_title">پروتکل</b><small id="ws-proto-hint" data-i18n="wsp_hint">...</small></div>
+              <select id="ws-proto" class="input" dir="ltr">
+                <option value="auto" data-i18n="wsp_auto">خودکار</option>
+                <option value="wireguard">WireGuard</option>
+                <option value="ikev2">IKEv2</option>
+              </select>
+            </div>
             <div class="sw-row"><button class="btn small ghost" id="btn-ws-locs" data-i18n="ws_reload">بروزرسانی فهرست</button></div>
           </div>
           <div class="card glass" id="ws-fav-card" hidden>
@@ -205,6 +213,26 @@
               </div>
               <label class="check"><input type="checkbox" id="ws-via" /> <span data-i18n="ws_via_aether">ورود از طریق اتر</span></label>
               <div class="sw-row"><button class="btn" id="btn-ws-login" data-i18n="ws_login">ورود</button></div>
+              <div class="ws-form">
+                <input id="ws-hash" class="input" dir="ltr" type="password" autocomplete="off" spellcheck="false" data-i18n-ph="wsh_ph" placeholder="Account hash" />
+              </div>
+              <div class="sw-row">
+                <button class="btn small" id="btn-ws-hash-login" data-i18n="wsh_login">ورود با هَش</button>
+                <button class="btn small ghost" id="btn-ws-signup" data-i18n="wsh_signup">ساخت حساب هَش‌شده</button>
+                <button class="btn small ghost" id="btn-wsa-cancel" data-i18n="ws_captcha_cancel" hidden>انصراف</button>
+              </div>
+              <p class="hint" data-i18n="wsh_note">...</p>
+            </div>
+            <div id="ws-created" hidden>
+              <h4 data-i18n="wsh_created_title">حساب هَش‌شده ساخته شد</h4>
+              <p class="hint" data-i18n="wsh_created_note">...</p>
+              <div class="created-row"><span data-i18n="wsh_user">نام کاربری</span><code id="ws-created-user" dir="ltr"></code></div>
+              <div class="created-row"><span data-i18n="wsh_pass">رمز عبور</span><code id="ws-created-pass" dir="ltr"></code></div>
+              <div class="created-row"><span data-i18n="wsh_hash">هَش</span><code id="ws-created-hash" dir="ltr"></code></div>
+              <div class="sw-row">
+                <button class="btn small" id="btn-ws-created-copy" data-i18n="wsh_copy_all">کپی همه</button>
+                <button class="btn small ghost" id="btn-ws-created-close" data-i18n="wsh_close">ذخیره کردم</button>
+              </div>
             </div>
             <div id="ws-captcha" hidden>
               <p class="hint" id="ws-captcha-hint" data-i18n="ws_captcha_hint"></p>
@@ -237,6 +265,15 @@
                 <button class="btn small" id="btn-ws-refresh" data-i18n="ws_refresh">بروزرسانی وضعیت</button>
                 <button class="btn small ghost" id="btn-ws-logout" data-i18n="ws_logout">خروج از حساب</button>
               </div>
+            </div>
+            <div id="ws-accounts-box" hidden>
+              <div class="row-t"><b data-i18n="wsa_title">حساب‌های ذخیره‌شده</b><small data-i18n="wsa_hint">...</small></div>
+              <div class="region-list" id="ws-accounts"></div>
+              <div class="sw-row">
+                <button class="btn small" id="btn-wsa-add" data-i18n="wsa_add">افزودن حساب</button>
+                <button class="btn small ghost" id="btn-wsa-refresh" data-i18n="wsa_refresh">بروزرسانی همه</button>
+              </div>
+              <label class="check"><input type="checkbox" id="ws-autoswitch" /> <span data-i18n="wsa_auto">سوییچ خودکار بین حساب‌ها</span></label>
             </div>
           </div>
         </div>

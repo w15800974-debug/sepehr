@@ -3,7 +3,7 @@
 //! Every argument that reaches a command line is validated first; nothing is
 //! ever passed through a shell.
 use anyhow::{anyhow, bail, Context, Result};
-use sepehr_core::ipc::{UpParams, WgParams};
+use sepehr_core::ipc::{IkeParams, UpParams, WgParams};
 use sepehr_core::routes::CidrSet;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -18,18 +18,27 @@ pub const TABLE: u32 = 7777;
 /// Packets to Iran / LAN / split destinations are marked with this value by the
 /// `sepehr_rt` nftables set (O(log N) in the kernel) and routed through `main`.
 pub const BYPASS_MARK: u32 = 0xfe;
+/// IKE/ESP to the node always goes out of the main table (IKEv2 only).
+const PRIO_IKE_SERVER: u32 = 80;
+/// The tunnel's own resolver range always enters the tunnel (v0.5.0).
+const PRIO_TUNNEL_INTERNAL: u32 = 85;
 const PRIO_BYPASS: u32 = 90;
 const PRIO_UID: u32 = 95;
 const PRIO_MARK: u32 = 100;
 const PRIO_TUN: u32 = 120;
 // bypass rules must sort before the mark rule so LAN/Iran stay direct
+const _: () = assert!(PRIO_IKE_SERVER < PRIO_TUNNEL_INTERNAL && PRIO_TUNNEL_INTERNAL < PRIO_BYPASS);
 const _: () = assert!(PRIO_BYPASS < PRIO_UID && PRIO_UID < PRIO_MARK && PRIO_MARK < PRIO_TUN);
+/// Windscribe's resolver / gateway range inside its tunnels.
+pub const WS_INTERNAL: &str = "10.255.255.0/24";
 const NFT_MAIN: &str = "sepehr";
 const NFT_KS: &str = "sepehr_ks";
 const NFT_UDP: &str = "sepehr_udp";
 const NFT_RT: &str = "sepehr_rt";
 const NM_DROPIN: &str = "/run/NetworkManager/conf.d/90-sepehr-dns.conf";
 const RP_ALL: &str = "/proc/sys/net/ipv4/conf/all/rp_filter";
+
+mod ike;
 
 pub struct Tun {
     /// `None` for the Kernel WireGuard backend (no relay process at all).
@@ -161,7 +170,10 @@ pub fn validate(p: &UpParams) -> Result<(SocketAddr, Ipv4Addr)> {
     if p.mark == 0 || p.mark > 0xffff || p.mark == BYPASS_MARK {
         bail!("invalid fwmark");
     }
-    let relay: SocketAddr = if p.wg.is_some() {
+    if p.wg.is_some() && p.ike.is_some() {
+        bail!("WireGuard and IKEv2 cannot be combined");
+    }
+    let relay: SocketAddr = if p.wg.is_some() || p.ike.is_some() {
         SocketAddr::from(([127, 0, 0, 1], 1)) // unused by the Kernel WireGuard backend
     } else {
         p.relay_socks
@@ -171,12 +183,16 @@ pub fn validate(p: &UpParams) -> Result<(SocketAddr, Ipv4Addr)> {
     if !relay.ip().is_loopback() {
         bail!("the relay must be a loopback address");
     }
-    let dns: Ipv4Addr = match &p.wg {
-        Some(w) => {
+    let dns: Ipv4Addr = match (&p.wg, &p.ike) {
+        (Some(w), _) => {
             validate_wg(w)?;
             w.dns.parse().map_err(|_| anyhow!("invalid tunnel DNS"))?
         }
-        None => p
+        (None, Some(k)) => {
+            ike::validate_ike(k)?;
+            k.dns.parse().map_err(|_| anyhow!("invalid tunnel DNS"))?
+        }
+        (None, None) => p
             .dns_virtual
             .parse()
             .map_err(|_| anyhow!("invalid virtual DNS"))?,
@@ -222,19 +238,52 @@ pub fn route_batch(p: &UpParams, add: bool) -> String {
             "rule {verb} priority {PRIO_UID} uidrange {u}-{u} lookup main\n"
         ));
     }
+    if p.wg.is_some() || p.ike.is_some() {
+        // the resolver inside the tunnel is reachable only through the tunnel, whatever the
+        // bypass list says (v0.5.0: 10.0.0.0/8 used to swallow it)
+        for c in tunnel_internal(p) {
+            b.push_str(&format!(
+                "rule {verb} priority {PRIO_TUNNEL_INTERNAL} to {c} lookup {TABLE}\n"
+            ));
+        }
+    }
+    if let Some(k) = &p.ike {
+        b.push_str(&ike::server_rule(k, add));
+    }
     b
+}
+
+/// The resolver the system uses while this tunnel is up.
+pub fn tunnel_dns(p: &UpParams) -> Option<Ipv4Addr> {
+    match (&p.wg, &p.ike) {
+        (Some(w), _) => w.dns.parse().ok(),
+        (None, Some(k)) => k.dns.parse().ok(),
+        (None, None) => p.dns_virtual.parse().ok(),
+    }
+}
+
+/// Addresses that must enter the tunnel even if a bypass range covers them: the tunnel's
+/// resolver and, for Windscribe, its internal `10.255.255.0/24` (resolver / gateway range).
+pub fn tunnel_internal(p: &UpParams) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    if let Some(d) = tunnel_dns(p) {
+        v.push(format!("{d}/32"));
+    }
+    if p.wg.is_some() || p.ike.is_some() {
+        v.push(WS_INTERNAL.into());
+    }
+    CidrSet::parse(&v.join("\n")).to_cidrs()
 }
 
 /// Merged, non-overlapping CIDRs (an nftables interval set rejects overlaps).
 pub fn bypass_elements(p: &UpParams) -> Vec<String> {
-    let text = p
-        .bypass_cidrs
-        .iter()
-        .chain(p.keep_direct.iter())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n");
-    CidrSet::parse(&text).to_cidrs()
+    // the tunnel's own resolver is carved out of every bypass range (10.0.0.0/8 includes
+    // Windscribe's 10.255.255.x); explicit keep_direct addresses are added afterwards
+    let bypass = CidrSet::parse(&p.bypass_cidrs.join("\n"))
+        .subtract(&CidrSet::parse(&tunnel_internal(p).join("\n")));
+    let mut all = bypass.to_cidrs();
+    all.extend(p.keep_direct.iter().cloned());
+    CidrSet::parse(&all.join("\n")).to_cidrs()
 }
 
 /// GID of the `sepehr` group: `sepehr bypass <cmd>` runs a program with that
@@ -261,6 +310,14 @@ pub fn nft_route(p: &UpParams, gid: Option<u32>) -> String {
     }
     s.push_str("  }\n  set dyn_bypass4 {\n    type ipv4_addr; flags timeout; timeout 15m; size 16384;\n  }\n");
     s.push_str("  chain route_out {\n    type route hook output priority -150; policy accept;\n");
+    if p.wg.is_some() || p.ike.is_some() {
+        // never mark the tunnel's own resolver, whatever the sets below contain
+        let internal = tunnel_internal(p);
+        s.push_str(&format!(
+            "    ip daddr {{ {} }} accept\n",
+            internal.join(", ")
+        ));
+    }
     // engine sockets (mark 0xff) are never touched
     s.push_str(&format!(
         "    meta mark != 0x{m:x} ip daddr @bypass4 meta mark set 0x{BYPASS_MARK:x}\n"
@@ -346,12 +403,19 @@ pub fn set_chain(p: &UpParams) -> Result<()> {
 
 /// Every ruleset the helper can generate, for `nft -c` in CI (`print-nft`).
 /// Uses the real built-in Iran CIDR list so the interval set is exercised.
-pub fn print_all_rulesets(chain: bool, wg: bool) -> Vec<(&'static str, String)> {
+pub fn print_all_rulesets(chain: bool, wg: bool, ike: bool) -> Vec<(&'static str, String)> {
     let mut p = UpParams {
         relay_socks: "127.0.0.1:18181".into(),
         mark: 0xff,
         mtu: 1280,
-        tun_name: if wg { "sepehrwg0" } else { "sepehr0" }.into(),
+        tun_name: if ike {
+            "sepehrike0"
+        } else if wg {
+            "sepehrwg0"
+        } else {
+            "sepehr0"
+        }
+        .into(),
         dns_virtual: "198.18.0.2".into(),
         chain,
         kill_switch: true,
@@ -359,7 +423,22 @@ pub fn print_all_rulesets(chain: bool, wg: bool) -> Vec<(&'static str, String)> 
         bypass_uids: vec![1000],
         hev_bin: None,
         keep_direct: vec![],
-        wg: None,
+        wg: wg.then(|| WgParams {
+            private_key: "A".repeat(43) + "=",
+            preshared_key: String::new(),
+            peer_public_key: "B".repeat(43) + "=",
+            endpoint: "185.1.2.3:443".into(),
+            address: "100.64.0.2/32".into(),
+            dns: "10.255.255.3".into(),
+            keepalive: 25,
+        }),
+        ike: ike.then(|| IkeParams {
+            server: "185.1.2.3".into(),
+            remote_id: "us-east-001.example.com".into(),
+            username: "user".into(),
+            password: "pass".into(),
+            dns: "10.255.255.1".into(),
+        }),
     };
     p.bypass_cidrs
         .extend(sepehr_core::routes::RouteIndex::builtin_iran_cidrs());
@@ -377,6 +456,10 @@ pub fn nft_killswitch(p: &UpParams) -> String {
     let mut s = format!("table inet {NFT_KS} {{\n  chain out {{\n    type filter hook output priority 10; policy accept;\n    oifname \"lo\" accept\n    oifname \"{name}\" accept\n    meta mark 0x{:x} accept\n    meta mark 0x{BYPASS_MARK:x} accept\n", p.mark);
     s.push_str("    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } accept\n");
     s.push_str("    udp sport 68 udp dport 67 accept\n");
+    if let Some(k) = &p.ike {
+        // IKE / ESP to the node leave outside the tunnel
+        s.push_str(&format!("    ip daddr {} accept\n", k.server));
+    }
     if !p.bypass_uids.is_empty() {
         let ids: Vec<String> = p.bypass_uids.iter().map(|u| u.to_string()).collect();
         s.push_str(&format!("    meta skuid {{ {} }} accept\n", ids.join(", ")));
@@ -579,6 +662,9 @@ pub fn up(p: &UpParams) -> Result<Tun> {
     let rp_all = rp_all_relax();
     if let Some(wg) = &p.wg {
         return up_wg(p, wg, rp_all, dns);
+    }
+    if let Some(k) = &p.ike {
+        return ike::up_ike(p, k, rp_all, dns);
     }
     let hev_bin = match find_trusted_binary("hev-socks5-tunnel") {
         Some(b) => b,
@@ -901,6 +987,10 @@ fn up_wg(p: &UpParams, w: &WgParams, rp_all: Option<String>, dns: Ipv4Addr) -> R
 }
 
 fn teardown_system(name: &str, batch: Option<&str>, rp_all: Option<&str>) {
+    if ike::is_ike_name(name) {
+        ike::terminate();
+        ike::cleanup();
+    }
     nft_drop("inet", NFT_KS);
     nft_drop("inet", NFT_MAIN);
     nft_drop("ip", NFT_RT);
@@ -921,6 +1011,9 @@ fn teardown_system(name: &str, batch: Option<&str>, rp_all: Option<&str>) {
 /// `wg show <if> latest-handshakes` → seconds since the last handshake of the peer
 /// (`None` = never completed). Only the interface name is passed; no secret is involved.
 pub fn wg_handshake_age(name: &str) -> Option<u64> {
+    if ike::is_ike_name(name) {
+        return ike::age();
+    }
     if !valid_ifname(name) {
         return None;
     }
@@ -1092,6 +1185,7 @@ mod tests {
             hev_bin: Some("/evil".into()),
             keep_direct: vec![],
             wg: None,
+            ike: None,
         }
     }
 
@@ -1112,7 +1206,7 @@ mod tests {
     #[test]
     fn every_ruleset_is_generated_for_ci() {
         for chain in [false, true] {
-            let all = print_all_rulesets(chain, false);
+            let all = print_all_rulesets(chain, false, false);
             assert_eq!(all.len(), 5);
             assert!(all.iter().all(|(_, r)| r.contains("table ")));
         }
@@ -1397,7 +1491,7 @@ mod tests {
     #[test]
     fn every_ruleset_is_also_generated_for_sepehrwg0() {
         for chain in [false, true] {
-            let all = print_all_rulesets(chain, true);
+            let all = print_all_rulesets(chain, true, false);
             let main = &all.iter().find(|(n, _)| *n == "main").unwrap().1;
             assert!(main.contains("oifname != \"sepehrwg0\""));
             let ks = &all.iter().find(|(n, _)| *n == "killswitch").unwrap().1;
@@ -1405,5 +1499,243 @@ mod tests {
                 ks.contains("oifname \"sepehrwg0\" accept") && ks.contains("meta mark 0xff accept")
             );
         }
+    }
+
+    // ----------------------------------------------------------- v0.5.0 --
+
+    fn ws_params(dns: &str, bypass: &[&str]) -> UpParams {
+        let mut p = params();
+        p.tun_name = "sepehrwg0".into();
+        p.chain = false;
+        p.bypass_cidrs = bypass.iter().map(|s| s.to_string()).collect();
+        let mut w = wg_params();
+        w.dns = dns.into();
+        p.wg = Some(w);
+        p
+    }
+
+    /// REGRESSION (v0.4.3): Windscribe's resolver is inside 10.0.0.0/8, which is a bypass range, so the
+    /// DNS packets were marked 0xfe, routed outside `sepehrwg0` and rejected by the DNS guard — the
+    /// connection test timed out. The tunnel's resolver must NEVER be part of the bypass set.
+    #[test]
+    fn tunnel_dns_in_10_0_0_0_8_is_never_bypassed() {
+        for dns in ["10.255.255.1", "10.255.255.3", "10.255.255.2"] {
+            let p = ws_params(dns, &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]);
+            let set = CidrSet::parse(&bypass_elements(&p).join("\n"));
+            let d: Ipv4Addr = dns.parse().unwrap();
+            assert!(!set.contains(d), "{dns} must not be in the bypass set");
+            assert!(
+                !set.contains("10.255.255.77".parse().unwrap()),
+                "Windscribe's internal range stays in the tunnel"
+            );
+            // the rest of 10/8 and the other LAN ranges are still direct
+            assert!(set.contains("10.1.2.3".parse().unwrap()));
+            assert!(set.contains("10.254.0.1".parse().unwrap()));
+            assert!(set.contains("192.168.1.1".parse().unwrap()));
+            // the generated ruleset says the same
+            let rt = nft_route(&p, None);
+            assert!(rt.contains("ip daddr { 10.255.255.0/24 } accept"), "{rt}");
+            assert!(!rt.contains("10.0.0.0/8"), "{rt}");
+        }
+    }
+
+    #[test]
+    fn tunnel_dns_is_also_routed_into_the_tunnel_by_an_ip_rule() {
+        let p = ws_params("10.255.255.3", &["10.0.0.0/8"]);
+        let up = route_batch(&p, true);
+        let down = route_batch(&p, false);
+        assert!(
+            up.contains("rule add priority 85 to 10.255.255.0/24 lookup 7777"),
+            "{up}"
+        );
+        assert_eq!(up.lines().count(), down.lines().count());
+        assert!(down.lines().all(|l| l.starts_with("rule del")));
+        // a custom resolver outside the Windscribe range is protected too
+        let p = ws_params("9.9.9.9", &["9.0.0.0/8"]);
+        let set = CidrSet::parse(&bypass_elements(&p).join("\n"));
+        assert!(!set.contains("9.9.9.9".parse().unwrap()));
+        assert!(route_batch(&p, true).contains("to 9.9.9.9/32 lookup 7777"));
+    }
+
+    #[test]
+    fn the_dns_guard_never_blocks_the_tunnel_resolver_and_hev_mode_is_unchanged() {
+        let p = ws_params("10.255.255.1", &["10.0.0.0/8"]);
+        let main = nft_main(&p);
+        // bypass-marked DNS would be rejected by this very rule; the resolver now leaves via the tunnel
+        assert!(main.contains("oifname != \"sepehrwg0\" udp dport 53 reject"));
+        assert!(
+            CidrSet::parse(&bypass_elements(&p).join("\n")).contains("10.9.9.9".parse().unwrap())
+        );
+        // hev mode keeps its old behaviour: no per-resolver ip rule, no accept rule
+        let h = params();
+        assert!(!route_batch(&h, true).contains(" to "));
+        assert!(!nft_route(&h, None).contains("ip daddr {"));
+    }
+
+    #[test]
+    fn keep_direct_survives_the_resolver_carve_out() {
+        let mut p = ws_params("10.255.255.1", &["10.0.0.0/8"]);
+        p.keep_direct = vec!["185.9.9.9/32".into()];
+        let set = CidrSet::parse(&bypass_elements(&p).join("\n"));
+        assert!(set.contains("185.9.9.9".parse().unwrap()));
+        assert!(!set.contains("10.255.255.1".parse().unwrap()));
+    }
+
+    fn ike_params() -> IkeParams {
+        IkeParams {
+            server: "185.1.2.3".into(),
+            remote_id: "us-east-001.whiskergalaxy.com".into(),
+            username: "wsuser123".into(),
+            password: "S3cretPass-word".into(),
+            dns: "10.255.255.1".into(),
+        }
+    }
+
+    fn up_ike_params() -> UpParams {
+        let mut p = params();
+        p.tun_name = "sepehrike0".into();
+        p.chain = false;
+        p.bypass_cidrs = vec!["10.0.0.0/8".into(), "192.168.0.0/16".into()];
+        p.ike = Some(ike_params());
+        p
+    }
+
+    #[test]
+    fn swanctl_conf_is_route_based_eap_with_the_node_identity() {
+        let c = ike::conf(&ike_params(), &["/run/sepehr/ca/0.pem".into()]);
+        assert!(c.contains("remote_addrs = 185.1.2.3"));
+        assert!(c.contains("auth = eap-mschapv2"));
+        assert!(c.contains("eap_id = \"wsuser123\""));
+        assert!(c.contains("auth = pubkey") && c.contains("id = us-east-001.whiskergalaxy.com"));
+        assert!(
+            c.contains("vips = 0.0.0.0")
+                && c.contains("local_ts = dynamic")
+                && c.contains("remote_ts = 0.0.0.0/0")
+        );
+        assert!(c.contains("if_id_in = 1513") && c.contains("if_id_out = 1513"));
+        assert!(c.contains("sepehr0 { cacert = /run/sepehr/ca/0.pem }"));
+        assert!(c.contains("secret = \"S3cretPass-word\""));
+        assert!(
+            c.contains("start_action = none"),
+            "the helper initiates, charon never auto-starts it"
+        );
+    }
+
+    #[test]
+    fn ike_validation_rejects_injection_and_bad_values() {
+        let ok = ike_params();
+        assert!(ike::validate_ike(&ok).is_ok());
+        for bad in [
+            IkeParams {
+                server: "example.com".into(),
+                ..ok.clone()
+            },
+            IkeParams {
+                server: "127.0.0.1".into(),
+                ..ok.clone()
+            },
+            IkeParams {
+                remote_id: "a b".into(),
+                ..ok.clone()
+            },
+            IkeParams {
+                remote_id: "x\nconnections".into(),
+                ..ok.clone()
+            },
+            IkeParams {
+                username: "u\"; }".into(),
+                ..ok.clone()
+            },
+            IkeParams {
+                password: "pa ss".into(),
+                ..ok.clone()
+            },
+            IkeParams {
+                password: "p#ss".into(),
+                ..ok.clone()
+            },
+            IkeParams {
+                password: String::new(),
+                ..ok.clone()
+            },
+            IkeParams {
+                dns: "dns.example".into(),
+                ..ok.clone()
+            },
+        ] {
+            assert!(ike::validate_ike(&bad).is_err(), "{bad:?}");
+        }
+        let mut p = up_ike_params();
+        p.wg = Some(wg_params());
+        assert!(
+            validate(&p).is_err(),
+            "WireGuard + IKEv2 together are refused"
+        );
+    }
+
+    #[test]
+    fn ike_routing_keeps_the_node_outside_the_tunnel_and_the_resolver_inside() {
+        let p = up_ike_params();
+        let (_, dns) = validate(&p).unwrap();
+        assert_eq!(dns.to_string(), "10.255.255.1");
+        let up = route_batch(&p, true);
+        assert!(
+            up.contains("rule add priority 80 to 185.1.2.3/32 lookup main"),
+            "{up}"
+        );
+        assert!(
+            up.contains("rule add priority 85 to 10.255.255.0/24 lookup 7777"),
+            "{up}"
+        );
+        assert!(route_batch(&p, false).contains("rule del priority 80 to 185.1.2.3/32 lookup main"));
+        let ks = nft_killswitch(&p);
+        assert!(
+            ks.contains("ip daddr 185.1.2.3 accept"),
+            "IKE/ESP must pass the kill switch: {ks}"
+        );
+        assert!(ks.contains("oifname \"sepehrike0\" accept"));
+        let rt = nft_route(&p, None);
+        assert!(rt.contains("ip daddr { 10.255.255.0/24 } accept"));
+        let set = CidrSet::parse(&bypass_elements(&p).join("\n"));
+        assert!(!set.contains("10.255.255.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn vip_and_state_are_read_from_swanctl_list_sas() {
+        let out = "sepehr-ike: #1, ESTABLISHED, IKEv2, 0a1b2c3d4e5f6071_i* 1122334455667788_r\n  local  'wsuser123' @ 192.168.1.20[4500] [10.99.0.7]\n  remote 'us-east-001.whiskergalaxy.com' @ 185.1.2.3[4500]\n  AES_GCM_16-256/PRF_HMAC_SHA2_256/ECP_384\n";
+        assert!(ike::parse_established(out));
+        assert_eq!(ike::parse_vip(out), Some("10.99.0.7".parse().unwrap()));
+        assert!(!ike::parse_established("sepehr-ike: #1, CONNECTING, IKEv2"));
+        assert_eq!(ike::parse_vip("  local 'x' @ 192.168.1.20[4500]\n"), None);
+    }
+
+    #[test]
+    fn the_ca_bundle_is_split_and_errors_hide_credentials() {
+        let b = "# comment\n-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nBBB\n-----END CERTIFICATE-----\n";
+        let v = ike::split_pem(b);
+        assert_eq!(v.len(), 2);
+        assert!(v[0].contains("AAA") && !v[0].contains("BBB"));
+        let k = ike_params();
+        let e = ike::redact("auth failed for wsuser123 with S3cretPass-word", &k);
+        assert!(
+            !e.contains("S3cretPass-word") && !e.contains("wsuser123"),
+            "{e}"
+        );
+        let dbg = format!("{k:?}");
+        assert!(!dbg.contains("S3cretPass-word") && !dbg.contains("wsuser123"));
+    }
+
+    #[test]
+    fn every_ike_ruleset_is_generated() {
+        let p = up_ike_params();
+        for text in [
+            nft_route(&p, Some(990)),
+            nft_main(&p),
+            nft_main_replace(&p),
+            nft_killswitch(&p),
+        ] {
+            assert!(!text.is_empty());
+        }
+        assert!(ike::is_ike_name("sepehrike0") && !ike::is_ike_name("sepehrwg0"));
     }
 }

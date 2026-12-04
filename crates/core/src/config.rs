@@ -102,6 +102,10 @@ pub struct Settings {
     pub windscribe_favorites: Vec<i64>,
     /// Resolver inside the Windscribe tunnel; empty = Windscribe's own (10.255.255.1).
     pub windscribe_dns: String,
+    /// Windscribe protocol: `auto` (probe the network, then pick), `wireguard` or `ikev2` (v0.5.0).
+    pub windscribe_protocol: String,
+    /// Switch to the next saved Windscribe account when the data of this one runs out (v0.5.0).
+    pub windscribe_auto_switch: bool,
 }
 
 impl Default for Settings {
@@ -134,6 +138,8 @@ impl Default for Settings {
             windscribe_port: 443,
             windscribe_favorites: vec![],
             windscribe_dns: String::new(),
+            windscribe_protocol: "auto".into(),
+            windscribe_auto_switch: true,
         }
     }
 }
@@ -179,6 +185,9 @@ impl Settings {
         }
         if self.windscribe_dns.parse::<std::net::Ipv4Addr>().is_err() {
             self.windscribe_dns.clear();
+        }
+        if !["auto", "wireguard", "ikev2"].contains(&self.windscribe_protocol.as_str()) {
+            self.windscribe_protocol = "auto".into();
         }
         let mut seen_dc = std::collections::HashSet::new();
         self.windscribe_favorites

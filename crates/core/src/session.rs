@@ -107,6 +107,8 @@ pub struct Status {
     pub ws_port: u16,
     /// Windscribe node host name.
     pub ws_location: String,
+    /// Windscribe protocol in use: `"wireguard"` or `"ikev2"`; empty when not used (v0.5.0).
+    pub ws_proto: String,
 }
 
 pub struct Session {
@@ -400,6 +402,23 @@ fn notice(tx: &watch::Sender<Status>, msg: String) {
     });
 }
 
+/// Is the active Windscribe account out of data while another saved account still has some?
+/// One API request; any failure answers `false` (never reconnect on a guess).
+async fn wsaccounts_need_switch() -> bool {
+    let api = crate::windscribe::Api::default();
+    let v = crate::wsaccounts::Vault::load();
+    if v.accounts.len() < 2 {
+        return false;
+    }
+    match tokio::time::timeout(Duration::from_secs(15), api.status()).await {
+        Ok(Ok(st)) => {
+            let id = crate::wsaccounts::id_for(&st.auth_hash);
+            st.info.exhausted() && crate::wsaccounts::Vault::load().next_usable(&id).is_some()
+        }
+        _ => false,
+    }
+}
+
 /// Pure decision used by the TUN health check (unit-tested).
 pub fn tun_health_verdict(data: Option<&serde_json::Value>) -> Result<(), &'static str> {
     let d = data.ok_or("sepehr-helper sent no status")?;
@@ -582,12 +601,21 @@ fn publish_ws(tx: &watch::Sender<Status>, ws: Option<&WsLive>) {
     publish(tx, |s| match ws {
         Some(w) => {
             s.stage2 = true;
-            s.ws_engine = if w.kernel { "kernel" } else { "userspace" }.into();
+            s.ws_engine = if w.ike {
+                "ikev2"
+            } else if w.kernel {
+                "kernel"
+            } else {
+                "userspace"
+            }
+            .into();
+            s.ws_proto = w.protocol().into();
             s.ws_port = w.port;
             s.ws_location = w.location.clone();
         }
         None => {
             s.ws_engine.clear();
+            s.ws_proto.clear();
             s.ws_port = 0;
             s.ws_location.clear();
         }
@@ -641,6 +669,8 @@ async fn hot_add_windscribe(
                         user: None,
                         port,
                         location: cfg.host.clone(),
+                        ike: false,
+                        notice: None,
                     };
                     settings.mode = Mode::AetherWindscribe;
                     publish_ws(tx, Some(&ws));
@@ -723,6 +753,8 @@ async fn hot_add_windscribe(
         user: Some(user),
         port,
         location: cfg.host.clone(),
+        ike: false,
+        notice: None,
     };
     settings.mode = Mode::AetherWindscribe;
     publish_ws(tx, Some(&ws));
@@ -924,6 +956,14 @@ async fn monitor(
                         }
                     }
                 }
+                // several accounts: when the active one runs out of data, reconnect on the next one
+                if live.ws.is_some()
+                    && settings.windscribe_auto_switch
+                    && n % 300 == 150
+                    && wsaccounts_need_switch().await
+                {
+                    return Exit::Reconnect("the Windscribe account ran out of data: switching account".into());
+                }
                 // TUN: hev-socks5-tunnel or the helper lease died -> do not claim "connected"
                 if live.tun && n.is_multiple_of(3) {
                     if let Some(h) = live.helper.as_mut() {
@@ -1109,6 +1149,9 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
                     egress_addr = ([127, 0, 0, 1], 1).into(); // Kernel WireGuard: no proxy at all
                 }
                 publish_ws(tx, Some(&w));
+                if let Some(n) = w.notice.clone() {
+                    notice(tx, n);
+                }
                 ws = Some(w);
             }
             Err(e) => {
@@ -1383,6 +1426,7 @@ async fn finish_establish(
             hev_bin: paths::find_binary("hev-socks5-tunnel").map(|p| p.display().to_string()),
             keep_direct: plan.keep_direct.clone(),
             wg: None,
+            ike: None,
         };
         if !kernel {
             let h = helper

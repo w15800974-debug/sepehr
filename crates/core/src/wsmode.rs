@@ -16,7 +16,8 @@ use crate::ipc::{self, Request, UpParams, WgParams};
 use crate::routes::RouteIndex;
 use crate::wgstack::WgUser;
 use crate::wgudp::{Relay, Upstream};
-use crate::windscribe::{Api, Route, WgConfig};
+use crate::windscribe::{Api, IkeConfig, Route, WgConfig};
+use crate::wsproto::{self, Decision, Protocol};
 use crate::{log, FWMARK};
 use anyhow::{anyhow, bail, Result};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -25,6 +26,10 @@ use std::time::{Duration, Instant};
 const TAG: &str = "windscribe";
 /// Interface name of the Kernel WireGuard device.
 pub const WG_IFACE: &str = "sepehrwg0";
+/// Interface name of the IKEv2 (XFRM) device.
+pub const IKE_IFACE: &str = "sepehrike0";
+/// Inner MTU of the IKEv2 tunnel (ESP + UDP encapsulation overhead).
+pub const MTU_IKE: u32 = 1400;
 /// Inner MTU when WireGuard travels directly / inside Aether's UDP carrier.
 pub const MTU_DIRECT: u32 = 1420;
 pub const MTU_VIA_AETHER: u32 = 1280;
@@ -46,9 +51,23 @@ pub struct WsLive {
     pub user: Option<WgUser>,
     pub port: u16,
     pub location: String,
+    /// `true`: IKEv2 (strongSwan, `sepehrike0`) carries the traffic; `kernel` is `true` too (the
+    /// system route is the tunnel, no proxy involved).
+    pub ike: bool,
+    /// One-shot message for the UI: why the protocol or the account differs from the request.
+    pub notice: Option<String>,
 }
 
 impl WsLive {
+    /// The protocol name shown in the UI.
+    pub fn protocol(&self) -> &'static str {
+        if self.ike {
+            "ikev2"
+        } else {
+            "wireguard"
+        }
+    }
+
     pub fn stop(&mut self) {
         if let Some(u) = self.user.take() {
             u.stop();
@@ -73,10 +92,14 @@ pub fn mtu_for(via_aether: bool) -> u32 {
     }
 }
 
-/// The resolver inside the tunnel: the user's choice or Windscribe's own.
-pub fn dns_for(settings: &Settings) -> String {
+/// The resolver inside the tunnel: the user's choice, else the one the Windscribe API gave for this
+/// server (`cfg.dns`, e.g. `10.255.255.3`), else Windscribe's well-known `10.255.255.1`.
+/// (v0.5.0: 0.4.3 ignored `cfg.dns` and always used the constant.)
+pub fn dns_for(settings: &Settings, api_dns: &str) -> String {
     if settings.windscribe_dns.parse::<Ipv4Addr>().is_ok() {
         settings.windscribe_dns.clone()
+    } else if api_dns.trim().parse::<Ipv4Addr>().is_ok() {
+        api_dns.trim().to_string()
     } else {
         WS_DNS.to_string()
     }
@@ -155,8 +178,34 @@ pub fn kernel_params(
             peer_public_key: cfg.peer_public_key.clone(),
             endpoint: endpoint.to_string(),
             address: cfg.address.clone(),
-            dns: dns_for(settings),
+            dns: dns_for(settings, &cfg.dns),
             keepalive: 25,
+        }),
+        ike: None,
+    }
+}
+
+/// Parameters for the helper's IKEv2 backend (`sepehrike0`). Windscribe alone, TUN only.
+pub fn ike_params(settings: &Settings, cfg: &IkeConfig) -> UpParams {
+    UpParams {
+        relay_socks: String::new(),
+        mark: FWMARK,
+        mtu: MTU_IKE,
+        tun_name: IKE_IFACE.into(),
+        dns_virtual: crate::tunshim::VIRTUAL_DNS.to_string(),
+        chain: false,
+        kill_switch: settings.kill_switch,
+        bypass_cidrs: bypass_list(settings),
+        bypass_uids: settings.split_bypass_uids.clone(),
+        hev_bin: None,
+        keep_direct: vec![],
+        wg: None,
+        ike: Some(ipc::IkeParams {
+            server: cfg.server.to_string(),
+            remote_id: cfg.remote_id.clone(),
+            username: cfg.username.clone(),
+            password: cfg.password.clone(),
+            dns: dns_for(settings, &cfg.dns),
         }),
     }
 }
@@ -164,18 +213,90 @@ pub fn kernel_params(
 /// Windscribe credentials/parameters for the chosen location. When Aether is up it is
 /// the fallback route to the (possibly filtered) API.
 pub async fn fetch_config(settings: &Settings, aether: Option<SocketAddr>) -> Result<WgConfig> {
-    let api = Api {
+    let loc = settings.windscribe_location;
+    let cfg = with_account_failover(
+        settings,
+        aether,
+        |api| async move { api.wg_config(loc).await },
+    )
+    .await?;
+    Ok(cfg.with_port(ports(settings)[0]))
+}
+
+/// IKEv2 credentials + node for the chosen location (same account failover as WireGuard).
+pub async fn fetch_ike_config(
+    settings: &Settings,
+    aether: Option<SocketAddr>,
+) -> Result<IkeConfig> {
+    let loc = settings.windscribe_location;
+    with_account_failover(
+        settings,
+        aether,
+        |api| async move { api.ike_config(loc).await },
+    )
+    .await
+}
+
+fn api_for(aether: Option<SocketAddr>) -> Api {
+    Api {
         route: Route::Auto,
         aether: aether.unwrap_or_else(|| ([127, 0, 0, 1], crate::STAGE1_PORT).into()),
         ..Api::default()
-    };
-    let cfg = api.wg_config(settings.windscribe_location).await?;
-    Ok(cfg.with_port(ports(settings)[0]))
+    }
+}
+
+/// Run `f` with the active account; if that account is out of data (or its session is gone) and
+/// auto-switch is on, move to the next account that has data and try again (v0.5.0).
+pub async fn with_account_failover<T, F, Fut>(
+    settings: &Settings,
+    aether: Option<SocketAddr>,
+    f: F,
+) -> Result<T>
+where
+    F: Fn(Api) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    use crate::windscribe::WsError;
+    let api = api_for(aether);
+    let multi = crate::wsaccounts::Vault::load().accounts.len() > 1;
+    if settings.windscribe_auto_switch && multi {
+        // fresh usage numbers for the active account (a stale cache would hide an empty quota)
+        let _ = api.status().await;
+    }
+    let mut switched = 0usize;
+    loop {
+        match f(api.clone()).await {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let gone =
+                    matches!(e.downcast_ref::<WsError>(), Some(WsError::NotLoggedIn)) && multi;
+                if !(settings.windscribe_auto_switch
+                    && (crate::wsaccounts::is_account_limit(&e) || gone)
+                    && switched < crate::wsaccounts::MAX_ACCOUNTS)
+                {
+                    return Err(e);
+                }
+                switched += 1;
+                log::warn(
+                    TAG,
+                    &format!("account cannot connect ({e:#}); trying the next one"),
+                );
+                match crate::wsaccounts::switch_to_next(&api).await {
+                    Ok(name) => {
+                        crate::wsaccounts::note_switch(&name);
+                        log::info(TAG, &format!("switched to the Windscribe account {name}"));
+                    }
+                    Err(why) => return Err(anyhow!("{e:#} ({why})")),
+                }
+            }
+        }
+    }
 }
 
 /// Read the interface byte counters of `sepehrwg0` (rx = downloaded, tx = uploaded).
 pub fn iface_bytes() -> Option<(u64, u64)> {
-    iface_bytes_of(std::path::Path::new("/sys/class/net"), WG_IFACE)
+    let root = std::path::Path::new("/sys/class/net");
+    iface_bytes_of(root, WG_IFACE).or_else(|| iface_bytes_of(root, IKE_IFACE))
 }
 
 pub fn iface_bytes_of(root: &std::path::Path, name: &str) -> Option<(u64, u64)> {
@@ -244,7 +365,7 @@ pub async fn start_userspace(
     aether: Option<SocketAddr>,
 ) -> Result<(WgUser, Option<Relay>, u16)> {
     let via = aether.is_some();
-    let dns: Ipv4Addr = dns_for(settings)
+    let dns: Ipv4Addr = dns_for(settings, &cfg.dns)
         .parse()
         .unwrap_or(Ipv4Addr::new(10, 255, 255, 1));
     let mtu = mtu_for(via) as usize;
@@ -369,14 +490,14 @@ pub async fn start_kernel(
     }
 }
 
-/// Everything `session::establish` needs from the Windscribe stage.
-pub async fn connect(
+/// The WireGuard path: Kernel WireGuard in TUN mode, the userspace engine otherwise or as fallback.
+async fn connect_wg(
     settings: &Settings,
+    cfg: WgConfig,
     aether: Option<SocketAddr>,
     helper: Option<&mut ipc::Client>,
     tun: bool,
 ) -> Result<WsLive> {
-    let cfg = fetch_config(settings, aether).await?;
     let location = cfg.host.clone();
     if tun {
         if let Some(h) = helper {
@@ -396,6 +517,8 @@ pub async fn connect(
                             user: None,
                             port,
                             location,
+                            ike: false,
+                            notice: None,
                         })
                     }
                     Err(e) if kernel_unavailable(&format!("{e:#}")) => {
@@ -430,7 +553,168 @@ pub async fn connect(
         user: Some(user),
         port,
         location,
+        ike: false,
+        notice: None,
     })
+}
+
+/// Bring `sepehrike0` up through the helper (strongSwan). On failure the interface is removed.
+pub async fn start_ike(
+    helper: &mut ipc::Client,
+    settings: &Settings,
+    cfg: &IkeConfig,
+) -> Result<()> {
+    helper
+        .call(&Request::Up(ike_params(settings, cfg)))
+        .await
+        .map(|_| ())
+        .map_err(|e| anyhow!("{e}"))
+}
+
+/// Everything the IKEv2 stage has to offer to the session: no WireGuard keys, so `cfg` only
+/// carries the node (for the status line and the tunnel DNS).
+fn ike_live(cfg: &IkeConfig) -> WsLive {
+    WsLive {
+        cfg: WgConfig {
+            private_key: String::new(),
+            preshared_key: String::new(),
+            peer_public_key: String::new(),
+            address: String::new(),
+            dns: cfg.dns.clone(),
+            endpoint_ip: cfg.server,
+            port: wsproto::IKE_PORT,
+            allowed_ips: "0.0.0.0/0".into(),
+            host: cfg.remote_id.clone(),
+        },
+        kernel: true,
+        relay: None,
+        user: None,
+        port: wsproto::IKE_PORT,
+        location: cfg.remote_id.clone(),
+        ike: true,
+        notice: None,
+    }
+}
+
+/// The protocols to try, in order, from the user's choice and (Auto) the probes.
+pub fn attempt_order(first: Protocol, ike_possible: bool) -> Vec<Protocol> {
+    match (first, ike_possible) {
+        (Protocol::Ikev2, true) => vec![Protocol::Ikev2, Protocol::WireGuard],
+        (Protocol::Ikev2, false) | (Protocol::WireGuard, _) | (Protocol::Auto, _) => {
+            vec![Protocol::WireGuard]
+        }
+    }
+}
+
+/// Everything `session::establish` needs from the Windscribe stage: choose WireGuard or IKEv2
+/// (see [`wsproto`]), connect, and fall back to the other one if the first fails.
+pub async fn connect(
+    settings: &Settings,
+    aether: Option<SocketAddr>,
+    helper: Option<&mut ipc::Client>,
+    tun: bool,
+) -> Result<WsLive> {
+    let mut helper = helper;
+    let pref = Protocol::parse(&settings.windscribe_protocol);
+    let ctx = wsproto::Context {
+        tun: tun && helper.is_some(),
+        use_aether: aether.is_some(),
+        strongswan: wsproto::strongswan_installed(),
+    };
+    let resolved = wsproto::resolve(pref, &ctx);
+    let mut notice = resolved.notice.clone();
+    if let Some(n) = &notice {
+        log::warn(TAG, n);
+    }
+    let wg_cfg = fetch_config(settings, aether).await?;
+    let mut first = match resolved.decision {
+        Decision::Ikev2 => Protocol::Ikev2,
+        _ => Protocol::WireGuard,
+    };
+    let mut ike_cfg: Option<IkeConfig> = None;
+    if resolved.decision != Decision::WireGuard {
+        match fetch_ike_config(settings, aether).await {
+            Ok(c) => ike_cfg = Some(c),
+            Err(e) => {
+                log::warn(
+                    TAG,
+                    &format!("IKEv2 is not possible for this server: {e:#}"),
+                );
+                first = Protocol::WireGuard;
+                if pref == Protocol::Ikev2 {
+                    notice = Some(format!(
+                        "IKEv2 could not be prepared ({e:#}): using WireGuard"
+                    ));
+                }
+            }
+        }
+    }
+    if resolved.decision == Decision::Probe {
+        if let Some(ike) = &ike_cfg {
+            // Auto: which protocol gets through on this network, and how fast?
+            let dns: Ipv4Addr = dns_for(settings, &wg_cfg.dns)
+                .parse()
+                .unwrap_or(Ipv4Addr::new(10, 255, 255, 1));
+            let (wg_ms, ike_ms) = tokio::join!(
+                wsproto::probe_wireguard(&wg_cfg, wg_cfg.port, dns, Duration::from_secs(4)),
+                wsproto::probe_ike(ike.server, Duration::from_millis(2500))
+            );
+            first = wsproto::pick(wg_ms, ike_ms);
+            log::info(
+                TAG,
+                &format!(
+                    "Auto: WireGuard {} · IKEv2 {} → {}",
+                    wg_ms
+                        .map(|m| format!("{m} ms"))
+                        .unwrap_or_else(|| "no answer".into()),
+                    ike_ms
+                        .map(|m| format!("{m} ms"))
+                        .unwrap_or_else(|| "no answer".into()),
+                    first.id()
+                ),
+            );
+        } else {
+            first = Protocol::WireGuard;
+        }
+    }
+    let mut order = attempt_order(first, ike_cfg.is_some());
+    if first == Protocol::WireGuard && resolved.decision == Decision::Probe && ike_cfg.is_some() {
+        order.push(Protocol::Ikev2); // Auto: IKEv2 is the second chance if WireGuard fails
+    }
+    if first == Protocol::Ikev2 && !order.contains(&Protocol::WireGuard) {
+        order.push(Protocol::WireGuard);
+    }
+    let mut last_err = anyhow!("no protocol could be tried");
+    for (i, proto) in order.iter().enumerate() {
+        let attempt = match proto {
+            Protocol::Ikev2 => {
+                let (Some(h), Some(ike)) = (helper.as_deref_mut(), ike_cfg.as_ref()) else {
+                    continue;
+                };
+                start_ike(h, settings, ike).await.map(|_| ike_live(ike))
+            }
+            _ => connect_wg(settings, wg_cfg.clone(), aether, helper.as_deref_mut(), tun).await,
+        };
+        match attempt {
+            Ok(mut live) => {
+                if i > 0 {
+                    notice = Some(format!(
+                        "{} failed ({}): connected with {}",
+                        order[0].id(),
+                        format!("{last_err:#}").lines().next().unwrap_or(""),
+                        proto.id()
+                    ));
+                }
+                live.notice = notice.or(crate::wsaccounts::take_switch_notice());
+                return Ok(live);
+            }
+            Err(e) => {
+                log::warn(TAG, &format!("{} failed: {e:#}", proto.id()));
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 #[cfg(test)]
@@ -501,7 +785,18 @@ mod tests {
     fn mtu_and_dns_choices() {
         assert_eq!(mtu_for(false), 1420);
         assert_eq!(mtu_for(true), 1280);
-        assert_eq!(dns_for(&Settings::default()), WS_DNS);
+        assert_eq!(dns_for(&Settings::default(), ""), WS_DNS);
+        // v0.5.0: the server's own resolver wins over the constant, the user's choice over both
+        assert_eq!(
+            dns_for(&Settings::default(), "10.255.255.3"),
+            "10.255.255.3"
+        );
+        assert_eq!(dns_for(&Settings::default(), "not an ip"), WS_DNS);
+        let s = Settings {
+            windscribe_dns: "9.9.9.9".into(),
+            ..Default::default()
+        };
+        assert_eq!(dns_for(&s, "10.255.255.3"), "9.9.9.9");
     }
 
     #[test]
@@ -580,5 +875,81 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(e.contains("did not answer on any WireGuard port"), "{e}");
+    }
+
+    #[test]
+    fn the_tunnel_resolver_comes_from_the_server_answer_and_cannot_be_a_bypassed_lan_address() {
+        // REGRESSION (v0.4.3): the API's resolver (10.255.255.3 here) was ignored for the constant 10.255.255.1
+        let mut c = cfg();
+        c.dns = "10.255.255.3".into();
+        let p = kernel_params(&Settings::default(), &c, c.endpoint(), false);
+        assert_eq!(p.wg.as_ref().unwrap().dns, "10.255.255.3");
+        // 10.0.0.0/8 is a bypass range, so the helper has to carve the resolver out of it; the core
+        // always hands over both the range and the resolver
+        assert!(p.bypass_cidrs.contains(&"10.0.0.0/8".to_string()));
+    }
+
+    #[test]
+    fn ike_parameters_carry_the_node_credentials_dns_and_no_wireguard() {
+        let ike = IkeConfig {
+            server: Ipv4Addr::new(185, 1, 2, 3),
+            remote_id: "us-east-001.example.com".into(),
+            username: "user".into(),
+            password: "pass".into(),
+            dns: "10.255.255.2".into(),
+        };
+        let s = Settings {
+            kill_switch: true,
+            ..Default::default()
+        }
+        .sanitize();
+        let p = ike_params(&s, &ike);
+        assert_eq!(p.tun_name, "sepehrike0");
+        assert_eq!(p.mtu, MTU_IKE);
+        assert!(p.wg.is_none() && p.kill_switch && !p.chain);
+        let k = p.ike.as_ref().unwrap();
+        assert_eq!(
+            (k.server.as_str(), k.remote_id.as_str(), k.dns.as_str()),
+            ("185.1.2.3", "us-east-001.example.com", "10.255.255.2")
+        );
+        assert!(
+            p.bypass_cidrs.iter().any(|c| c == "192.168.0.0/16"),
+            "LAN / Iran split stays"
+        );
+        let dbg = format!("{p:?}");
+        assert!(
+            !dbg.contains("pass\"") && !dbg.contains("\"user\""),
+            "{dbg}"
+        );
+        let live = ike_live(&ike);
+        assert!(live.ike && live.kernel && live.protocol() == "ikev2" && live.egress().is_none());
+        assert_eq!(live.cfg.endpoint_ip, ike.server);
+    }
+
+    #[test]
+    fn protocol_attempt_order_falls_back_to_wireguard() {
+        assert_eq!(
+            attempt_order(Protocol::Ikev2, true),
+            vec![Protocol::Ikev2, Protocol::WireGuard]
+        );
+        assert_eq!(
+            attempt_order(Protocol::Ikev2, false),
+            vec![Protocol::WireGuard]
+        );
+        assert_eq!(
+            attempt_order(Protocol::WireGuard, true),
+            vec![Protocol::WireGuard]
+        );
+    }
+
+    #[test]
+    fn interface_counters_are_read_for_ikev2_too() {
+        let dir = std::env::temp_dir().join(format!("sepehr-ikestat-{}", std::process::id()));
+        let st = dir.join(IKE_IFACE).join("statistics");
+        std::fs::create_dir_all(&st).unwrap();
+        std::fs::write(st.join("rx_bytes"), "10\n").unwrap();
+        std::fs::write(st.join("tx_bytes"), "20\n").unwrap();
+        assert_eq!(iface_bytes_of(&dir, IKE_IFACE), Some((10, 20)));
+        std::fs::remove_dir_all(dir).ok();
     }
 }

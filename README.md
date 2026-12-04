@@ -39,16 +39,16 @@
 
 ```bash
 # Debian / Ubuntu (پیشنهادی؛ شامل Polkit برای TUN)
-sudo apt install ./sepehr_0.4.3_amd64.deb
+sudo apt install ./sepehr_0.5.0_amd64.deb
 
 # Fedora
-sudo dnf install ./sepehr-0.4.3-1.x86_64.rpm
+sudo dnf install ./sepehr-0.5.0-1.x86_64.rpm
 
 # tar.gz (با install.sh / uninstall.sh)
-tar xzf sepehr-0.4.3-linux-x86_64.tar.gz && cd sepehr-0.4.3-linux-x86_64 && sudo ./install.sh
+tar xzf sepehr-0.5.0-linux-x86_64.tar.gz && cd sepehr-0.5.0-linux-x86_64 && sudo ./install.sh
 
 # AppImage (فقط GUI؛ نیازمند libwebkit2gtk-4.1 روی سیستم)
-chmod +x Sepehr-0.4.3-x86_64.AppImage && ./Sepehr-0.4.3-x86_64.AppImage
+chmod +x Sepehr-0.5.0-x86_64.AppImage && ./Sepehr-0.5.0-x86_64.AppImage
 ```
 
 بسته‌ها `sepehr-helper.socket` را فعال می‌کنند و کاربر نصب‌کننده را به گروه `sepehr` اضافه می‌کنند (یک بار خارج و وارد شوید).
@@ -131,7 +131,7 @@ node apps/desktop/ui/check.js
 scripts/build-engines.sh       # aether (Rust)، psiphon-tunnel-core (Go)، hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.4.3
+scripts/package.sh v0.5.0
 ```
 
 ---
@@ -170,10 +170,10 @@ Aether + Windscribe you ──► Aether ──► Windscribe (WireGuard) ──
 Download from [Releases](../../releases) and verify with `SHA256SUMS.txt`.
 
 ```bash
-sudo apt install ./sepehr_0.4.3_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
-sudo dnf install ./sepehr-0.4.3-1.x86_64.rpm               # Fedora
-tar xzf sepehr-0.4.3-linux-x86_64.tar.gz && cd sepehr-0.4.3-linux-x86_64 && sudo ./install.sh
-chmod +x Sepehr-0.4.3-x86_64.AppImage && ./Sepehr-0.4.3-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
+sudo apt install ./sepehr_0.5.0_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
+sudo dnf install ./sepehr-0.5.0-1.x86_64.rpm               # Fedora
+tar xzf sepehr-0.5.0-linux-x86_64.tar.gz && cd sepehr-0.5.0-linux-x86_64 && sudo ./install.sh
+chmod +x Sepehr-0.5.0-x86_64.AppImage && ./Sepehr-0.5.0-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
 ```
 
 The packages enable `sepehr-helper.socket` and add the installing user to the group `sepehr` (log in again once).
@@ -241,11 +241,35 @@ node apps/desktop/ui/check.js
 scripts/build-engines.sh       # aether (Rust), psiphon-tunnel-core (Go), hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.4.3
+scripts/package.sh v0.5.0
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) and [CHANGELOG.md](CHANGELOG.md). Licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (published with each release);
 psiphon-tunnel-core is GPL-3.0 and runs as a separate process.
+
+### Windscribe v0.5.0: IKEv2 + Auto, several accounts, hashed accounts
+
+```bash
+sepehr up --mode windscribe --tun --ws-protocol auto|wireguard|ikev2   # auto = probe this network, then pick
+sepehr windscribe accounts | use ID | remove ID          # several accounts; * marks the active one
+sepehr windscribe login-hash                              # hash from $SEPEHR_WS_HASH or a hidden prompt
+sepehr windscribe signup                                  # create a hashed (anonymous) account online (CAPTCHA as text)
+sepehr up --ws-auto-switch off                            # default on: next account with data when one runs out
+```
+
+- **Fix (TUN, Windscribe):** the tunnel's resolver (`10.255.255.x`) lies inside the `10.0.0.0/8` LAN bypass range, so DNS was
+  routed outside `sepehrwg0` and blocked by the DNS-leak guard; the connection test timed out after 20 s. The resolver (and
+  Windscribe's `10.255.255.0/24`) is now carved out of every bypass set and always routed into the tunnel; the server's own resolver
+  (`cfg.dns`) is used unless you set a custom one.
+- **IKEv2** (strongSwan, route-based XFRM interface `sepehrike0`): TUN mode + «ویندسکرایب خالی» only, with Kill Switch, DNS guard, IPv6
+  rejection and the Iran/LAN split like WireGuard. Needs `strongswan-swanctl charon-systemd libcharon-extauth-plugins` (Debian/Ubuntu),
+  `strongswan` (Fedora/Arch). In proxy mode, behind Aether, or without strongSwan the session uses WireGuard and tells you why.
+- **Auto** compares a userspace WireGuard handshake with an `IKE_SA_INIT` round trip on your network and takes the reachable and faster
+  one (WireGuard unless IKEv2 is clearly quicker); either protocol is the fallback of the other.
+- **Accounts:** add, activate, remove, refresh; plan and data used per account; **auto-switch** moves to the next account that has data
+  (at connect time and every few minutes while connected). Stored in `windscribe-accounts.json` (mode `0600`).
+- **Hashed accounts:** log in with the account hash, or create one in the app (generated name + password, Windscribe's CAPTCHA); the
+  hash is shown once for copying. Windscribe may refuse sign-ups on some networks; the message says so.
 
 ### Windscribe (v0.4.0, login fixed in v0.4.1 and v0.4.2, Kernel WireGuard + AppArmor fixed in v0.4.3)
 
@@ -267,6 +291,20 @@ sepehr mode aether-windscribe                # live switch from Aether, Aether s
 - v0.4.2 solves the login wall `Windscribe needs a CAPTCHA`: the GUI (and the CLI) now show Windscribe's CAPTCHA — digits drawn
   as text, or the slider puzzle if the server insists — and send the answer like the official client does. A wrong answer just gives a new one.
 - Free accounts can only use free locations; the GUI shows the plan and the data used (e.g. 2.4 GB / 10 GB).
+
+### فارسی — v0.5.0: IKEv2 و حالت خودکار، چند حساب، حساب هَش‌شده
+
+- **رفع باگ TUN ویندسکرایب:** DNS داخلی تونل (`10.255.255.x`) درون رنج بایپس `10.0.0.0/8` بود و بیرون از `sepehrwg0` مسیریابی و توسط محافظ نشت DNS
+  مسدود می‌شد؛ «آزمایش اتصال» بعد از ۲۰ ثانیه تایم‌اوت می‌داد. حالا DNS تونل (و رنج `10.255.255.0/24`) از همهٔ لیست‌های بایپس کم می‌شود و همیشه
+  داخل تونل می‌رود؛ DNS خود سرور (`cfg.dns`) استفاده می‌شود مگر DNS سفارشی بدهید.
+- **IKEv2** با strongSwan (رابط XFRM به نام `sepehrike0`): فقط در TUN و «ویندسکرایب خالی»، با Kill Switch، محافظ DNS، جلوگیری از نشت IPv6 و تفکیک ایران/LAN.
+  بسته‌های لازم: `strongswan-swanctl charon-systemd libcharon-extauth-plugins` (Debian/Ubuntu) یا `strongswan` (Fedora/Arch). در حالت پروکسی، پشت اتر یا بدون
+  strongSwan از WireGuard استفاده می‌شود و دلیلش با پیام روشن گفته می‌شود.
+- **خودکار (Auto):** هندشیک WireGuard و رفت‌وبرگشت IKE_SA_INIT روی شبکهٔ فعلی سنجیده می‌شود و پروتکلِ در دسترس و سریع‌تر انتخاب می‌شود؛ هرکدام پشتیبان دیگری است.
+- **چند حساب:** افزودن، فعال‌سازی، حذف و بروزرسانی؛ نمایش پلن و حجم هر حساب؛ **سوییچ خودکار** با تمام شدن حجم (هنگام اتصال و هر چند دقیقه در حین اتصال) به حساب بعدیِ دارای حجم می‌رود.
+  فایل `windscribe-accounts.json` با مجوز `0600` ذخیره می‌شود.
+- **حساب هَش‌شده:** ورود با هَش، یا ساخت حساب هَش‌شده داخل برنامه (نام و رمز تصادفی + کپچای ویندسکرایب)؛ هَش فقط یک بار برای کپی نمایش داده می‌شود.
+  اگر ویندسکرایب روی شبکهٔ شما ساخت حساب را محدود کند، پیام شفاف نشان داده می‌شود.
 
 ### فارسی — ویندسکرایب (v0.4.0؛ اصلاح ورود در v0.4.1 و v0.4.2؛ اصلاح Kernel WireGuard با AppArmor در v0.4.3)
 

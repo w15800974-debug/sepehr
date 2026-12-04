@@ -39,7 +39,11 @@ CONNECT OPTIONS:
                                  aether-windscribe Aether, then Windscribe (WireGuard over Aether's UDP)
   --ws-location ID             Windscribe data centre id (see `sepehr windscribe locations`); 0 = auto
   --ws-port N                  Windscribe WireGuard port: 443 (default), 80, 53, 123, 1194, 65142
-  --ws-dns IPV4                resolver inside the Windscribe tunnel (default: Windscribe's own)
+  --ws-dns IPV4                resolver inside the Windscribe tunnel (default: the server's own)
+  --ws-protocol auto|wireguard|ikev2
+                               Windscribe protocol (v0.5.0). auto probes the network and picks;
+                               IKEv2 needs --tun, Windscribe alone and strongSwan (swanctl)
+  --ws-auto-switch on|off      move to the next saved account when the data runs out (default on)
   --region CC                  Psiphon exit country (e.g. DE); omit or 'auto' = automatic
   --tun                        full-system TUN through sepehr-helper (needs install/Polkit)
   --proxy                      system proxy mode, no root                          [default]
@@ -69,6 +73,13 @@ Windscribe account (v0.4.2):
                                (type the digits; $SEPEHR_WS_CAPTCHA answers the first one for scripts)
                                (never a command-line argument); --via-aether sends the
                                login only through the running Aether proxy (filtered networks)
+  sepehr windscribe login-hash   log in with an account hash ($SEPEHR_WS_HASH or prompted, never an argument)
+  sepehr windscribe signup [--via-aether]
+                               create a hashed (anonymous) account online; shows the CAPTCHA as text and
+                               prints the user name, password and hash once
+  sepehr windscribe accounts   saved accounts with plan and data usage (* = active)
+  sepehr windscribe use ID     make a saved account the active one
+  sepehr windscribe remove ID  delete a saved account
   sepehr windscribe status     plan, data used / quota, reset date (refreshes from the API)
   sepehr windscribe locations [QUERY]   countries and cities; PRO = needs a Pro account
   sepehr windscribe logout     ends the session and deletes the local files
@@ -230,6 +241,20 @@ fn parse_connect(args: &[String]) -> Result<(Settings, bool, bool)> {
                 s.windscribe_port = p;
             }
             "--ws-dns" => s.windscribe_dns = val(&mut i, "--ws-dns")?,
+            "--ws-protocol" => {
+                let v = val(&mut i, "--ws-protocol")?.to_lowercase();
+                if !["auto", "wireguard", "ikev2"].contains(&v.as_str()) {
+                    bail!("--ws-protocol must be auto, wireguard or ikev2");
+                }
+                s.windscribe_protocol = v;
+            }
+            "--ws-auto-switch" => {
+                s.windscribe_auto_switch = match val(&mut i, "--ws-auto-switch")?.as_str() {
+                    "on" | "yes" | "true" | "1" => true,
+                    "off" | "no" | "false" | "0" => false,
+                    _ => bail!("--ws-auto-switch takes on or off"),
+                }
+            }
             "--region" => {
                 let r = val(&mut i, "--region")?;
                 if r.eq_ignore_ascii_case("auto") {
@@ -461,8 +486,15 @@ async fn status(json_out: bool) -> Result<i32> {
                 }
                 if st.mode.uses_windscribe() {
                     println!(
-                        "windscribe : {} — WireGuard {} on UDP {}",
-                        st.ws_location, st.ws_engine, st.ws_port
+                        "windscribe : {} — {} ({}) on UDP {}",
+                        st.ws_location,
+                        if st.ws_proto == "ikev2" {
+                            "IKEv2"
+                        } else {
+                            "WireGuard"
+                        },
+                        st.ws_engine,
+                        st.ws_port
                     );
                 }
                 println!("ping/jitter: {:.0} ms / {:.0} ms", st.ping_ms, st.jitter_ms);
@@ -708,13 +740,123 @@ async fn windscribe_cmd(args: &[String]) -> Result<i32> {
             }
             Ok(0)
         }
+        "login-hash" => {
+            let hash = match std::env::var("SEPEHR_WS_HASH") {
+                Ok(h) if !h.is_empty() => h,
+                _ => read_secret("Account hash: ", true)?,
+            };
+            ws_api(flag("--via-aether"))
+                .login_hash(hash.trim())
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            print_ws_status();
+            Ok(0)
+        }
+        "signup" => {
+            let api = ws_api(flag("--via-aether"));
+            let (user, pass) = api.generate_credentials().await;
+            let mut step = api.signup_begin((&user, &pass)).await;
+            let mut captchas = 0;
+            loop {
+                match step {
+                    Ok(ws::SignupStep::Done(_, made)) => {
+                        println!("Hashed account created. Save these now — they are shown once:");
+                        println!("  user     : {}", made.username);
+                        println!("  password : {}", made.password);
+                        println!("  hash     : {}", made.hash);
+                        return Ok(0);
+                    }
+                    Ok(ws::SignupStep::Captcha { ticket, wrong }) => {
+                        captchas += 1;
+                        if captchas > 5 {
+                            bail!("Windscribe: too many CAPTCHA attempts, try again later");
+                        }
+                        let ws::Challenge::Ascii { art } = &ticket.challenge else {
+                            bail!("{}", ws::WsError::Captcha);
+                        };
+                        if wrong {
+                            eprintln!("The CAPTCHA answer was wrong; here is a new one.");
+                        }
+                        eprintln!("\nWindscribe wants a CAPTCHA:\n\n{art}\n");
+                        let answer = read_secret("Type the digits above: ", false)?;
+                        if answer.trim().is_empty() {
+                            bail!("no CAPTCHA answer entered");
+                        }
+                        let sol = ws::Solution {
+                            answer,
+                            ..Default::default()
+                        };
+                        step = api.signup_solve((&user, &pass), &ticket, &sol).await;
+                    }
+                    Err(e) => match ws::signup_refusal(&e) {
+                        Some(why) => bail!("{e} — {why}"),
+                        None => bail!("{e}"),
+                    },
+                }
+            }
+        }
+        "accounts" => {
+            let v = sepehr_core::wsaccounts::public_list();
+            let list = v["accounts"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                println!("no saved Windscribe accounts");
+            }
+            let gb = |b: i64| format!("{:.1} GB", b as f64 / 1_073_741_824.0);
+            for a in list {
+                let usage = if a["unlimited"].as_bool().unwrap_or(false) {
+                    format!(
+                        "{} / unlimited",
+                        gb(a["traffic_used"].as_i64().unwrap_or(0))
+                    )
+                } else {
+                    format!(
+                        "{} / {}",
+                        gb(a["traffic_used"].as_i64().unwrap_or(0)),
+                        gb(a["traffic_max"].as_i64().unwrap_or(0))
+                    )
+                };
+                println!(
+                    "{} {}  {:<20} {:<7} {:<6} {}{}",
+                    if a["active"].as_bool().unwrap_or(false) {
+                        "*"
+                    } else {
+                        " "
+                    },
+                    a["id"].as_str().unwrap_or(""),
+                    a["username"].as_str().unwrap_or(""),
+                    a["kind"].as_str().unwrap_or(""),
+                    a["plan"].as_str().unwrap_or(""),
+                    usage,
+                    if a["invalid"].as_bool().unwrap_or(false) {
+                        "  [session expired]"
+                    } else if a["exhausted"].as_bool().unwrap_or(false) {
+                        "  [no data left]"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Ok(0)
+        }
+        "use" => {
+            let id = rest.first().cloned().unwrap_or_default();
+            let st = sepehr_core::wsaccounts::activate(&id).map_err(|e| anyhow!("{e}"))?;
+            println!("active account: {}", st.username);
+            Ok(0)
+        }
+        "remove" => {
+            let id = rest.first().cloned().unwrap_or_default();
+            sepehr_core::wsaccounts::remove(&id);
+            println!("removed {id}");
+            Ok(0)
+        }
         "logout" => {
             ws_api(false).logout().await;
             println!("logged out; local Windscribe files removed");
             Ok(0)
         }
         _ => {
-            eprintln!("usage: sepehr windscribe login|logout|status|locations");
+            eprintln!("usage: sepehr windscribe login|login-hash|signup|accounts|use|remove|logout|status|locations");
             Ok(2)
         }
     }

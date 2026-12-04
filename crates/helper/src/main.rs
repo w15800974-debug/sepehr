@@ -331,7 +331,8 @@ fn main() -> Result<()> {
             // CI: `sepehr-helper print-nft [--chain] <name>` prints one generated ruleset
             let chain = args.iter().any(|a| a == "--chain");
             let wg = args.iter().any(|a| a == "--wg");
-            for (name, rules) in tun::print_all_rulesets(chain, wg) {
+            let ike = args.iter().any(|a| a == "--ike");
+            for (name, rules) in tun::print_all_rulesets(chain, wg, ike) {
                 if args.last().map(|a| a == name).unwrap_or(false) {
                     print!("{rules}");
                 }
@@ -347,7 +348,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("usage: sepehr-helper serve [--once] [--allow-uid N] | cleanup | print-nft [--chain] [--wg] NAME | version");
+            eprintln!("usage: sepehr-helper serve [--once] [--allow-uid N] | cleanup | print-nft [--chain] [--wg|--ike] NAME | version");
             std::process::exit(2);
         }
     }
