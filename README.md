@@ -39,16 +39,16 @@
 
 ```bash
 # Debian / Ubuntu (پیشنهادی؛ شامل Polkit برای TUN)
-sudo apt install ./sepehr_0.4.0_amd64.deb
+sudo apt install ./sepehr_0.4.1_amd64.deb
 
 # Fedora
-sudo dnf install ./sepehr-0.4.0-1.x86_64.rpm
+sudo dnf install ./sepehr-0.4.1-1.x86_64.rpm
 
 # tar.gz (با install.sh / uninstall.sh)
-tar xzf sepehr-0.4.0-linux-x86_64.tar.gz && cd sepehr-0.4.0-linux-x86_64 && sudo ./install.sh
+tar xzf sepehr-0.4.1-linux-x86_64.tar.gz && cd sepehr-0.4.1-linux-x86_64 && sudo ./install.sh
 
 # AppImage (فقط GUI؛ نیازمند libwebkit2gtk-4.1 روی سیستم)
-chmod +x Sepehr-0.4.0-x86_64.AppImage && ./Sepehr-0.4.0-x86_64.AppImage
+chmod +x Sepehr-0.4.1-x86_64.AppImage && ./Sepehr-0.4.1-x86_64.AppImage
 ```
 
 بسته‌ها `sepehr-helper.socket` را فعال می‌کنند و کاربر نصب‌کننده را به گروه `sepehr` اضافه می‌کنند (یک بار خارج و وارد شوید).
@@ -131,7 +131,7 @@ node apps/desktop/ui/check.js
 scripts/build-engines.sh       # aether (Rust)، psiphon-tunnel-core (Go)، hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.4.0
+scripts/package.sh v0.4.1
 ```
 
 ---
@@ -170,10 +170,10 @@ Aether + Windscribe you ──► Aether ──► Windscribe (WireGuard) ──
 Download from [Releases](../../releases) and verify with `SHA256SUMS.txt`.
 
 ```bash
-sudo apt install ./sepehr_0.4.0_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
-sudo dnf install ./sepehr-0.4.0-1.x86_64.rpm               # Fedora
-tar xzf sepehr-0.4.0-linux-x86_64.tar.gz && cd sepehr-0.4.0-linux-x86_64 && sudo ./install.sh
-chmod +x Sepehr-0.4.0-x86_64.AppImage && ./Sepehr-0.4.0-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
+sudo apt install ./sepehr_0.4.1_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
+sudo dnf install ./sepehr-0.4.1-1.x86_64.rpm               # Fedora
+tar xzf sepehr-0.4.1-linux-x86_64.tar.gz && cd sepehr-0.4.1-linux-x86_64 && sudo ./install.sh
+chmod +x Sepehr-0.4.1-x86_64.AppImage && ./Sepehr-0.4.1-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
 ```
 
 The packages enable `sepehr-helper.socket` and add the installing user to the group `sepehr` (log in again once).
@@ -241,13 +241,13 @@ node apps/desktop/ui/check.js
 scripts/build-engines.sh       # aether (Rust), psiphon-tunnel-core (Go), hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.4.0
+scripts/package.sh v0.4.1
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) and [CHANGELOG.md](CHANGELOG.md). Licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (published with each release);
 psiphon-tunnel-core is GPL-3.0 and runs as a separate process.
 
-### Windscribe (v0.4.0)
+### Windscribe (v0.4.0, login fixed in v0.4.1)
 
 Four modes: **aether**, **chain** (Aether + Psiphon), **windscribe** and **aether-windscribe**.
 
@@ -263,9 +263,10 @@ sepehr mode aether-windscribe                # live switch from Aether, Aether s
 - `--tun` uses Kernel WireGuard (needs `wireguard-tools` + the module) and falls back to the userspace engine
   automatically; the default system-proxy mode needs no root at all (userspace WireGuard behind the local bridge).
 - If port 443 does not answer, 80, 53, 123, 1194 and 65142 are tried automatically.
+- v0.4.1 fixes the login error `API error 500: Missing client authentication values.` (Bearer header, secure token, current `app_version`).
 - Free accounts can only use free locations; the GUI shows the plan and the data used (e.g. 2.4 GB / 10 GB).
 
-### فارسی — ویندسکرایب (v0.4.0)
+### فارسی — ویندسکرایب (v0.4.0؛ اصلاح ورود در v0.4.1)
 
 چهار حالت اتصال: **اتر خالی**، **اتر + سایفون**، **ویندسکرایب خالی** و **اتر + ویندسکرایب**.
 

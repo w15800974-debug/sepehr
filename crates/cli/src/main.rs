@@ -63,7 +63,7 @@ CONNECT OPTIONS:
   --detach                     run in the background and return once connected
   --save                       save these options as the defaults
 
-Windscribe account (v0.4.0):
+Windscribe account (v0.4.1):
   sepehr windscribe login --user NAME [--2fa CODE] [--via-aether]
                                the password is read from $SEPEHR_WS_PASSWORD or prompted
                                (never a command-line argument); --via-aether sends the

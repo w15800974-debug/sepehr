@@ -5,6 +5,7 @@
 //!
 //! | call                         | purpose                                           |
 //! |------------------------------|---------------------------------------------------|
+//! | `POST /AuthToken/login`      | secure token for the login (no CAPTCHA case)      |
 //! | `POST /Session`              | login (`username`, `password`, `2fa_code`)        |
 //! | `GET  /Session`              | `SessionStatus` (plan, traffic, reset date)       |
 //! | `DELETE /Session`            | logout                                            |
@@ -13,7 +14,18 @@
 //! | `POST /WgConfigs/init`       | register our WireGuard public key                 |
 //! | `POST /WgConfigs/connect`    | per-server WireGuard parameters                   |
 //!
-//! Authenticated calls use `Authorization: Bearer <session_auth_hash>`.
+//! Request contract (verified against `Windscribe/wsnet` and `Windscribe/Desktop-App`, v2.26.x):
+//!
+//! * every request carries `Authorization: Bearer <session_auth_hash>`; calls without a session
+//!   (login, `AuthToken/login`) send the wsnet default `Bearer 0`. Without the header the API
+//!   answers `500 Missing client authentication values.`
+//! * `platform` and `app_version` go into the query (GET/DELETE) or the form body (POST);
+//!   empty values (e.g. an empty `2fa_code`) are dropped, exactly like wsnet does.
+//! * login = `AuthToken/login` (username) → `secure_token`, then `POST /Session` with
+//!   `secure_token` + `secure_token_sig = SHA-256(secure_token + salt)`.
+//! * `time` + `client_auth_hash = MD5(shared key + time)` and a `session_auth_hash` parameter are
+//!   the pre-v2.17.1 contract; they are only used as an automatic fallback when the API still
+//!   answers "Missing client authentication values" to the Bearer form.
 //!
 //! Reachability: the first attempt is direct (primary domain, then any extra
 //! domains the user configured); if the network is filtered the same request is
@@ -23,6 +35,7 @@
 use crate::{log, paths, STAGE1_PORT};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
+use md5::Md5;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -38,9 +51,22 @@ pub const WG_PORTS: [u16; 6] = [443, 80, 53, 123, 1194, 65142];
 /// DNS server reachable inside the Windscribe WireGuard tunnel.
 pub const WG_DNS: &str = "10.255.255.1";
 pub const FREE_QUOTA_BYTES: i64 = 10 * 1024 * 1024 * 1024;
-const PLATFORM: &str = "linux";
-const APP_VERSION: &str = "2.14.0";
+/// Platform name of the official Linux client (`Desktop-App` `LinuxUtils`, DEB default).
+#[cfg(target_arch = "aarch64")]
+const PLATFORM: &str = "linux_deb_arm64";
+#[cfg(not(target_arch = "aarch64"))]
+const PLATFORM: &str = "linux_deb_x64";
+/// Official Desktop-App versions, newest first. Only the login ladder uses more than the first one:
+/// the API answers `1337 Unexpected client version` to a version it does not know (yet).
+pub const APP_VERSIONS: [&str; 3] = ["2.26.6", "2.26.4", "2.25.8"];
+const APP_VERSION: &str = APP_VERSIONS[0];
 const SESSION_TYPE_ID: &str = "3";
+/// wsnet's default bearer token for requests that have no session yet.
+const ANON_BEARER: &str = "0";
+/// `Settings::serverSharedKey()` of wsnet (legacy `client_auth_hash` secret).
+const CLIENT_SHARED_KEY: &str = "952b4412f002315aa50751032fcaab03";
+/// `Settings::signatureToken()` of wsnet (salt of `secure_token_sig`).
+const SECURE_TOKEN_SALT: &str = "if_you_copy_this_you_might_die_a_painful_death";
 
 // ------------------------------------------------------------------ errors --
 
@@ -96,6 +122,14 @@ impl WsError {
     /// Only transport failures justify trying another route.
     pub fn is_network(&self) -> bool {
         matches!(self, WsError::Network(_))
+    }
+    /// `500 Missing client authentication values.`: the request had no usable client auth.
+    pub fn is_client_auth(&self) -> bool {
+        matches!(self, WsError::Api(500, m) if m.to_ascii_lowercase().contains("client authentication"))
+    }
+    /// `1337 Unexpected client version`: the API does not accept our `app_version`.
+    pub fn is_bad_version(&self) -> bool {
+        matches!(self, WsError::Api(1337, _))
     }
 }
 
@@ -435,6 +469,22 @@ pub fn parse_session(v: &Value) -> std::result::Result<(String, SessionInfo), Ws
     Ok((s("session_auth_hash"), info))
 }
 
+/// `AuthToken/login` answer: the secure token, or `Captcha` when the API wants a CAPTCHA solved.
+pub fn parse_auth_token(v: &Value) -> std::result::Result<String, WsError> {
+    if let Some(e) = api_error(v) {
+        return Err(e);
+    }
+    let d = &v["data"];
+    let token = text(&d["token"]);
+    if token.is_empty() {
+        return Err(WsError::Network("AuthToken/login: no token".into()));
+    }
+    if d.get("captcha").is_some() {
+        return Err(WsError::Captcha);
+    }
+    Ok(token)
+}
+
 pub fn parse_locations(v: &Value) -> std::result::Result<Vec<Location>, WsError> {
     if let Some(e) = api_error(v) {
         return Err(e);
@@ -746,6 +796,79 @@ pub fn api_host(domain: &str) -> String {
     }
 }
 
+/// Lower-case hex MD5 (RFC 1321).
+pub fn md5_hex(input: &str) -> String {
+    hex(&Md5::digest(input.as_bytes()))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Legacy `client_auth_hash` (wsnet <= 2.16.14): `MD5(shared key + unix time)`.
+pub fn client_auth_hash(time: u64) -> String {
+    md5_hex(&format!("{CLIENT_SHARED_KEY}{time}"))
+}
+
+/// `secure_token_sig` of the login: `SHA-256(secure_token + salt)` as hex.
+pub fn secure_token_sig(token: &str) -> String {
+    hex(&Sha256::digest(
+        format!("{token}{SECURE_TOKEN_SALT}").as_bytes(),
+    ))
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// How the client proves itself to the API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthMode {
+    /// wsnet >= 2.17.1: `Authorization: Bearer <session hash | 0>`.
+    Bearer,
+    /// wsnet <= 2.16.14: `time` + `client_auth_hash` (+ `session_auth_hash`) as parameters.
+    Legacy,
+}
+
+/// What actually goes on the wire (no `Debug`: it holds the password and the session hash).
+struct Prepared {
+    /// Query (GET/DELETE) or form body (POST).
+    params: Vec<(String, String)>,
+    bearer: Option<String>,
+}
+
+fn prepare(
+    mode: AuthMode,
+    form: &[(&str, &str)],
+    session: Option<&str>,
+    version: &str,
+    now: u64,
+) -> Prepared {
+    // wsnet drops every empty-valued parameter (an empty `2fa_code` is rejected by the API)
+    let mut params: Vec<(String, String)> = form
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let mut bearer = None;
+    match mode {
+        AuthMode::Bearer => bearer = Some(session.unwrap_or(ANON_BEARER).to_string()),
+        AuthMode::Legacy => {
+            params.push(("time".into(), now.to_string()));
+            params.push(("client_auth_hash".into(), client_auth_hash(now)));
+            if let Some(h) = session {
+                params.push(("session_auth_hash".into(), h.to_string()));
+            }
+        }
+    }
+    params.push(("platform".into(), PLATFORM.into()));
+    params.push(("app_version".into(), version.into()));
+    Prepared { params, bearer }
+}
+
 #[derive(Clone, Copy)]
 enum Method {
     Get,
@@ -753,12 +876,23 @@ enum Method {
     Delete,
 }
 
+/// One logical request (everything except the route).
+#[derive(Clone, Copy)]
+struct Req<'a> {
+    m: Method,
+    path: &'a str,
+    form: &'a [(&'a str, &'a str)],
+    /// `session_auth_hash`, `None` before the login.
+    auth: Option<&'a str>,
+    version: &'a str,
+}
+
 impl Api {
-    fn client(&self, via: Option<SocketAddr>) -> Result<reqwest::Client> {
+    fn client(&self, via: Option<SocketAddr>, version: &str) -> Result<reqwest::Client> {
         let mut b = reqwest::Client::builder()
             .timeout(self.timeout)
             .connect_timeout(self.timeout)
-            .user_agent("Windscribe/2.14 (Linux)")
+            .user_agent(format!("Windscribe/{version} ({PLATFORM})"))
             .no_proxy();
         if let Some(a) = via {
             b = b.proxy(reqwest::Proxy::all(format!("socks5h://{a}"))?);
@@ -766,29 +900,26 @@ impl Api {
         Ok(b.build()?)
     }
 
-    async fn once(
+    /// One HTTP exchange in the given auth mode.
+    async fn exchange(
         &self,
         via: Option<SocketAddr>,
         host: &str,
-        m: Method,
-        path: &str,
-        form: &[(&str, &str)],
-        auth: Option<&str>,
+        r: &Req<'_>,
+        mode: AuthMode,
     ) -> std::result::Result<Value, WsError> {
         let c = self
-            .client(via)
+            .client(via, r.version)
             .map_err(|e| WsError::Network(e.to_string()))?;
-        let url = format!("https://{host}/{path}");
-        let mut all: Vec<(&str, &str)> = form.to_vec();
-        all.push(("platform", PLATFORM));
-        all.push(("app_version", APP_VERSION));
-        let mut rb = match m {
-            Method::Get => c.get(&url).query(&all),
-            Method::Delete => c.delete(&url).query(&all),
-            Method::Post => c.post(&url).form(&all),
+        let url = format!("https://{host}/{}", r.path);
+        let prep = prepare(mode, r.form, r.auth, r.version, unix_now());
+        let mut rb = match r.m {
+            Method::Get => c.get(&url).query(&prep.params),
+            Method::Delete => c.delete(&url).query(&prep.params),
+            Method::Post => c.post(&url).form(&prep.params),
         };
-        if let Some(a) = auth {
-            rb = rb.bearer_auth(a);
+        if let Some(b) = &prep.bearer {
+            rb = rb.bearer_auth(b);
         }
         let resp = rb
             .send()
@@ -809,6 +940,25 @@ impl Api {
         }
     }
 
+    /// Bearer contract first; the pre-2.17.1 contract only if the API still asks for client auth.
+    async fn once(
+        &self,
+        via: Option<SocketAddr>,
+        host: &str,
+        r: &Req<'_>,
+    ) -> std::result::Result<Value, WsError> {
+        match self.exchange(via, host, r, AuthMode::Bearer).await {
+            Err(e) if e.is_client_auth() => {
+                log::warn(
+                    TAG,
+                    "API wants client authentication; retrying with time + client_auth_hash",
+                );
+                self.exchange(via, host, r, AuthMode::Legacy).await
+            }
+            other => other,
+        }
+    }
+
     /// One logical request with the whole anti-filter strategy.
     async fn call(
         &self,
@@ -817,12 +967,30 @@ impl Api {
         form: &[(&str, &str)],
         auth: Option<&str>,
     ) -> std::result::Result<Value, WsError> {
+        self.call_v(m, path, form, auth, APP_VERSION).await
+    }
+
+    async fn call_v(
+        &self,
+        m: Method,
+        path: &str,
+        form: &[(&str, &str)],
+        auth: Option<&str>,
+        version: &str,
+    ) -> std::result::Result<Value, WsError> {
+        let r = Req {
+            m,
+            path,
+            form,
+            auth,
+            version,
+        };
         let mut domains = vec![PRIMARY_DOMAIN.to_string()];
         domains.extend(self.extra_domains.iter().cloned());
         let mut last = WsError::Network("no route".into());
         if self.route != Route::Aether {
             for d in &domains {
-                match self.once(None, &api_host(d), m, path, form, auth).await {
+                match self.once(None, &api_host(d), &r).await {
                     Err(e) if e.is_network() => {
                         log::warn(TAG, &format!("direct {path} via {d} failed: {e}"));
                         last = e;
@@ -837,10 +1005,7 @@ impl Api {
         // second line: through the Aether bridge (filtered network)
         if crate::socks::greeting_ok(self.aether, Duration::from_millis(800)).await {
             for d in &domains {
-                match self
-                    .once(Some(self.aether), &api_host(d), m, path, form, auth)
-                    .await
-                {
+                match self.once(Some(self.aether), &api_host(d), &r).await {
                     Err(e) if e.is_network() => {
                         log::warn(TAG, &format!("{path} via Aether/{d} failed: {e}"));
                         last = e;
@@ -856,6 +1021,29 @@ impl Api {
         Err(last)
     }
 
+    /// `AuthToken/login`: the secure token the login must present (wsnet `authTokenLogin`).
+    async fn secure_token(
+        &self,
+        username: &str,
+        version: &str,
+    ) -> std::result::Result<String, WsError> {
+        let v = self
+            .call_v(
+                Method::Post,
+                "AuthToken/login",
+                &[("username", username)],
+                None,
+                version,
+            )
+            .await
+            .map_err(|e| match e {
+                // the API rejected the username itself
+                WsError::Api(502, _) => WsError::BadCredentials,
+                e => e,
+            })?;
+        parse_auth_token(&v)
+    }
+
     /// Log in. The raw password is only sent, never stored.
     pub async fn login(
         &self,
@@ -863,19 +1051,47 @@ impl Api {
         password: &str,
         code_2fa: &str,
     ) -> std::result::Result<Stored, WsError> {
-        let v = self
-            .call(
-                Method::Post,
-                "Session",
-                &[
-                    ("username", username),
-                    ("password", password),
-                    ("2fa_code", code_2fa),
-                    ("session_type_id", SESSION_TYPE_ID),
-                ],
-                None,
-            )
-            .await?;
+        let mut last = WsError::Api(1337, "Unexpected client version".into());
+        let mut answer = None;
+        for version in APP_VERSIONS {
+            let token = match self.secure_token(username, version).await {
+                Ok(t) => t,
+                Err(e) if e.is_bad_version() => {
+                    last = e;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let sig = secure_token_sig(&token);
+            let r = self
+                .call_v(
+                    Method::Post,
+                    "Session",
+                    &[
+                        ("username", username),
+                        ("password", password),
+                        ("2fa_code", code_2fa),
+                        ("session_type_id", SESSION_TYPE_ID),
+                        ("secure_token", &token),
+                        ("secure_token_sig", &sig),
+                    ],
+                    None,
+                    version,
+                )
+                .await;
+            match r {
+                Err(e) if e.is_bad_version() => {
+                    log::warn(TAG, &format!("app_version {version} was not accepted"));
+                    last = e;
+                }
+                Err(e) => return Err(e),
+                Ok(v) => {
+                    answer = Some(v);
+                    break;
+                }
+            }
+        }
+        let v = answer.ok_or(last)?;
         let (hash, info) = parse_session(&v)?;
         if hash.is_empty() {
             return Err(WsError::Api(0, "no session_auth_hash in the answer".into()));
@@ -1330,5 +1546,250 @@ mod tests {
             .unwrap();
         assert_eq!(raw[0] & 7, 0);
         assert_eq!(raw[31] & 0xc0, 0x40);
+    }
+
+    // ---- v0.4.1: request contract of Windscribe/wsnet ---------------------------------------
+
+    fn has<'a>(p: &'a Prepared, k: &str) -> Option<&'a str> {
+        p.params
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn md5_matches_rfc1321_vectors() {
+        assert_eq!(md5_hex(""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex("abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            md5_hex(
+                "12345678901234567890123456789012345678901234567890123456789012345678901234567890"
+            ),
+            "57edf4a22be3c955ac49da2e2107b67a"
+        );
+    }
+
+    #[test]
+    fn client_auth_hash_is_md5_of_shared_key_and_time() {
+        // vector computed independently (md5sum) and accepted by the live API
+        assert_eq!(
+            client_auth_hash(1_796_381_256),
+            "abce400ce7aef23e767c3c1edae6f763"
+        );
+        assert_eq!(
+            client_auth_hash(1_796_381_256),
+            md5_hex("952b4412f002315aa50751032fcaab031796381256")
+        );
+        assert_eq!(client_auth_hash(0).len(), 32);
+    }
+
+    #[test]
+    fn secure_token_signature_is_sha256_of_token_and_salt() {
+        // the API itself returned this exact `token_sig` for this `token`
+        assert_eq!(
+            secure_token_sig("dcc1a0a789aa25aeeaf336fb6778a8c2ac3f0594a684efee"),
+            "bb32b4fbe4cdc3474c3d9e88ead998e628d126eac71d360961b4c6afcbe600d3"
+        );
+    }
+
+    #[test]
+    fn login_request_carries_anonymous_bearer_and_no_empty_2fa() {
+        let form = [
+            ("username", "u"),
+            ("password", "p"),
+            ("2fa_code", ""),
+            ("session_type_id", "3"),
+            ("secure_token", "tok"),
+            ("secure_token_sig", "sig"),
+        ];
+        let p = prepare(AuthMode::Bearer, &form, None, APP_VERSION, 1);
+        assert_eq!(p.bearer.as_deref(), Some("0"));
+        assert_eq!(has(&p, "2fa_code"), None, "empty 2fa_code must be dropped");
+        assert_eq!(has(&p, "username"), Some("u"));
+        assert_eq!(has(&p, "secure_token"), Some("tok"));
+        assert_eq!(has(&p, "platform"), Some(PLATFORM));
+        assert_eq!(has(&p, "app_version"), Some(APP_VERSION));
+        assert_eq!(has(&p, "client_auth_hash"), None);
+        assert_eq!(has(&p, "session_auth_hash"), None);
+        let with_code = [("2fa_code", "123456")];
+        let p = prepare(AuthMode::Bearer, &with_code, None, APP_VERSION, 1);
+        assert_eq!(has(&p, "2fa_code"), Some("123456"));
+    }
+
+    #[test]
+    fn session_inventory_and_wgconfigs_requests_use_the_session_bearer() {
+        let h = "s".repeat(52);
+        let init = [("wg_pubkey", "K"), ("force_init", "0")];
+        let connect = [("wg_pubkey", "K"), ("hostname", "h"), ("wg_ttl", "0")];
+        let cases: [(&str, &[(&str, &str)]); 5] = [
+            ("Session", &[]),
+            ("Inventory/locations", &[]),
+            ("Inventory/servers", &[]),
+            ("WgConfigs/init", &init),
+            ("WgConfigs/connect", &connect),
+        ];
+        for (path, form) in cases {
+            let p = prepare(AuthMode::Bearer, form, Some(&h), APP_VERSION, 1);
+            assert_eq!(p.bearer.as_deref(), Some(h.as_str()), "{path}");
+            assert_eq!(has(&p, "platform"), Some(PLATFORM), "{path}");
+            assert_eq!(has(&p, "app_version"), Some(APP_VERSION), "{path}");
+            assert_eq!(
+                has(&p, "session_auth_hash"),
+                None,
+                "{path}: hash is a header"
+            );
+            for (k, v) in form {
+                assert_eq!(has(&p, k), Some(*v), "{path} {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_mode_adds_time_hash_and_session_hash_parameters() {
+        let h = "s".repeat(52);
+        let p = prepare(AuthMode::Legacy, &[], Some(&h), "2.14.0", 1_796_381_256);
+        assert_eq!(p.bearer, None);
+        assert_eq!(has(&p, "time"), Some("1796381256"));
+        assert_eq!(
+            has(&p, "client_auth_hash"),
+            Some("abce400ce7aef23e767c3c1edae6f763")
+        );
+        assert_eq!(has(&p, "session_auth_hash"), Some(h.as_str()));
+        assert_eq!(has(&p, "app_version"), Some("2.14.0"));
+    }
+
+    #[test]
+    fn versions_and_platform_follow_the_official_client() {
+        assert!(PLATFORM.starts_with("linux_deb_"));
+        // never older than the first release without client_auth_hash (2.17.1)
+        for v in APP_VERSIONS {
+            let n: Vec<u32> = v.split('.').map(|x| x.parse().unwrap()).collect();
+            assert!((n[0], n[1]) >= (2, 17), "{v}");
+        }
+    }
+
+    #[test]
+    fn client_auth_and_version_errors_are_recognised() {
+        let v: Value = serde_json::from_str(
+            r#"{"errorCode":500,"errorMessage":"Missing client authentication values.","errorDescription":"Invalid auth hash","logStatus":null}"#,
+        )
+        .unwrap();
+        let e = api_error(&v).unwrap();
+        assert!(e.is_client_auth());
+        assert!(!e.is_network());
+        assert_eq!(
+            e.to_string(),
+            "Windscribe: API error 500: Missing client authentication values."
+        );
+        let v: Value = serde_json::from_str(
+            r#"{"errorCode":1337,"errorMessage":"Unexpected client version. Please update your app."}"#,
+        )
+        .unwrap();
+        assert!(api_error(&v).unwrap().is_bad_version());
+        assert_eq!(
+            api_error(&serde_json::json!({"errorCode": 701})),
+            Some(WsError::SessionInvalid)
+        );
+    }
+
+    #[test]
+    fn auth_token_answers_are_parsed() {
+        let ok: Value = serde_json::from_str(
+            r#"{"data":{"success":1,"token":"abc","token_sig":"x","expires_at":1,"entropy":{"e":"1","s":"2"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_auth_token(&ok).unwrap(), "abc");
+        let captcha: Value = serde_json::from_str(
+            r#"{"data":{"token":"abc","captcha":{"background":"AAAA","slider":"BBBB","top":12}}}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_auth_token(&captcha), Err(WsError::Captcha));
+        let limited = serde_json::json!({"errorCode": 707, "errorMessage": "slow down"});
+        assert_eq!(parse_auth_token(&limited), Err(WsError::RateLimited));
+        assert!(parse_auth_token(&serde_json::json!({"data": {}})).is_err());
+    }
+
+    #[test]
+    fn real_session_answer_is_parsed() {
+        let v: Value = serde_json::from_str(
+            r#"{"data":{"session_auth_hash":"HASH","username":"bob","user_id":"1","email":"b@x.io","email_status":1,
+               "status":1,"is_premium":0,"billing_plan_id":-9,"traffic_used":1073741824,"traffic_max":10737418240,
+               "loc_hash":"abc","last_reset":"2026-12-01","premium_expiry_date":"0000-00-00"}}"#,
+        )
+        .unwrap();
+        let (hash, info) = parse_session(&v).unwrap();
+        assert_eq!(hash, "HASH");
+        assert_eq!(info.username, "bob");
+        assert_eq!(info.plan(), "free");
+        assert_eq!(info.traffic_max, 10 * 1024 * 1024 * 1024);
+        assert!(!info.exhausted());
+        // the answer of GET /Session carries no hash
+        let mut g = v.clone();
+        g["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("session_auth_hash");
+        assert_eq!(parse_session(&g).unwrap().0, "");
+        let bad = serde_json::json!({"errorCode": 702, "errorMessage": "Invalid"});
+        assert_eq!(parse_session(&bad), Err(WsError::BadCredentials));
+        let tfa = serde_json::json!({"errorCode": 1340});
+        assert_eq!(parse_session(&tfa), Err(WsError::Need2fa));
+    }
+
+    #[test]
+    fn real_inventory_answers_are_parsed() {
+        let l: Value = serde_json::from_str(
+            r#"{"data":{"locations":[
+              {"id":1,"name":"Canada East","country_code":"ca","short_name":"CA","continent":"North America","premium_only":0,
+               "datacenters":[
+                {"id":10,"city":"Toronto","nick":"Mansion","iata":"YYZ","status":1,"p2p":1,"premium":0,
+                 "wg_pubkey":"pk","wg_endpoint":"1.2.3.4","ovpn_x509":"x","link_speed":10000},
+                {"id":11,"city":"Montreal","nick":"Fleur","iata":"YUL","status":1,"p2p":1,"premium":1,
+                 "wg_pubkey":"pk2","wg_endpoint":"5.6.7.8","ovpn_x509":"x","link_speed":10000}]}]}}"#,
+        )
+        .unwrap();
+        let s: Value = serde_json::from_str(
+            r#"{"data":{"revision":5,"servers":[
+              {"id":100,"host":"yyz-1.whiskergalaxy.com","ip":"1.1.1.1","ip2":"1.1.1.2","ip3":null,"ipv6":0,"dc_id":10,"weight":3,"net_load":20,"s_class":1},
+              {"id":101,"host":"yyz-2.whiskergalaxy.com","ip":"2.2.2.1","ip2":"2.2.2.2","ip3":"2.2.2.3","dc_id":10,"weight":5,"net_load":20},
+              {"id":102,"host":"yul-1.whiskergalaxy.com","ip":"3.3.3.1","ip2":"3.3.3.2","ip3":"3.3.3.3","dc_id":11,"weight":1,"net_load":5}]}}"#,
+        )
+        .unwrap();
+        let inv = Inventory {
+            locations: parse_locations(&l).unwrap(),
+            nodes: parse_nodes(&s).unwrap(),
+        };
+        assert_eq!(inv.locations[0].country_code, "CA");
+        let (_, dc) = inv.datacenter(10).unwrap();
+        assert_eq!(
+            (dc.wg_pubkey.as_str(), dc.wg_endpoint.as_str()),
+            ("pk", "1.2.3.4")
+        );
+        assert!(!dc.premium && inv.datacenter(11).unwrap().1.premium);
+        assert_eq!(inv.nodes[0].ip3, "", "a null ip3 becomes empty");
+        assert_eq!(
+            inv.best_node(10).unwrap().id,
+            101,
+            "equal load: higher weight wins"
+        );
+        // Free accounts never get a Pro data centre
+        assert_eq!(inv.pick_dc(11, false), Some(10));
+        assert_eq!(inv.pick_dc(11, true), Some(11));
+    }
+
+    #[test]
+    fn wg_init_answer_follows_desktop_app_fields() {
+        let v: Value = serde_json::from_str(
+            r#"{"data":{"success":1,"config":{"PresharedKey":"PSK","AllowedIPs":"0.0.0.0/0, ::/0",
+               "HashedCIDR":["10.9.0.0/16"],"HashedCIDRv6":["fd00::/64"]}}}"#,
+        )
+        .unwrap();
+        let i = parse_wg_init(&v).unwrap();
+        assert_eq!(i.preshared_key, "PSK");
+        assert_eq!(i.hashed_cidr, vec!["10.9.0.0/16".to_string()]);
+        let none = serde_json::json!({"data": {"config": {"PresharedKey": "x"}}});
+        assert!(parse_wg_init(&none).is_err());
+        let limit = serde_json::json!({"errorCode": 1313});
+        assert_eq!(parse_wg_init(&limit), Err(WsError::KeyLimit));
     }
 }

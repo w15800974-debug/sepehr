@@ -36,7 +36,7 @@ if (/windows|darwin|macos/i.test(js)) fail("Linux-only: no Windows/macOS code in
 
 // v0.4.0: `hidden` must always win over class display rules
 if (!/\[hidden\]\s*\{\s*display\s*:\s*none\s*!important/.test(css)) fail("style.css needs [hidden] { display: none !important; }");
-for (const k of ["UDP carrier silent", "2FA", "CAPTCHA"]) if (!js.includes(k)) fail("msgFa lacks a translation for: " + k);
+for (const k of ["UDP carrier silent", "2FA", "CAPTCHA", "API error 500: Missing client authentication", "API error 1337"]) if (!js.includes(k)) fail("msgFa lacks a translation for: " + k);
 
 // GPU / CPU rules (v0.3.0)
 if (/backdrop-filter/.test(css)) fail("style.css must not use backdrop-filter");

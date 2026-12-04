@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.4.1 — 2026-12-04 (Windscribe login fix)
+
+Bug-fix release: logging in to Windscribe with v0.4.0 failed immediately with
+`Windscribe: API error 500: Missing client authentication values.`
+
+### Fixed
+- **Every API request now carries `Authorization: Bearer <session_auth_hash>`; requests without a session
+  (login, `AuthToken/login`) send wsnet's default `Bearer 0`.** v0.4.0 sent no header on login, which the API
+  answers with the 500 above. Verified against `Windscribe/wsnet` (`BaseRequest::bearerToken_ = "0"`) and the
+  live API (no header → 500; any Bearer → the request is evaluated, e.g. `701` for a fake session).
+- **Login follows the official client**: `POST /AuthToken/login` (username) → `secure_token`, then `POST /Session`
+  with `secure_token` and `secure_token_sig = SHA-256(secure_token + salt)` (the API's own `token_sig` equals this
+  value). A CAPTCHA answer is reported as such instead of a cryptic failure.
+- **Empty parameters are dropped** like wsnet does: an empty `2fa_code` is rejected by the API (`502`, "2fa code is
+  too short"); it is now only sent when the user typed a code.
+- **`platform` and `app_version`** now match the official Linux client (`linux_deb_x64` / `linux_deb_arm64`,
+  `2.26.6`; v0.4.0 sent `linux` / `2.14.0`, older than the release that dropped `client_auth_hash`). If the API
+  answers `1337 Unexpected client version`, the login retries with the next official version.
+- **Legacy client authentication as a safety net**: if the API still answers "Missing client authentication
+  values" to the Bearer form, the request is repeated once the way wsnet <= 2.16.14 sent it
+  (`time` + `client_auth_hash = MD5(shared key + time)` + `session_auth_hash` parameter). New dependency: `md-5`.
+- Persian (`msgFa`) translations for the raw API errors 500 / 502 / 708 / 1337 and a generic "API error N".
+
+### Tests
+- New unit tests: RFC 1321 MD5 vectors, `client_auth_hash` and `secure_token_sig` vectors, required parameters
+  and headers of Session / Inventory / WgConfigs requests, empty-`2fa_code` handling, and parsing of Session,
+  AuthToken, Inventory and `WgConfigs/init` answers in the wsnet / Desktop-App shape.
+
+Unchanged: the four connection modes, Proxy and TUN, the GPU/CPU diet, WebView teardown on tray close, no Quick
+Presets / auto-start, «فلسطین اشغالی» for `IL`, Linux only, `0600` session file, no secrets in logs or `Debug`.
+
 ## 0.4.0 — 2026-12-04 (Windscribe)
 
 Exactly **four** connection modes now: Aether only, Aether + Psiphon, **Windscribe only** and **Aether + Windscribe**.

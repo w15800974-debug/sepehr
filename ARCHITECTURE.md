@@ -111,6 +111,14 @@ Decisions:
 - Secrets: private/preshared keys only cross the root-only helper socket, are written to `0600` files for one command
   and deleted; `Debug`/log redaction hides them; the password is never stored.
 
+### Windscribe API contract (v0.4.1)
+
+Taken from `Windscribe/wsnet` and `Windscribe/Desktop-App` (v2.26.x), then checked against the live API:
+`Authorization: Bearer <session_auth_hash | 0>` on every call; `platform` (`linux_deb_x64`) and `app_version` in the
+query (GET/DELETE) or the form (POST); empty values dropped; login = `AuthToken/login` → `secure_token` +
+`secure_token_sig` → `POST /Session`. `time` + `client_auth_hash` + `session_auth_hash` parameters (wsnet <= 2.16.14)
+remain only as an automatic retry when the API answers "Missing client authentication values".
+
 ## Known limits (v0.4.0)
 Windscribe was only exercised against fake nodes in CI (no account available while developing). Userspace WireGuard
 carries TCP and in-tunnel DNS only. Kernel WireGuard needs `wireguard-tools` and the module.
