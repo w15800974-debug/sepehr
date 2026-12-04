@@ -6,20 +6,22 @@
 
 ## فارسی
 
-**سپهر** یک کلاینت **بومی لینوکس** برای [Aether (اتر)](https://github.com/CluvexStudio/Aether) با گام دوم اختیاری
-[Psiphon (سایفون)](https://github.com/CluvexStudio/psiphon-tunnel-core) است. کل پروژه Rust + Tauri v2 است؛ بدون Electron و بدون شبیه‌ساز.
+**سپهر** یک کلاینت **بومی لینوکس** برای [Aether (اتر)](https://github.com/CluvexStudio/Aether) است که حالت‌های اختیاری
+[Psiphon (سایفون)](https://github.com/CluvexStudio/psiphon-tunnel-core) و Windscribe را هم دارد. کل پروژه Rust + Tauri v2 است؛ بدون Electron و بدون شبیه‌ساز.
 همهٔ بسته‌ها (`.deb`، `.rpm`، `.AppImage`، `.tar.gz`) در GitHub Actions روی `ubuntu-latest` ساخته می‌شوند.
 
 ```
 اتر خالی        شما ──► Aether (ضد DPI: MASQUE · WireGuard · gool · mim) ──► اینترنت
 اتر + سایفون    شما ──► Aether (گام ضد DPI) ──► Psiphon (IP خروجی تمیز، انتخاب کشور) ──► اینترنت
+ویندسکرایب خالی شما ──► Windscribe (WireGuard) ──► اینترنت
+اتر + ویندسکرایب شما ──► Aether ──► Windscribe (WireGuard) ──► اینترنت
 ```
 
 ### امکانات
 
-- **دقیقاً دو حالت اتصال:** «اتر خالی» و «اتر + سایفون» با انتخابگر ۵۶ منطقهٔ خروجی (خودکار + ۵۵ کشور) و فال‌بک خودکار به «خودکار».
-- **دو روش مسیریابی (در هر دو حالت):** *پروکسی سیستم* (بدون root) و *تونل کامل لایهٔ ۳ (TUN / `sepehr0`)* از طریق `sepehr-helper` و `hev-socks5-tunnel`.
-- **سوییچ زندهٔ اتر ↔ سایفون (از v0.3.0؛ از v0.4.0 برای ویندسکرایب هم):** بدون قطع شدن Aether. فقط مرحلهٔ ۲ (سایفون) بالا می‌آید یا پایین می‌رود؛ خروجی (egress) پس از عبور از گیت اتصال جابه‌جا می‌شود. اگر سایفون بالا نیامد، روی «اتر خالی» می‌مانید. از صفحهٔ خانه، منوی Tray و CLI (`sepehr mode …`) کار می‌کند.
+- **چهار حالت اتصال:** «اتر خالی»، «اتر + سایفون»، «ویندسکرایب خالی» و «اتر + ویندسکرایب»؛ ۵۶ منطقهٔ خروجی برای سایفون و فهرست لوکیشن‌های ویندسکرایب.
+- **دو روش مسیریابی در هر چهار حالت:** *پروکسی سیستم* (بدون root) و *تونل کامل TUN*؛ موتور تونل بسته به حالت اتصال انتخاب می‌شود.
+- **سوییچ زنده:** از v0.3.0 جابه‌جایی میان اتر و اتر + سایفون بدون قطع Aether ممکن است؛ در v0.4.0 جابه‌جایی میان اتر و اتر + ویندسکرایب هم بدون قطع Aether انجام می‌شود.
 - **تعویض سرور / تغییر IP:** فقط سایفون عوض می‌شود، Aether قطع نمی‌شود.
 - **به‌روزرسانی داخل برنامه:** بررسی آخرین ریلیز GitHub (در حال اتصال، از طریق پل محلی)، دانلود، **بررسی اجباری SHA-256** و نصب (`pkexec` برای deb/rpm، جایگزینی اتمی برای AppImage).
 - **اشتراک LAN:** IP واقعی شبکهٔ محلی، نام کاربری، گذرواژه و **QR Code آفلاین (SVG محلی)** برای گوشی.
@@ -37,16 +39,16 @@
 
 ```bash
 # Debian / Ubuntu (پیشنهادی؛ شامل Polkit برای TUN)
-sudo apt install ./sepehr_0.3.0_amd64.deb
+sudo apt install ./sepehr_0.4.0_amd64.deb
 
 # Fedora
-sudo dnf install ./sepehr-0.3.0-1.x86_64.rpm
+sudo dnf install ./sepehr-0.4.0-1.x86_64.rpm
 
 # tar.gz (با install.sh / uninstall.sh)
-tar xzf sepehr-0.3.0-linux-x86_64.tar.gz && cd sepehr-0.3.0-linux-x86_64 && sudo ./install.sh
+tar xzf sepehr-0.4.0-linux-x86_64.tar.gz && cd sepehr-0.4.0-linux-x86_64 && sudo ./install.sh
 
 # AppImage (فقط GUI؛ نیازمند libwebkit2gtk-4.1 روی سیستم)
-chmod +x Sepehr-0.3.0-x86_64.AppImage && ./Sepehr-0.3.0-x86_64.AppImage
+chmod +x Sepehr-0.4.0-x86_64.AppImage && ./Sepehr-0.4.0-x86_64.AppImage
 ```
 
 بسته‌ها `sepehr-helper.socket` را فعال می‌کنند و کاربر نصب‌کننده را به گروه `sepehr` اضافه می‌کنند (یک بار خارج و وارد شوید).
@@ -90,7 +92,8 @@ sepehr connect --mode aether                       # اتر خالی، پروک�
 sepehr connect --mode chain --detach               # اجرا در پس‌زمینه
 sepehr connect --direct-domain example.ir --block-domain ads.example.com --dns 1.1.1.1
 sepehr status [--json]      sepehr disconnect       sepehr logs [N]
-sepehr mode aether|chain    sepehr rotate           sepehr update [--install]
+sepehr mode aether|chain|windscribe|aether-windscribe
+sepehr rotate               sepehr update [--install]
 sepehr regions [filter]     sepehr diagnose         sepehr env
 sepehr reset-memory [--warp]                        # پاک‌سازی حافظهٔ هوشمند (و هویت WARP)
 sepehr bypass firefox       # یک برنامه خارج از تونل
@@ -128,27 +131,29 @@ node apps/desktop/ui/check.js
 scripts/build-engines.sh       # aether (Rust)، psiphon-tunnel-core (Go)، hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.3.0
+scripts/package.sh v0.4.0
 ```
 
 ---
 
 ## English
 
-**Sepehr** is a **native Linux client** for [Aether](https://github.com/CluvexStudio/Aether) with an optional
-[Psiphon](https://github.com/CluvexStudio/psiphon-tunnel-core) second hop. Rust workspace + Tauri v2, no Electron, no simulator.
+**Sepehr** is a **native Linux client** for [Aether](https://github.com/CluvexStudio/Aether), with optional
+Psiphon and Windscribe connection modes. Rust workspace + Tauri v2, no Electron, no simulator.
 Every package (`.deb`, `.rpm`, `.AppImage`, `.tar.gz`) is built by GitHub Actions on `ubuntu-latest`.
 
 ```
 Aether only        you ──► Aether (MASQUE h3/h2 · WireGuard · gool · mim, anti-DPI) ──► Internet
 Aether + Psiphon   you ──► Aether (anti-DPI hop) ──► Psiphon (clean exit IP, choose the country) ──► Internet
+Windscribe only    you ──► Windscribe (WireGuard) ──► Internet
+Aether + Windscribe you ──► Aether ──► Windscribe (WireGuard) ──► Internet
 ```
 
 ### Features
 
-- **Exactly two connection modes:** *Aether only* and *Aether + Psiphon* with a 56-region exit picker (Automatic + 55 countries) and automatic fallback to *Automatic*.
-- **Two routing methods (both modes):** *System proxy* (no root) and a *full layer-3 TUN tunnel* (`sepehr0`) through `sepehr-helper` and `hev-socks5-tunnel`.
-- **Live Aether ↔ Psiphon hot-switch (v0.3.0):** Aether is never dropped. Only stage 2 starts/stops and the egress moves once the connection gate passes. If Psiphon fails you stay on Aether only. Works from the Home switch, the tray menu and the CLI.
+- **Four connection modes:** *Aether only*, *Aether + Psiphon*, *Windscribe only* and *Aether + Windscribe*, with 56 Psiphon exit regions and a separate Windscribe location list.
+- **Two routing methods in all four modes:** *System proxy* (no root) and a full TUN tunnel; the tunnel engine depends on the selected mode.
+- **Live mode switching:** since v0.3.0, Aether stays up when switching between Aether and Aether + Psiphon; v0.4.0 adds the same live switch between Aether and Aether + Windscribe.
 - **Change server / IP:** rotates only Psiphon; Aether stays up.
 - **In-app updater:** checks GitHub Releases (through the local bridge while connected), downloads, **enforces SHA-256** and installs (`pkexec` for deb/rpm, atomic replace for AppImage).
 - **LAN sharing:** real LAN address, user, password and an **offline QR code** (locally generated SVG).
@@ -165,10 +170,10 @@ Aether + Psiphon   you ──► Aether (anti-DPI hop) ──► Psiphon (clean 
 Download from [Releases](../../releases) and verify with `SHA256SUMS.txt`.
 
 ```bash
-sudo apt install ./sepehr_0.3.0_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
-sudo dnf install ./sepehr-0.3.0-1.x86_64.rpm               # Fedora
-tar xzf sepehr-0.3.0-linux-x86_64.tar.gz && cd sepehr-0.3.0-linux-x86_64 && sudo ./install.sh
-chmod +x Sepehr-0.3.0-x86_64.AppImage && ./Sepehr-0.3.0-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
+sudo apt install ./sepehr_0.4.0_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
+sudo dnf install ./sepehr-0.4.0-1.x86_64.rpm               # Fedora
+tar xzf sepehr-0.4.0-linux-x86_64.tar.gz && cd sepehr-0.4.0-linux-x86_64 && sudo ./install.sh
+chmod +x Sepehr-0.4.0-x86_64.AppImage && ./Sepehr-0.4.0-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
 ```
 
 The packages enable `sepehr-helper.socket` and add the installing user to the group `sepehr` (log in again once).
@@ -202,7 +207,8 @@ sepehr connect --mode aether
 sepehr connect --mode chain --detach
 sepehr connect --direct-domain example.ir --block-domain ads.example.com --dns 1.1.1.1
 sepehr status [--json]   sepehr disconnect   sepehr logs [N]
-sepehr mode aether|chain sepehr rotate       sepehr update [--install]
+sepehr mode aether|chain|windscribe|aether-windscribe
+sepehr rotate       sepehr update [--install]
 sepehr regions [filter]  sepehr diagnose     sepehr env
 sepehr reset-memory [--warp]                 sepehr bypass firefox
 sepehr settings          sepehr version
@@ -235,7 +241,7 @@ node apps/desktop/ui/check.js
 scripts/build-engines.sh       # aether (Rust), psiphon-tunnel-core (Go), hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.3.0
+scripts/package.sh v0.4.0
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) and [CHANGELOG.md](CHANGELOG.md). Licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (published with each release);
