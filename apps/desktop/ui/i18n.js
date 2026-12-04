@@ -43,6 +43,23 @@ window.I18N = {
     dns_title: "سرور DNS (حالت TUN)", dns_hint: "ریزالور مجازی تونل از این سرورها (از مسیر امن) می‌پرسد.", dns_default: "پیش‌فرض (Cloudflare + Google + Quad9)", dns_custom: "سفارشی…", dns_ph: "1.1.1.1, 9.9.9.9", dns_bad: "آدرس IPv4 معتبر وارد کنید",
     mem_title: "حافظه هوشمند", mem_hint: "تاکتیک‌های آموخته‌شدهٔ هر شبکه (memory.json) را پاک می‌کند تا برنامه دوباره از صفر یاد بگیرد. فقط در حالت قطع.",
     mem_reset: "پاک‌سازی حافظه هوشمند", mem_reset_warp: "پاک‌سازی + ریست هویت WARP", mem_confirm: "برای تأیید دوباره بزنید", mem_done: "پاک شد", mem_nothing: "چیزی برای پاک‌کردن نبود",
+
+    // ---- 0.4.0 Windscribe ----
+    mode_windscribe: "ویندسکرایب خالی", mode_aether_windscribe: "اتر + ویندسکرایب",
+    ws_title: "حساب ویندسکرایب", ws_note: "برای دو حالت ویندسکرایب لازم است. رمز عبور فقط برای ورود فرستاده می‌شود و ذخیره نمی‌شود.",
+    ws_user: "نام کاربری", ws_pass: "رمز عبور", ws_2fa: "کد 2FA", ws_via_aether: "ورود از طریق اتر", ws_login: "ورود",
+    ws_logout: "خروج از حساب", ws_refresh: "بروزرسانی وضعیت", ws_plan_free: "رایگان", ws_plan_pro: "Pro", ws_usage: "حجم مصرفی",
+    ws_unlimited: "نامحدود", ws_reset: "آخرین ریست حجم", ws_fill: "نام کاربری و رمز عبور را وارد کنید",
+    ws_2fa_needed: "حساب شما کد تأیید دو مرحله‌ای (2FA) می‌خواهد؛ کد را وارد کنید.", ws_logged_in: "وارد حساب ویندسکرایب شدید",
+    ws_logged_out: "از حساب ویندسکرایب خارج شدید", ws_need_login: "برای این حالت ابتدا وارد حساب ویندسکرایب شوید.",
+    ws_via_need: "ورود از طریق اتر وقتی ممکن است که اتر (یکی از حالت‌های اتر) متصل باشد.",
+    ws_locations: "لوکیشن‌های ویندسکرایب", ws_loc_hint: "یک شهر را انتخاب کنید. نشان Pro یعنی فقط حساب Pro؛ با ستاره پینش کنید.",
+    ws_loc_login: "برای دیدن لوکیشن‌ها ابتدا در تب تنظیمات وارد حساب ویندسکرایب شوید.", ws_loc_loading: "در حال دریافت فهرست…",
+    ws_port: "پورت WireGuard", ws_port_hint: "اگر پورت انتخابی پاسخ ندهد، پورت‌های دیگر ویندسکرایب خودکار امتحان می‌شوند.",
+    ws_reload: "بروزرسانی فهرست", ws_auto: "خودکار (بهترین سرور)", ws_pro: "Pro", ws_locked: "این لوکیشن فقط برای حساب Pro است.",
+    chip_loc: "لوکیشن", sw_to_windscribe: "در حال افزودن ویندسکرایب…", ws_engine_kernel: "هستهٔ لینوکس", ws_engine_user: "فضای کاربری",
+    region_hint_ws: "لوکیشن ویندسکرایب را در تب «کشورها» انتخاب کنید.", ws_dns: "DNS ویندسکرایب", ws_dns_hint: "خالی = DNS خود ویندسکرایب (10.255.255.1)",
+    ws_exhausted: "حجم رایگان این ماه تمام شده است.",
   },
   en: {
     app: "Sepehr", tab_home: "Home", tab_regions: "Regions", tab_settings: "Settings", tab_diag: "Diagnostics",
@@ -87,10 +104,28 @@ window.I18N = {
     dns_title: "DNS server (TUN mode)", dns_hint: "The tunnel's virtual resolver asks these servers (through the secure path).", dns_default: "Default (Cloudflare + Google + Quad9)", dns_custom: "Custom…", dns_ph: "1.1.1.1, 9.9.9.9", dns_bad: "Enter valid IPv4 addresses",
     mem_title: "Smart memory", mem_hint: "Clears the tactics learnt per network (memory.json) so Sepehr starts learning from scratch. Only while disconnected.",
     mem_reset: "Clear smart memory", mem_reset_warp: "Clear + reset WARP identity", mem_confirm: "Press again to confirm", mem_done: "Cleared", mem_nothing: "Nothing to clear",
+
+    // ---- 0.4.0 Windscribe ----
+    mode_windscribe: "Windscribe only", mode_aether_windscribe: "Aether + Windscribe",
+    ws_title: "Windscribe account", ws_note: "Needed for the two Windscribe modes. The password is only sent to log in and is never stored.",
+    ws_user: "Username", ws_pass: "Password", ws_2fa: "2FA code", ws_via_aether: "Log in through Aether", ws_login: "Log in",
+    ws_logout: "Log out", ws_refresh: "Refresh status", ws_plan_free: "Free", ws_plan_pro: "Pro", ws_usage: "Data used",
+    ws_unlimited: "unlimited", ws_reset: "Last data reset", ws_fill: "Enter your username and password",
+    ws_2fa_needed: "Your account asks for a two-factor (2FA) code; enter it.", ws_logged_in: "Logged in to Windscribe",
+    ws_logged_out: "Logged out of Windscribe", ws_need_login: "Log in to your Windscribe account first for this mode.",
+    ws_via_need: "Logging in through Aether works while Aether (any Aether mode) is connected.",
+    ws_locations: "Windscribe locations", ws_loc_hint: "Pick a city. The Pro badge means a Pro account only; pin cities with the star.",
+    ws_loc_login: "Log in to Windscribe in the Settings tab to see the locations.", ws_loc_loading: "Loading the list…",
+    ws_port: "WireGuard port", ws_port_hint: "If the chosen port gets no answer, the other Windscribe ports are tried automatically.",
+    ws_reload: "Reload the list", ws_auto: "Automatic (best server)", ws_pro: "Pro", ws_locked: "This location needs a Pro account.",
+    chip_loc: "Location", sw_to_windscribe: "Adding Windscribe…", ws_engine_kernel: "Linux kernel", ws_engine_user: "userspace",
+    region_hint_ws: "Choose the Windscribe location in the Countries tab.", ws_dns: "Windscribe DNS", ws_dns_hint: "Empty = Windscribe's own DNS (10.255.255.1)",
+    ws_exhausted: "This month's free data is used up.",
   },
 };
 
 window.FA_COUNTRIES = {
+  AL: "آلبانی", AM: "ارمنستان", BA: "بوسنی و هرزگوین", BY: "بلاروس", GE: "گرجستان", ID: "اندونزی", KZ: "قزاقستان", MK: "مقدونیه شمالی", RU: "روسیه", SI: "اسلوونی",
   "": "خودکار", AE: "امارات", AR: "آرژانتین", AT: "اتریش", AU: "استرالیا", BE: "بلژیک", BG: "بلغارستان", BR: "برزیل",
   CA: "کانادا", CH: "سوئیس", CL: "شیلی", CO: "کلمبیا", CY: "قبرس", CZ: "چک", DE: "آلمان", DK: "دانمارک", EE: "استونی",
   ES: "اسپانیا", FI: "فنلاند", FR: "فرانسه", GB: "بریتانیا", GR: "یونان", HK: "هنگ‌کنگ", HR: "کرواسی", HU: "مجارستان",

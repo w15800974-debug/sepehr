@@ -12,7 +12,7 @@
 
 use sepehr_core::config::{Mode, Settings};
 use sepehr_core::session::{Command, Phase, Session, Status};
-use sepehr_core::{control, diagnose, lan, memory, regions, sysproxy, updater};
+use sepehr_core::{control, diagnose, lan, memory, regions, sysproxy, updater, windscribe};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -48,6 +48,8 @@ struct TrayItems {
     toggle: MenuItem<tauri::Wry>,
     mode_aether: CheckMenuItem<tauri::Wry>,
     mode_chain: CheckMenuItem<tauri::Wry>,
+    mode_windscribe: CheckMenuItem<tauri::Wry>,
+    mode_aether_windscribe: CheckMenuItem<tauri::Wry>,
     rotate: MenuItem<tauri::Wry>,
 }
 
@@ -103,6 +105,7 @@ fn bootstrap(app: State<'_, App>) -> Value {
         "env": sysproxy::env_exports("127.0.0.1", settings.bridge_port, settings.bridge_port),
         "settings": settings,
         "regions": list,
+        "windscribe": windscribe::public_view(),
         "version": sepehr_core::VERSION,
     })
 }
@@ -165,7 +168,8 @@ async fn disconnect(app: State<'_, App>) -> Result<(), String> {
     Ok(())
 }
 
-/// Live switch Aether-only <-> Aether + Psiphon on a running session (own or CLI-owned).
+/// Live switch on a running session (own or CLI-owned): Aether-only <-> Aether + Psiphon
+/// and Aether-only <-> Aether + Windscribe never drop Aether; any other change reconnects.
 async fn live_mode(app: &App, mode: Mode) -> Result<(), String> {
     let mut s = cached(app);
     s.mode = mode;
@@ -181,12 +185,7 @@ async fn live_mode(app: &App, mode: Mode) -> Result<(), String> {
         return tx.send(Command::SetMode(mode)).map_err(|e| e.to_string());
     }
     if control::is_running().await {
-        let m = if mode == Mode::Chain {
-            "chain"
-        } else {
-            "aether"
-        };
-        control::request(json!({"cmd": "mode", "mode": m}))
+        control::request(json!({"cmd": "mode", "mode": mode.id()}))
             .await
             .map_err(|e| e.to_string())?;
     }
@@ -195,14 +194,89 @@ async fn live_mode(app: &App, mode: Mode) -> Result<(), String> {
 
 #[tauri::command]
 async fn set_mode_live(app: State<'_, App>, handle: AppHandle, mode: String) -> Result<(), String> {
-    let m = if mode == "chain" {
-        Mode::Chain
-    } else {
-        Mode::Aether
-    };
+    let m = Mode::parse(&mode).ok_or_else(|| format!("unknown mode '{mode}'"))?;
     live_mode(&app, m).await?;
     let _ = handle.emit("settings-changed", ());
     Ok(())
+}
+
+// ------------------------------------------------------------ Windscribe --
+
+/// The Windscribe API for the GUI. "via Aether" sends the request only through the local
+/// Aether SOCKS5 port (it must be running); otherwise direct first, Aether as fallback.
+fn ws_api(via_aether: bool) -> windscribe::Api {
+    windscribe::Api {
+        route: if via_aether {
+            windscribe::Route::Aether
+        } else {
+            windscribe::Route::Auto
+        },
+        ..Default::default()
+    }
+}
+
+/// Log in. The password is only sent to Windscribe, never stored or logged. Returns
+/// `{need_2fa: true}` when the account asks for a code.
+#[tauri::command]
+async fn ws_login(
+    username: String,
+    password: String,
+    code: Option<String>,
+    via_aether: bool,
+) -> Result<Value, String> {
+    if username.trim().is_empty() || password.is_empty() {
+        return Err("Windscribe: enter the username and the password".into());
+    }
+    match ws_api(via_aether)
+        .login(
+            username.trim(),
+            &password,
+            code.as_deref().unwrap_or("").trim(),
+        )
+        .await
+    {
+        Ok(_) => Ok(json!({"ok": true, "account": windscribe::public_view()})),
+        Err(windscribe::WsError::Need2fa) if code.as_deref().unwrap_or("").trim().is_empty() => {
+            Ok(json!({"need_2fa": true}))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The saved account; `refresh` asks the API for the current plan and data usage.
+#[tauri::command]
+async fn ws_status(refresh: bool) -> Value {
+    let mut err = Value::Null;
+    if refresh && windscribe::Stored::load().is_some() {
+        if let Err(e) = ws_api(false).status().await {
+            err = Value::String(e.to_string());
+        }
+    }
+    let mut v = windscribe::public_view();
+    v["error"] = err;
+    v
+}
+
+#[tauri::command]
+async fn ws_logout() -> Result<Value, String> {
+    ws_api(false).logout().await;
+    Ok(windscribe::public_view())
+}
+
+/// Windscribe locations/cities (Pro ones are marked `pro`; `locked` on a free account).
+#[tauri::command]
+async fn ws_locations(refresh: bool) -> Result<Value, String> {
+    let st =
+        windscribe::Stored::load().ok_or_else(|| windscribe::WsError::NotLoggedIn.to_string())?;
+    let inv = ws_api(false)
+        .inventory(refresh)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "premium": st.info.is_premium,
+        "ports": windscribe::WG_PORTS,
+        "locations": windscribe::locations_view(&inv, st.info.is_premium),
+    }))
 }
 
 /// Replace only Psiphon (new server / IP); Aether stays connected.
@@ -406,9 +480,14 @@ async fn tray_loop(handle: AppHandle) {
             });
             let _ = items.mode_aether.set_checked(mode == Mode::Aether);
             let _ = items.mode_chain.set_checked(mode == Mode::Chain);
+            let _ = items.mode_windscribe.set_checked(mode == Mode::Windscribe);
+            let _ = items
+                .mode_aether_windscribe
+                .set_checked(mode == Mode::AetherWindscribe);
+            // "change server" replaces Psiphon only
             let _ = items
                 .rotate
-                .set_enabled(st.phase == Phase::Connected && st.stage2);
+                .set_enabled(st.phase == Phase::Connected && st.stage2 && mode == Mode::Chain);
         }
     }
 }
@@ -430,6 +509,10 @@ fn main() {
             env_for,
             check_update,
             install_update,
+            ws_login,
+            ws_status,
+            ws_logout,
+            ws_locations,
             reset_memory,
             connect,
             disconnect,
@@ -463,6 +546,22 @@ fn main() {
                 settings.mode == Mode::Chain,
                 None::<&str>,
             )?;
+            let mode_windscribe = CheckMenuItem::with_id(
+                app,
+                "mode_windscribe",
+                "Windscribe only / فقط ویندسکرایب",
+                true,
+                settings.mode == Mode::Windscribe,
+                None::<&str>,
+            )?;
+            let mode_aether_windscribe = CheckMenuItem::with_id(
+                app,
+                "mode_aether_windscribe",
+                "Aether + Windscribe / اتر + ویندسکرایب",
+                true,
+                settings.mode == Mode::AetherWindscribe,
+                None::<&str>,
+            )?;
             let rotate_item = MenuItem::with_id(
                 app,
                 "rotate",
@@ -481,6 +580,8 @@ fn main() {
                     &sep1,
                     &mode_aether,
                     &mode_chain,
+                    &mode_windscribe,
+                    &mode_aether_windscribe,
                     &rotate_item,
                     &sep2,
                     &quit,
@@ -505,11 +606,12 @@ fn main() {
                         let _ = rotate_server(state).await;
                     });
                 }
-                "mode_aether" | "mode_chain" => {
-                    let mode = if event.id.as_ref() == "mode_chain" {
-                        Mode::Chain
-                    } else {
-                        Mode::Aether
+                "mode_aether" | "mode_chain" | "mode_windscribe" | "mode_aether_windscribe" => {
+                    let mode = match event.id.as_ref() {
+                        "mode_chain" => Mode::Chain,
+                        "mode_windscribe" => Mode::Windscribe,
+                        "mode_aether_windscribe" => Mode::AetherWindscribe,
+                        _ => Mode::Aether,
                     };
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move { set_mode(&handle, mode).await });
@@ -525,6 +627,8 @@ fn main() {
                 toggle: toggle_item,
                 mode_aether,
                 mode_chain,
+                mode_windscribe,
+                mode_aether_windscribe,
                 rotate: rotate_item,
             });
             create_main(app.handle());

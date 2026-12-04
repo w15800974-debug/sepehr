@@ -1,0 +1,423 @@
+//! Local UDP relay in front of WireGuard.
+//!
+//! WireGuard (kernel `sepehrwg0` or the userspace engine) is pointed at
+//! `127.0.0.1:<relay>`. Every datagram is forwarded to the Windscribe node
+//!
+//! * **directly** (plain UDP), or
+//! * **through Aether's SOCKS5 `UDP ASSOCIATE`** (stage 1, the anti-DPI hop): the
+//!   WireGuard packets travel as UDP datagrams inside Aether's own carrier, so there is
+//!   no TCP-over-TCP and the inner MTU is the 1280 Aether uses.
+//!
+//! The destination port can be changed at any time ([`Relay::set_port`]); this is how the
+//! alternative Windscribe WireGuard ports (80, 53, 123, 1194, 65142) are tried when the
+//! default 443 does not answer. A dropped control connection (Aether restarted its
+//! carrier) is re-associated transparently.
+use crate::socks::{self, Target};
+use anyhow::{anyhow, bail, Context, Result};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::watch;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upstream {
+    /// Plain UDP to the node.
+    Direct,
+    /// SOCKS5 `UDP ASSOCIATE` at this address (Aether, stage 1).
+    Socks5(SocketAddr),
+}
+
+#[derive(Default, Debug)]
+pub struct RelayStats {
+    /// Datagrams WireGuard → node.
+    pub up: AtomicU64,
+    /// Datagrams node → WireGuard.
+    pub down: AtomicU64,
+    /// How often the SOCKS5 association had to be rebuilt.
+    pub reassoc: AtomicU64,
+}
+
+pub struct Relay {
+    /// Where WireGuard must point its endpoint.
+    pub local: SocketAddr,
+    port: Arc<AtomicU16>,
+    pub stats: Arc<RelayStats>,
+    stop: watch::Sender<bool>,
+}
+
+impl Relay {
+    pub async fn start(upstream: Upstream, ip: Ipv4Addr, port: u16) -> Result<Relay> {
+        let local = UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = local.local_addr()?;
+        let up = Up::open(upstream).await?;
+        let port = Arc::new(AtomicU16::new(port));
+        let stats = Arc::new(RelayStats::default());
+        let (stop, srx) = watch::channel(false);
+        tokio::spawn(run(
+            local,
+            up,
+            upstream,
+            ip,
+            port.clone(),
+            stats.clone(),
+            srx,
+        ));
+        Ok(Relay {
+            local: addr,
+            port,
+            stats,
+            stop,
+        })
+    }
+
+    pub fn set_port(&self, p: u16) {
+        self.port.store(p, Ordering::Relaxed);
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ------------------------------------------------------------ upstream --
+
+enum Up {
+    Direct(UdpSocket),
+    Socks {
+        ctl: TcpStream,
+        sock: UdpSocket,
+        relay: SocketAddr,
+    },
+}
+
+enum Event {
+    /// Payload range inside the receive buffer.
+    Data(usize, usize),
+    Closed,
+}
+
+impl Up {
+    async fn open(upstream: Upstream) -> Result<Up> {
+        match upstream {
+            Upstream::Direct => Ok(Up::Direct(UdpSocket::bind("0.0.0.0:0").await?)),
+            Upstream::Socks5(proxy) => {
+                let (ctl, sock, relay) = associate(proxy).await?;
+                Ok(Up::Socks { ctl, sock, relay })
+            }
+        }
+    }
+
+    async fn send(&self, payload: &[u8], ip: Ipv4Addr, port: u16) -> std::io::Result<()> {
+        match self {
+            Up::Direct(s) => s
+                .send_to(payload, SocketAddr::from((ip, port)))
+                .await
+                .map(|_| ()),
+            Up::Socks { sock, relay, .. } => sock
+                .send_to(&wrap(ip, port, payload), *relay)
+                .await
+                .map(|_| ()),
+        }
+    }
+
+    async fn next(&mut self, buf: &mut [u8], ip: Ipv4Addr) -> Event {
+        match self {
+            Up::Direct(s) => loop {
+                match s.recv_from(buf).await {
+                    Ok((n, from)) if from.ip() == std::net::IpAddr::V4(ip) => {
+                        return Event::Data(0, n)
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return Event::Closed,
+                }
+            },
+            Up::Socks { ctl, sock, .. } => {
+                let mut c = [0u8; 1];
+                loop {
+                    tokio::select! {
+                        r = sock.recv_from(buf) => match r {
+                            Ok((n, _)) => {
+                                if let Some((src, start)) = unwrap(&buf[..n]) {
+                                    if src.map(|a| *a.ip() == ip).unwrap_or(true) {
+                                        return Event::Data(start, n);
+                                    }
+                                }
+                            }
+                            Err(_) => return Event::Closed,
+                        },
+                        r = ctl.read(&mut c) => {
+                            // the control connection must stay open for the association to live
+                            if matches!(r, Ok(0) | Err(_)) { return Event::Closed; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run(
+    local: UdpSocket,
+    mut up: Up,
+    upstream: Upstream,
+    ip: Ipv4Addr,
+    port: Arc<AtomicU16>,
+    stats: Arc<RelayStats>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut peer: Option<SocketAddr> = None;
+    let mut lbuf = vec![0u8; 4096];
+    let mut ubuf = vec![0u8; 4096];
+    let mut backoff = Duration::from_millis(300);
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return,
+            r = local.recv_from(&mut lbuf) => {
+                let Ok((n, from)) = r else { continue };
+                peer = Some(from);
+                if up.send(&lbuf[..n], ip, port.load(Ordering::Relaxed)).await.is_ok() {
+                    stats.up.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            ev = up.next(&mut ubuf, ip) => match ev {
+                Event::Data(a, b) => {
+                    if let Some(p) = peer {
+                        if local.send_to(&ubuf[a..b], p).await.is_ok() {
+                            stats.down.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Event::Closed => {
+                    // Aether restarted its carrier: build a new association
+                    loop {
+                        if *stop.borrow() { return; }
+                        tokio::time::sleep(backoff).await;
+                        match Up::open(upstream).await {
+                            Ok(n) => {
+                                up = n;
+                                backoff = Duration::from_millis(300);
+                                stats.reassoc.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
+                            Err(_) => backoff = (backoff * 2).min(Duration::from_secs(5)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------- SOCKS5 --
+
+/// `UDP ASSOCIATE` (no auth). The TCP control connection is returned and must be kept.
+pub async fn associate(proxy: SocketAddr) -> Result<(TcpStream, UdpSocket, SocketAddr)> {
+    let fut = async {
+        let mut s = TcpStream::connect(proxy).await?;
+        s.set_nodelay(true).ok();
+        s.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut r = [0u8; 2];
+        s.read_exact(&mut r).await?;
+        if r != [0x05, 0x00] {
+            bail!("SOCKS5 method refused");
+        }
+        s.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await?;
+        let mut h = [0u8; 3];
+        s.read_exact(&mut h).await?;
+        if h[0] != 0x05 {
+            bail!("SOCKS5: bad version");
+        }
+        let bnd = socks::read_target(&mut s)
+            .await
+            .map_err(|e| anyhow!("SOCKS5: {e:?}"))?;
+        if h[1] != 0 {
+            bail!("SOCKS5 UDP ASSOCIATE refused (code {})", h[1]);
+        }
+        let mut relay = match bnd {
+            Target::Ip(a) => a,
+            Target::Domain(..) => bail!("SOCKS5: unexpected domain relay address"),
+        };
+        if relay.ip().is_unspecified() {
+            relay.set_ip(proxy.ip());
+        }
+        let sock = UdpSocket::bind(if proxy.ip().is_loopback() {
+            "127.0.0.1:0"
+        } else {
+            "0.0.0.0:0"
+        })
+        .await?;
+        Ok::<_, anyhow::Error>((s, sock, relay))
+    };
+    tokio::time::timeout(Duration::from_secs(10), fut)
+        .await
+        .context("SOCKS5 UDP ASSOCIATE timed out")?
+}
+
+/// SOCKS5 UDP request header + payload (`RSV RSV FRAG ATYP ADDR PORT DATA`).
+pub fn wrap(ip: Ipv4Addr, port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(10 + payload.len());
+    v.extend_from_slice(&[0, 0, 0, 0x01]);
+    v.extend_from_slice(&ip.octets());
+    v.extend_from_slice(&port.to_be_bytes());
+    v.extend_from_slice(payload);
+    v
+}
+
+/// Strip the header: the source address (when IPv4) and the offset of the payload.
+pub fn unwrap(b: &[u8]) -> Option<(Option<std::net::SocketAddrV4>, usize)> {
+    if b.len() < 10 || b[2] != 0 {
+        return None; // fragments are not used by WireGuard
+    }
+    match b[3] {
+        0x01 => {
+            let ip = Ipv4Addr::new(b[4], b[5], b[6], b[7]);
+            let port = u16::from_be_bytes([b[8], b[9]]);
+            Some((Some(std::net::SocketAddrV4::new(ip, port)), 10))
+        }
+        0x04 if b.len() >= 22 => Some((None, 22)),
+        0x03 => {
+            let end = 5 + *b.get(4)? as usize + 2;
+            (b.len() >= end).then_some((None, end))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn udp_header_roundtrip() {
+        let w = wrap(Ipv4Addr::new(162, 159, 1, 2), 443, b"wg-packet");
+        assert_eq!(&w[..4], &[0, 0, 0, 1]);
+        let (src, start) = unwrap(&w).unwrap();
+        assert_eq!(src.unwrap().to_string(), "162.159.1.2:443");
+        assert_eq!(&w[start..], b"wg-packet");
+        assert!(
+            unwrap(&[0, 0, 1, 1, 1, 2, 3, 4, 0, 80]).is_none(),
+            "fragments"
+        );
+        assert!(unwrap(&[0, 0]).is_none());
+    }
+
+    /// A fake Aether: SOCKS5 UDP ASSOCIATE whose relay echoes every datagram back
+    /// (same header = same "source"). Records the destination port it was asked for.
+    async fn fake_aether() -> (SocketAddr, Arc<AtomicU16>) {
+        let seen = Arc::new(AtomicU16::new(0));
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let uaddr = udp.local_addr().unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let s2 = seen.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                tokio::select! {
+                    r = udp.recv_from(&mut buf) => {
+                        let (n, from) = r.unwrap();
+                        s2.store(u16::from_be_bytes([buf[8], buf[9]]), Ordering::Relaxed);
+                        udp.send_to(&buf[..n], from).await.unwrap();
+                    }
+                    r = tcp.accept() => {
+                        let (mut s, _) = r.unwrap();
+                        let mut g = [0u8; 3];
+                        s.read_exact(&mut g).await.unwrap();
+                        s.write_all(&[5, 0]).await.unwrap();
+                        let mut rq = [0u8; 10];
+                        s.read_exact(&mut rq).await.unwrap();
+                        assert_eq!(rq[1], 3, "UDP ASSOCIATE expected");
+                        let mut rep = vec![5, 0, 0, 1, 127, 0, 0, 1];
+                        rep.extend_from_slice(&uaddr.port().to_be_bytes());
+                        s.write_all(&rep).await.unwrap();
+                        tokio::spawn(async move {
+                            let mut b = [0u8; 1];
+                            let _ = s.read(&mut b).await; // hold the association open
+                        });
+                    }
+                }
+            }
+        });
+        (addr, seen)
+    }
+
+    #[tokio::test]
+    async fn wireguard_datagrams_travel_through_socks5_udp_associate_and_the_port_can_change() {
+        let (aether, seen) = fake_aether().await;
+        let relay = Relay::start(Upstream::Socks5(aether), Ipv4Addr::new(1, 2, 3, 4), 443)
+            .await
+            .unwrap();
+        let wg = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut b = [0u8; 64];
+        wg.send_to(b"handshake", relay.local).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), wg.recv_from(&mut b))
+            .await
+            .expect("echo")
+            .unwrap();
+        assert_eq!(&b[..n], b"handshake");
+        assert_eq!(seen.load(Ordering::Relaxed), 443);
+        // alternative port (Windscribe also answers on 80, 53, 123, 1194, 65142)
+        relay.set_port(123);
+        wg.send_to(b"again", relay.local).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), wg.recv_from(&mut b))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&b[..n], b"again");
+        assert_eq!(seen.load(Ordering::Relaxed), 123);
+        assert!(relay.stats.up.load(Ordering::Relaxed) >= 2);
+        assert!(relay.stats.down.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[tokio::test]
+    async fn direct_relay_only_accepts_the_node_address() {
+        let node = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let np = node.local_addr().unwrap().port();
+        let relay = Relay::start(Upstream::Direct, Ipv4Addr::LOCALHOST, np)
+            .await
+            .unwrap();
+        let wg = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        wg.send_to(b"ping", relay.local).await.unwrap();
+        let mut b = [0u8; 16];
+        let (n, from) = node.recv_from(&mut b).await.unwrap();
+        assert_eq!(&b[..n], b"ping");
+        node.send_to(b"pong", from).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), wg.recv_from(&mut b))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&b[..n], b"pong");
+    }
+
+    #[tokio::test]
+    async fn associate_reports_a_refusing_proxy() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut g = [0u8; 3];
+            s.read_exact(&mut g).await.unwrap();
+            s.write_all(&[5, 0]).await.unwrap();
+            let mut rq = [0u8; 10];
+            s.read_exact(&mut rq).await.unwrap();
+            s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        });
+        let e = associate(a).await.unwrap_err().to_string();
+        assert!(e.contains("refused"), "{e}");
+    }
+}

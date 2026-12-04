@@ -1,42 +1,66 @@
 # Changelog
 
-## Unreleased — work towards 0.4.0 (Windscribe)
+## 0.4.0 — 2026-12-04 (Windscribe)
 
-This branch is **not a release**: the Windscribe connection engines are not finished (see "Still open").
+Exactly **four** connection modes now: Aether only, Aether + Psiphon, **Windscribe only** and **Aether + Windscribe**.
+
+### Added
+- **`windscribe` mode (direct, near-zero overhead).** TUN: **Kernel WireGuard** `sepehrwg0` (MTU 1420) brought up by
+  `sepehr-helper` — the data path is the kernel: no `hev-socks5-tunnel`, no local bridge. Same policy routing as
+  before: table 7777, fwmark loop guard for the WireGuard socket, Iran + LAN bypass in `table ip sepehr_rt`,
+  IPv6/DNS leak guard, `sepehr_ks` kill switch, DNS = Windscribe's resolver (or the user's choice). Keys travel
+  only over the root-only helper socket and live in `0600` files under `/run/sepehr` for one `wg set` call.
+  Live statistics come from `/sys/class/net/sepehrwg0/statistics/{rx,tx}_bytes`; `monitor()` also watches the
+  interface and the WireGuard handshake age (a handshake older than 200 s reconnects).
+- **Userspace WireGuard** (`wgstack.rs`: `boringtun` + `smoltcp` + a local SOCKS5 server). It is the engine for
+  **system-proxy mode (no root)** and the **automatic fallback** when the `wireguard` module or `wg` is missing.
+  Its SOCKS5 port is the egress of the existing bridge (HTTP + SOCKS5, Iran bypass, ad blocking). DNS names are
+  resolved *inside* the tunnel.
+- **`aether_windscribe` mode (indirect, anti-DPI).** Aether comes up first with the same brain; Windscribe's
+  WireGuard UDP packets then travel through **Aether's own SOCKS5 `UDP ASSOCIATE`** (`wgudp.rs`, inner MTU 1280,
+  no TCP-over-TCP) via a local UDP relay. Works with the kernel interface (TUN) and the userspace engine (proxy).
+- **Alternative ports:** the chosen port first (443 by default), then 80, 53, 123, 1194 and 65142 until the
+  handshake completes (kernel: `wg set … endpoint` through the new helper command `wg_endpoint`; via Aether:
+  the relay's destination port changes).
+- **Live hot-switch Aether ↔ Aether + Windscribe** with Aether (stage 1) untouched: proxy mode swaps the bridge
+  egress; TUN swaps hev-socks5-tunnel for `sepehrwg0` (and back). On any failure it rolls back to the previous
+  mode; only if the TUN cannot be restored does the session reconnect. Every other change of mode reconnects.
+- **UI:** four-mode selector, chain diagram *You ← Windscribe ← Web* (direct) and *You ← Aether ← Windscribe ←
+  Web*, Windscribe account card (login with username/password, 2FA step, “log in through Aether”, plan, data-use
+  bar or “unlimited”, refresh, log out; it appears on Home when a Windscribe mode is chosen without login),
+  location list (Persian/English search, flags, favourites, Pro badge/lock for free accounts, WireGuard port
+  choice), Windscribe DNS setting, tray entries for all four modes. Israel is «فلسطین اشغالی» in every list.
+- **CLI:** `sepehr up` (alias of `connect`), `--mode windscribe|aether-windscribe`, `--ws-location`, `--ws-port`,
+  `--ws-dns`, `sepehr mode windscribe|aether-windscribe`, and `sepehr windscribe login|logout|status|locations`.
+- `crates/core/src/windscribe.rs`: account/API client (login + 2FA, SessionStatus, locations, WgConfigs).
+- Flags and Persian names for ten more Windscribe countries (AL, AM, BA, BY, GE, ID, KZ, MK, RU, SI).
+- Packages recommend `wireguard-tools`.
 
 ### Fixed
 - **`[hidden]` never won against `.btn { display:inline-flex }` / `.row { display:flex }`**, so `#btn-rotate`
   (even in Aether-only / disconnected) and `#row-ech`, `#row-lanpw` were always visible. `style.css` now has
   `[hidden] { display: none !important; }` and `check.js` fails if it is removed.
-- Persian translations (`msgFa`) for `Aether could not establish a tunnel: abandoned early: UDP carrier silent`
-  and for every Windscribe error (wrong password, 2FA needed / wrong, rate limit, disabled account, expired
-  session, CAPTCHA, key limit, quota used up, network error, not logged in).
+- Persian translations (`msgFa`) for the Aether UDP-carrier error and for every Windscribe error.
+- The tray's “change server” item is only enabled for Aether + Psiphon (it replaces Psiphon only).
+- Anti-WebRTC (which blocks the user's UDP) is not applied together with a Windscribe mode, because the
+  WireGuard engine itself needs UDP.
 
-### Added
-- `crates/core/src/windscribe.rs` — Windscribe account/API client in pure Rust, modelled on the open-source
-  `Windscribe/Desktop-App` and `Windscribe/wsnet`: login with 2FA (errors 1340/1341), `SessionStatus`
-  (free/Pro, `traffic_used`/`traffic_max`, reset date), logout, locations + nodes (free vs Pro data centres),
-  `WgConfigs/init` + `WgConfigs/connect`, client-address derivation from `HashedCIDR`, key generation.
-  Direct first, then through the local Aether SOCKS5 port when the network is filtered (`Route::Aether` for
-  "log in via Aether"). Session file `~/.local/share/sepehr/windscribe.json` is written with mode 0600; the
-  password is never stored; private keys / session hash are redacted from `Debug` and from `log::redact`.
-- `sepehr windscribe login | logout | status | locations`.
-- `sepehr-helper`: **Kernel WireGuard backend** for the TUN path (`UpParams.wg`): `sepehrwg0` (`ip link add … type
-  wireguard`, `wg set` with key *files* in `/run/sepehr` (0600, deleted at once), `fwmark`), same table 7777,
-  fwmark loop guard, `sepehr_rt` Iran/LAN bypass, IPv6/DNS guard and `sepehr_ks` kill switch as `sepehr0`.
-  Needs `wireguard-tools` (`wg`). `print-nft --wg` + CI now validate every ruleset for `sepehrwg0` too.
+### Tests / CI
+- New unit tests: userspace tunnel end-to-end (handshake + SOCKS5 CONNECT through boringtun/smoltcp against a fake
+  node), SOCKS5 UDP ASSOCIATE relay (and port change), WireGuard parameters (`sepehrwg0`, MTU 1420/1280, DNS,
+  endpoint, fwmark), routing/nft built from the session's own parameters, port search, handshake age parsing, the
+  live-switch planner and rollback semantics, four-mode config round trips, CLI flags, UI product rules.
+- CI validates every ruleset of both `sepehr0` and `sepehrwg0` (aether and chain flavour) with
+  `sudo unshare -n nft -c -f`.
 
-### Still open (not implemented in this branch)
-- `Mode::Windscribe` / `Mode::AetherWindscribe` in `sepehr-core`'s session (the helper backend above is not
-  driven by a session yet), so there are no `--mode windscribe` flags and no tray / home-page selector.
-- Userspace WireGuard (boringtun + TCP/IP stack) for system-proxy mode and as fallback without the kernel module.
-- WireGuard over Aether's SOCKS5 UDP ASSOCIATE (MTU 1280) and the live Aether ↔ Aether + Windscribe switch.
-- GUI: Windscribe account card, location tab, Tauri commands.
-- Direct netlink instead of `wg`; `wireguard-tools` is not yet listed in the packages.
-- The public Windscribe sources contain **no** alternate "CircumventCensorship" API domains (only
-  `api.windscribe.com`); `Api::extra_domains` is the hook, the real fallback is Aether.
-- The login endpoint may demand a CAPTCHA (the official app solves it in its UI); this is reported as such.
-- None of the Windscribe endpoints were exercised against the live service (no account available).
+### Known limits
+- The Windscribe endpoints were exercised only against fakes (no Windscribe account was available while
+  developing); the login may demand a CAPTCHA, which is reported as such.
+- Kernel WireGuard needs `wireguard-tools` (`wg`) and the module; without them the userspace engine is used.
+- The userspace engine carries TCP (and in-tunnel DNS); UDP/QUIC from applications is dropped in proxy mode as
+  it is with Psiphon. Kernel WireGuard carries everything.
+- Windscribe-only on Kernel WireGuard has no local bridge, so LAN sharing is not available in that combination.
+- The public Windscribe sources contain no alternate API domains; Aether is the fallback route to the API.
 
 ## 0.3.0
 

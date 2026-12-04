@@ -62,9 +62,11 @@
         </div>
 
         <div class="switches">
-          <div class="seg" id="seg-mode">
+          <div class="seg four" id="seg-mode">
             <button data-v="aether" data-i18n="mode_aether">اتر خالی</button>
             <button data-v="chain" data-i18n="mode_chain">اتر + سایفون</button>
+            <button data-v="windscribe" data-i18n="mode_windscribe">ویندسکرایب خالی</button>
+            <button data-v="aether_windscribe" data-i18n="mode_aether_windscribe">اتر + ویندسکرایب</button>
           </div>
           <div class="seg" id="seg-routing">
             <button data-v="proxy" data-i18n="routing_proxy">پروکسی سیستم</button>
@@ -77,6 +79,8 @@
           </div>
         </div>
 
+        <div id="ws-quick-slot"></div>
+
         <div class="card glass chain-card">
           <svg id="chain-svg" viewBox="0 0 400 86" preserveAspectRatio="xMidYMid meet" dir="ltr">
             <g id="chain-links">
@@ -88,8 +92,8 @@
               <path class="flow" id="f-3" d="M302 38H338" />
             </g>
             <g class="node" id="n-you"><circle cx="40" cy="38" r="22" /><text x="40" y="42" id="t-you">You</text></g>
-            <g class="node" id="n-s1"><circle cx="160" cy="38" r="22" /><text x="160" y="42">Aether</text></g>
-            <g class="node psi" id="n-s2"><circle cx="280" cy="38" r="22" /><text x="280" y="42">Psiphon</text></g>
+            <g class="node" id="n-s1"><circle cx="160" cy="38" r="22" /><text x="160" y="42" id="t-s1">Aether</text></g>
+            <g class="node psi" id="n-s2"><circle cx="280" cy="38" r="22" /><text x="280" y="42" id="t-s2">Psiphon</text></g>
             <g class="node" id="n-net"><circle cx="360" cy="38" r="22" /><text x="360" y="42" id="t-net">Web</text></g>
             <text class="cap" x="40" y="80" id="c-you"></text>
             <text class="cap" x="160" y="80" id="c-s1"></text>
@@ -142,13 +146,14 @@
       <!-- ============================= REGIONS ============================= -->
       <section class="view" id="view-regions">
         <div class="card glass">
-          <h3 data-i18n="region">کشور خروجی سایفون</h3>
+          <h3 id="region-title" data-i18n="region">کشور خروجی سایفون</h3>
           <p class="hint" id="region-hint"></p>
           <label class="search">
             <svg><use href="#i-search" /></svg>
             <input id="region-search" type="search" data-i18n-ph="search" placeholder="جستجو…" autocomplete="off" />
           </label>
         </div>
+        <div id="psi-regions">
         <div class="card glass" id="fav-card" hidden>
           <h4><svg class="mini gold"><use href="#i-star" /></svg> <span data-i18n="favorites">علاقه‌مندی‌ها</span></h4>
           <div class="region-list" id="fav-list"></div>
@@ -156,6 +161,24 @@
         <div class="card glass">
           <h4 data-i18n="all_regions">همه کشورها</h4>
           <div class="region-list" id="region-list" role="listbox"></div>
+        </div>
+        </div>
+        <div id="ws-regions" hidden>
+          <div class="card glass">
+            <div class="row">
+              <div class="row-t"><b data-i18n="ws_port">پورت WireGuard</b><small data-i18n="ws_port_hint">...</small></div>
+              <select id="ws-port" class="input" dir="ltr"></select>
+            </div>
+            <div class="sw-row"><button class="btn small ghost" id="btn-ws-locs" data-i18n="ws_reload">بروزرسانی فهرست</button></div>
+          </div>
+          <div class="card glass" id="ws-fav-card" hidden>
+            <h4><svg class="mini gold"><use href="#i-star" /></svg> <span data-i18n="favorites">علاقه‌مندی‌ها</span></h4>
+            <div class="region-list" id="ws-fav-list"></div>
+          </div>
+          <div class="card glass">
+            <h4 data-i18n="all_regions">همه کشورها</h4>
+            <div class="region-list" id="ws-list" role="listbox"></div>
+          </div>
         </div>
       </section>
 
@@ -168,6 +191,37 @@
             <button class="btn" id="btn-upd-check" data-i18n="upd_check">بررسی نسخه جدید</button>
           </div>
           <div class="upd-box" id="upd-box" hidden></div>
+        </div>
+
+        <div id="ws-settings-slot">
+          <div class="card glass" id="ws-card">
+            <h3 data-i18n="ws_title">حساب ویندسکرایب</h3>
+            <p class="hint" data-i18n="ws_note">...</p>
+            <div id="ws-login">
+              <div class="ws-form">
+                <input id="ws-user" class="input" dir="ltr" autocomplete="username" data-i18n-ph="ws_user" placeholder="Username" />
+                <input id="ws-pass" class="input" dir="ltr" type="password" autocomplete="current-password" data-i18n-ph="ws_pass" placeholder="Password" />
+                <input id="ws-2fa" class="input" dir="ltr" inputmode="numeric" autocomplete="one-time-code" data-i18n-ph="ws_2fa" placeholder="2FA" hidden />
+              </div>
+              <label class="check"><input type="checkbox" id="ws-via" /> <span data-i18n="ws_via_aether">ورود از طریق اتر</span></label>
+              <div class="sw-row"><button class="btn" id="btn-ws-login" data-i18n="ws_login">ورود</button></div>
+            </div>
+            <div id="ws-account" hidden>
+              <div class="row">
+                <div class="row-t"><b id="ws-name" dir="ltr"></b><small id="ws-email" dir="ltr"></small></div>
+                <span class="badge" id="ws-plan"></span>
+              </div>
+              <div class="usage">
+                <div class="bar" id="ws-barwrap"><i id="ws-bar"></i></div>
+                <div class="usage-t"><span data-i18n="ws_usage">حجم مصرفی</span><b id="ws-usage" dir="ltr"></b></div>
+                <small class="sub" id="ws-reset"></small>
+              </div>
+              <div class="sw-row">
+                <button class="btn small" id="btn-ws-refresh" data-i18n="ws_refresh">بروزرسانی وضعیت</button>
+                <button class="btn small ghost" id="btn-ws-logout" data-i18n="ws_logout">خروج از حساب</button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="card glass">
@@ -214,6 +268,10 @@
             <div class="row-t"><b data-i18n="lan_password">گذرواژه اشتراک LAN</b><small data-i18n="lan_user">نام کاربری: sepehr</small></div>
             <input id="in-lanpw" class="input" dir="ltr" />
           </div>
+          <div class="row">
+            <div class="row-t"><b data-i18n="ws_dns">DNS ویندسکرایب</b><small data-i18n="ws_dns_hint">...</small></div>
+            <input id="in-wsdns" class="input" dir="ltr" placeholder="10.255.255.1" />
+          </div>
           <div class="row col" id="row-split">
             <div class="row-t"><b data-i18n="split_title">Split Tunneling</b><small data-i18n="split_hint">IP، CIDR یا دامنه: مستقیم (بدون تونل) یا مسدود. IP/CIDR فقط در حالت TUN اثر دارد.</small></div>
             <div class="add-row">
@@ -241,7 +299,7 @@
             <pre class="code" id="env-box" dir="ltr"></pre>
           </div>
         </details>
-        <p class="foot" dir="ltr">Sepehr <span id="ver2"></span> · Linux · Aether + Psiphon</p>
+        <p class="foot" dir="ltr">Sepehr <span id="ver2"></span> · Linux · Aether + Psiphon + Windscribe</p>
       </section>
 
       <!-- ============================ DIAGNOSTICS ============================ -->

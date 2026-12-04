@@ -91,6 +91,11 @@ pub enum Request {
     SetChain {
         chain: bool,
     },
+    /// Kernel WireGuard only: point the peer at another `ip:port` (alternative
+    /// Windscribe ports) without touching the interface, routes or kill switch.
+    WgEndpoint {
+        endpoint: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -227,6 +232,11 @@ mod tests {
     fn requests_use_snake_case_tags() {
         let j = serde_json::to_string(&Request::BlockUdp { uid: 1000 }).unwrap();
         assert_eq!(j, r#"{"cmd":"block_udp","uid":1000}"#);
+        let j = serde_json::to_string(&Request::WgEndpoint {
+            endpoint: "1.2.3.4:80".into(),
+        })
+        .unwrap();
+        assert_eq!(j, r#"{"cmd":"wg_endpoint","endpoint":"1.2.3.4:80"}"#);
         let back: Request = serde_json::from_str(r#"{"cmd":"down"}"#).unwrap();
         assert_eq!(back, Request::Down);
         let j = serde_json::to_string(&Request::BypassAdd {

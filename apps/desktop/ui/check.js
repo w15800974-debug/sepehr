@@ -24,6 +24,16 @@ if (window.FA_COUNTRIES.IL !== "فلسطین اشغالی") fail("IL must be sho
 if (!/FA_COUNTRIES/.test(js)) fail("app.js must use FA_COUNTRIES");
 if (Object.keys(window.FA_COUNTRIES).length < 55) fail("FA_COUNTRIES incomplete");
 
+// v0.4.0: exactly four connection modes, the Windscribe account card and location list
+const modeBtns = [...html.matchAll(/<button data-v="([a-z_]+)" data-i18n="mode_[a-z_]+"/g)].map((m) => m[1]);
+if (JSON.stringify(modeBtns) !== JSON.stringify(["aether", "chain", "windscribe", "aether_windscribe"])) fail("seg-mode must offer exactly the four modes, got " + modeBtns);
+for (const id of ["ws-card", "ws-user", "ws-pass", "ws-2fa", "ws-via", "btn-ws-login", "btn-ws-logout", "btn-ws-refresh", "ws-bar", "ws-plan", "ws-usage", "ws-port", "ws-list", "ws-fav-list", "ws-quick-slot"]) if (!ids.has(id)) fail("index.html lacks #" + id);
+if (!/wsCountry/.test(js) || !/faName\(\(loc\.cc/.test(js)) fail("Windscribe locations must use FA_COUNTRIES (IL = «فلسطین اشغالی»)");
+if (!/invoke\("ws_login"/.test(js) || !/need_2fa/.test(js)) fail("the login form must support the 2FA step");
+if (!/layoutChain/.test(js)) fail("the chain diagram must adapt to the direct Windscribe mode");
+for (const k of ["mode_windscribe", "mode_aether_windscribe", "ws_via_aether", "ws_unlimited"]) if (!fa.includes(k)) fail("missing i18n key " + k);
+if (/windows|darwin|macos/i.test(js)) fail("Linux-only: no Windows/macOS code in the UI");
+
 // v0.4.0: `hidden` must always win over class display rules
 if (!/\[hidden\]\s*\{\s*display\s*:\s*none\s*!important/.test(css)) fail("style.css needs [hidden] { display: none !important; }");
 for (const k of ["UDP carrier silent", "2FA", "CAPTCHA"]) if (!js.includes(k)) fail("msgFa lacks a translation for: " + k);
