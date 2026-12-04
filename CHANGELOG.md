@@ -41,6 +41,9 @@ Exactly **four** connection modes now: Aether only, Aether + Psiphon, **Windscri
   (even in Aether-only / disconnected) and `#row-ech`, `#row-lanpw` were always visible. `style.css` now has
   `[hidden] { display: none !important; }` and `check.js` fails if it is removed.
 - Persian translations (`msgFa`) for the Aether UDP-carrier error and for every Windscribe error.
+- **Fast Aether crashes lost their real reason** (a race: `wait_ready` saw the dead process before the stderr reader
+  delivered the last line, which also made `readiness_gate_ignores_an_open_but_silent_port_and_stops_on_exit` flaky on CI);
+  it now waits up to 400 ms for the fatal line.
 - The tray's “change server” item is only enabled for Aether + Psiphon (it replaces Psiphon only).
 - Anti-WebRTC (which blocks the user's UDP) is not applied together with a Windscribe mode, because the
   WireGuard engine itself needs UDP.
