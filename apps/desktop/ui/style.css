@@ -209,3 +209,6 @@ html.hidden-window *, html.hidden-window *::before, html.hidden-window *::after 
 .tag button { border: 0; background: transparent; color: var(--bad); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 6px; }
 .add-row { display: flex; gap: 6px; margin-top: 6px; } .add-row .input { flex: 1; min-width: 0; }
 select.input { appearance: auto; }
+
+/* ---- 0.4.0: the HTML `hidden` attribute must beat .btn / .row (display:inline-flex / flex) ---- */
+[hidden] { display: none !important; }

@@ -240,3 +240,11 @@ scripts/package.sh v0.3.0
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) and [CHANGELOG.md](CHANGELOG.md). Licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (published with each release);
 psiphon-tunnel-core is GPL-3.0 and runs as a separate process.
+
+
+## Windscribe (work in progress, branch `v0.4.0-wip`)
+
+Account commands already work from the CLI (`sepehr windscribe login|status|locations|logout`, password via
+`$SEPEHR_WS_PASSWORD` or a hidden prompt; `--via-aether` sends the login only through the running Aether proxy).
+The helper can bring up a Kernel WireGuard interface `sepehrwg0` (needs `wireguard-tools`). Connecting with the
+Windscribe modes from the app is **not finished yet** — see CHANGELOG.md, "Still open".

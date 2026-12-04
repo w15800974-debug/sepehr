@@ -31,9 +31,43 @@ pub struct UpParams {
     pub hev_bin: Option<String>,
     /// IPs of the physical carrier that must never be routed into the TUN (optional).
     pub keep_direct: Vec<String>,
+    /// Windscribe direct mode: bring up a Kernel WireGuard interface instead of
+    /// hev-socks5-tunnel (no proxy, no local bridge on the data path).
+    #[serde(default)]
+    pub wg: Option<WgParams>,
+}
+
+/// Kernel WireGuard peer for `sepehrwg0`. The private key travels over the
+/// local root-only Unix socket once and is never printed (`Debug` redacts it).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WgParams {
+    pub private_key: String,
+    pub preshared_key: String,
+    pub peer_public_key: String,
+    /// `ip:port` of the Windscribe node (or the local UDP relay in front of Aether).
+    pub endpoint: String,
+    /// Client address, `a.b.c.d/32`.
+    pub address: String,
+    /// Resolver inside the tunnel (Windscribe's `10.255.255.1` or the user's choice).
+    pub dns: String,
+    pub keepalive: u16,
+}
+
+impl std::fmt::Debug for WgParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgParams")
+            .field("private_key", &"<redacted>")
+            .field("preshared_key", &"<redacted>")
+            .field("peer_public_key", &self.peer_public_key)
+            .field("endpoint", &self.endpoint)
+            .field("address", &self.address)
+            .field("dns", &self.dns)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Ping,

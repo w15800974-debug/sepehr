@@ -24,6 +24,10 @@ if (window.FA_COUNTRIES.IL !== "فلسطین اشغالی") fail("IL must be sho
 if (!/FA_COUNTRIES/.test(js)) fail("app.js must use FA_COUNTRIES");
 if (Object.keys(window.FA_COUNTRIES).length < 55) fail("FA_COUNTRIES incomplete");
 
+// v0.4.0: `hidden` must always win over class display rules
+if (!/\[hidden\]\s*\{\s*display\s*:\s*none\s*!important/.test(css)) fail("style.css needs [hidden] { display: none !important; }");
+for (const k of ["UDP carrier silent", "2FA", "CAPTCHA"]) if (!js.includes(k)) fail("msgFa lacks a translation for: " + k);
+
 // GPU / CPU rules (v0.3.0)
 if (/backdrop-filter/.test(css)) fail("style.css must not use backdrop-filter");
 if (/drop-shadow\(/.test(css)) fail("style.css must not use drop-shadow()");

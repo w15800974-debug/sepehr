@@ -3,7 +3,7 @@
 //! Every argument that reaches a command line is validated first; nothing is
 //! ever passed through a shell.
 use anyhow::{anyhow, bail, Context, Result};
-use sepehr_core::ipc::UpParams;
+use sepehr_core::ipc::{UpParams, WgParams};
 use sepehr_core::routes::CidrSet;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -32,7 +32,8 @@ const NM_DROPIN: &str = "/run/NetworkManager/conf.d/90-sepehr-dns.conf";
 const RP_ALL: &str = "/proc/sys/net/ipv4/conf/all/rp_filter";
 
 pub struct Tun {
-    hev: Child,
+    /// `None` for the Kernel WireGuard backend (no relay process at all).
+    hev: Option<Child>,
     name: String,
     resolver: Resolver,
     rp_all: Option<String>,
@@ -160,17 +161,26 @@ pub fn validate(p: &UpParams) -> Result<(SocketAddr, Ipv4Addr)> {
     if p.mark == 0 || p.mark > 0xffff || p.mark == BYPASS_MARK {
         bail!("invalid fwmark");
     }
-    let relay: SocketAddr = p
-        .relay_socks
-        .parse()
-        .map_err(|_| anyhow!("invalid relay address"))?;
+    let relay: SocketAddr = if p.wg.is_some() {
+        SocketAddr::from(([127, 0, 0, 1], 1)) // unused by the Kernel WireGuard backend
+    } else {
+        p.relay_socks
+            .parse()
+            .map_err(|_| anyhow!("invalid relay address"))?
+    };
     if !relay.ip().is_loopback() {
         bail!("the relay must be a loopback address");
     }
-    let dns: Ipv4Addr = p
-        .dns_virtual
-        .parse()
-        .map_err(|_| anyhow!("invalid virtual DNS"))?;
+    let dns: Ipv4Addr = match &p.wg {
+        Some(w) => {
+            validate_wg(w)?;
+            w.dns.parse().map_err(|_| anyhow!("invalid tunnel DNS"))?
+        }
+        None => p
+            .dns_virtual
+            .parse()
+            .map_err(|_| anyhow!("invalid virtual DNS"))?,
+    };
     if !(p.bypass_cidrs.iter().chain(p.keep_direct.iter())).all(|c| valid_cidr(c)) {
         bail!("invalid CIDR in bypass list");
     }
@@ -336,12 +346,12 @@ pub fn set_chain(p: &UpParams) -> Result<()> {
 
 /// Every ruleset the helper can generate, for `nft -c` in CI (`print-nft`).
 /// Uses the real built-in Iran CIDR list so the interval set is exercised.
-pub fn print_all_rulesets(chain: bool) -> Vec<(&'static str, String)> {
+pub fn print_all_rulesets(chain: bool, wg: bool) -> Vec<(&'static str, String)> {
     let mut p = UpParams {
         relay_socks: "127.0.0.1:18181".into(),
         mark: 0xff,
         mtu: 1280,
-        tun_name: "sepehr0".into(),
+        tun_name: if wg { "sepehrwg0" } else { "sepehr0" }.into(),
         dns_virtual: "198.18.0.2".into(),
         chain,
         kill_switch: true,
@@ -349,6 +359,7 @@ pub fn print_all_rulesets(chain: bool) -> Vec<(&'static str, String)> {
         bypass_uids: vec![1000],
         hev_bin: None,
         keep_direct: vec![],
+        wg: None,
     };
     p.bypass_cidrs
         .extend(sepehr_core::routes::RouteIndex::builtin_iran_cidrs());
@@ -566,6 +577,9 @@ pub fn up(p: &UpParams) -> Result<Tun> {
     fs::create_dir_all(RUN_DIR)?;
     cleanup_stale(); // never stack on top of leftovers
     let rp_all = rp_all_relax();
+    if let Some(wg) = &p.wg {
+        return up_wg(p, wg, rp_all, dns);
+    }
     let hev_bin = match find_trusted_binary("hev-socks5-tunnel") {
         Some(b) => b,
         None => {
@@ -631,7 +645,7 @@ pub fn up(p: &UpParams) -> Result<Tun> {
                     .to_string(),
             );
             Ok(Tun {
-                hev,
+                hev: Some(hev),
                 name,
                 resolver,
                 rp_all,
@@ -640,6 +654,175 @@ pub fn up(p: &UpParams) -> Result<Tun> {
         Err(e) => {
             let _ = hev.kill();
             let _ = hev.wait();
+            teardown_system(&name, Some(&route_batch(p, false)), rp_all.as_deref());
+            Err(e)
+        }
+    }
+}
+
+/// Strict checks for everything that reaches the `wg`/`ip` command lines.
+pub fn validate_wg(w: &WgParams) -> Result<()> {
+    let key = |k: &str| {
+        k.len() == 44
+            && k.ends_with('=')
+            && k[..43]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/')
+    };
+    if !key(&w.private_key) || !key(&w.peer_public_key) {
+        bail!("invalid WireGuard key");
+    }
+    if !w.preshared_key.is_empty() && !key(&w.preshared_key) {
+        bail!("invalid WireGuard preshared key");
+    }
+    let ep: SocketAddr = w
+        .endpoint
+        .parse()
+        .map_err(|_| anyhow!("invalid WireGuard endpoint"))?;
+    if !ep.is_ipv4() || ep.port() == 0 {
+        bail!("the WireGuard endpoint must be IPv4 with a port");
+    }
+    let (ip, bits) = w
+        .address
+        .split_once('/')
+        .ok_or_else(|| anyhow!("invalid tunnel address"))?;
+    if ip.parse::<Ipv4Addr>().is_err() || bits.parse::<u8>().map(|b| b > 32).unwrap_or(true) {
+        bail!("invalid tunnel address");
+    }
+    if w.keepalive > 600 {
+        bail!("invalid keepalive");
+    }
+    Ok(())
+}
+
+/// The `wg set` argument list. Keys are passed as **file paths** (never on the
+/// command line, where `ps` could see them).
+pub fn wg_set_args(
+    p: &UpParams,
+    w: &WgParams,
+    key_file: &str,
+    psk_file: Option<&str>,
+) -> Vec<String> {
+    let mut a: Vec<String> = vec![
+        "set".into(),
+        p.tun_name.clone(),
+        "private-key".into(),
+        key_file.into(),
+        "fwmark".into(),
+        p.mark.to_string(),
+        "peer".into(),
+        w.peer_public_key.clone(),
+    ];
+    if let Some(f) = psk_file {
+        a.push("preshared-key".into());
+        a.push(f.into());
+    }
+    a.extend([
+        "endpoint".into(),
+        w.endpoint.clone(),
+        "allowed-ips".into(),
+        "0.0.0.0/0".into(),
+        "persistent-keepalive".into(),
+        w.keepalive.max(1).to_string(),
+    ]);
+    a
+}
+
+/// Create a 0600 file under `/run/sepehr` holding a secret.
+fn write_secret(name: &str, secret: &str) -> Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = Path::new(RUN_DIR).join(name);
+    let _ = fs::remove_file(&path);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    f.write_all(secret.as_bytes())?;
+    f.write_all(b"\n")?;
+    Ok(path)
+}
+
+/// Kernel WireGuard backend: `sepehrwg0` + the same policy routing, bypass set,
+/// IPv6/DNS guard and kill switch as the hev backend. The WireGuard UDP socket
+/// carries `fwmark`, so it can never be routed into the tunnel it belongs to.
+fn up_wg(p: &UpParams, w: &WgParams, rp_all: Option<String>, dns: Ipv4Addr) -> Result<Tun> {
+    if !have("wg") {
+        rp_all_restore(rp_all.as_deref());
+        bail!("kernel WireGuard is unavailable: 'wg' (wireguard-tools) is not installed");
+    }
+    let name = p.tun_name.clone();
+    let result = (|| -> Result<Resolver> {
+        let _ = Command::new("modprobe")
+            .arg("wireguard")
+            .stderr(Stdio::null())
+            .status();
+        run("ip", &["link", "add", "dev", &name, "type", "wireguard"])
+            .map_err(|e| anyhow!("kernel WireGuard is unavailable: {e}"))?;
+        let key = write_secret("wg.key", &w.private_key)?;
+        let psk = if w.preshared_key.is_empty() {
+            None
+        } else {
+            Some(write_secret("wg.psk", &w.preshared_key)?)
+        };
+        let args = wg_set_args(
+            p,
+            w,
+            &key.display().to_string(),
+            psk.as_ref().map(|f| f.display().to_string()).as_deref(),
+        );
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let r = run("wg", &refs);
+        // the secrets live on disk for the duration of one command only
+        let _ = fs::remove_file(&key);
+        if let Some(f) = &psk {
+            let _ = fs::remove_file(f);
+        }
+        r?;
+        run("ip", &["addr", "add", &w.address, "dev", &name])?;
+        run(
+            "ip",
+            &["link", "set", "dev", &name, "mtu", &p.mtu.to_string(), "up"],
+        )?;
+        let _ = fs::write(rp_iface_path(&name), "0");
+        run(
+            "ip",
+            &[
+                "route",
+                "replace",
+                "default",
+                "dev",
+                &name,
+                "table",
+                &TABLE.to_string(),
+            ],
+        )?;
+        nft_apply(&nft_route(p, sepehr_gid()))?;
+        ip_batch(&route_batch(p, true), false)?;
+        nft_apply(&nft_main(p))?;
+        if p.kill_switch {
+            nft_apply(&nft_killswitch(p))?;
+        }
+        set_dns(&name, dns)
+    })();
+    match result {
+        Ok(resolver) => {
+            let _ = fs::write(
+                Path::new(RUN_DIR).join("state.json"),
+                serde_json::json!({"tun": name, "batch": route_batch(p, false), "rp_all": rp_all})
+                    .to_string(),
+            );
+            Ok(Tun {
+                hev: None,
+                name,
+                resolver,
+                rp_all,
+            })
+        }
+        Err(e) => {
+            let _ = fs::remove_file(Path::new(RUN_DIR).join("wg.key"));
+            let _ = fs::remove_file(Path::new(RUN_DIR).join("wg.psk"));
             teardown_system(&name, Some(&route_batch(p, false)), rp_all.as_deref());
             Err(e)
         }
@@ -666,18 +849,24 @@ fn teardown_system(name: &str, batch: Option<&str>, rp_all: Option<&str>) {
 
 impl Tun {
     pub fn pid(&self) -> u32 {
-        self.hev.id()
+        self.hev.as_ref().map(|h| h.id()).unwrap_or(0)
     }
 
+    /// hev-socks5-tunnel running, or (Kernel WireGuard) the interface still exists.
     pub fn alive(&mut self) -> bool {
-        matches!(self.hev.try_wait(), Ok(None))
+        match self.hev.as_mut() {
+            Some(h) => matches!(h.try_wait(), Ok(None)),
+            None => Path::new(&format!("/sys/class/net/{}", self.name)).exists(),
+        }
     }
 
     /// Idempotent full teardown.
     pub fn down(mut self, p: &UpParams) {
         restore_dns(&mut self.resolver, &self.name);
-        let _ = self.hev.kill();
-        let _ = self.hev.wait();
+        if let Some(h) = self.hev.as_mut() {
+            let _ = h.kill();
+            let _ = h.wait();
+        }
         teardown_system(
             &self.name,
             Some(&route_batch(p, false)),
@@ -782,6 +971,7 @@ mod tests {
             bypass_uids: vec![1000],
             hev_bin: Some("/evil".into()),
             keep_direct: vec![],
+            wg: None,
         }
     }
 
@@ -802,7 +992,7 @@ mod tests {
     #[test]
     fn every_ruleset_is_generated_for_ci() {
         for chain in [false, true] {
-            let all = print_all_rulesets(chain);
+            let all = print_all_rulesets(chain, false);
             assert_eq!(all.len(), 5);
             assert!(all.iter().all(|(_, r)| r.contains("table ")));
         }
@@ -933,5 +1123,75 @@ mod tests {
             "Iran/LAN bypass survives the kill switch"
         );
         assert!(nft_block_udp(1000).contains("19302-19309"));
+    }
+
+    fn wg_params() -> WgParams {
+        let k = "A".repeat(43) + "=";
+        WgParams {
+            private_key: k.clone(),
+            preshared_key: k.clone(),
+            peer_public_key: "B".repeat(43) + "=",
+            endpoint: "203.0.113.9:443".into(),
+            address: "100.64.3.4/32".into(),
+            dns: "10.255.255.1".into(),
+            keepalive: 25,
+        }
+    }
+
+    #[test]
+    fn kernel_wg_args_use_key_files_fwmark_and_the_chosen_endpoint() {
+        let mut p = params();
+        p.tun_name = "sepehrwg0".into();
+        p.mtu = 1420;
+        let w = wg_params();
+        let a = wg_set_args(&p, &w, "/run/sepehr/wg.key", Some("/run/sepehr/wg.psk"));
+        let j = a.join(" ");
+        assert!(j.starts_with("set sepehrwg0 private-key /run/sepehr/wg.key fwmark 255 peer "));
+        assert!(j.contains("preshared-key /run/sepehr/wg.psk"));
+        assert!(
+            j.contains("endpoint 203.0.113.9:443 allowed-ips 0.0.0.0/0 persistent-keepalive 25")
+        );
+        // the private key itself is never an argument
+        assert!(!a.contains(&w.private_key));
+        let none = wg_set_args(&p, &w, "/k", None);
+        assert!(!none.join(" ").contains("preshared-key"));
+    }
+
+    #[test]
+    fn kernel_wg_validation_rejects_injection_and_ipv6() {
+        assert!(validate_wg(&wg_params()).is_ok());
+        for bad in [
+            |w: &mut WgParams| w.private_key = "x; rm -rf /".into(),
+            |w: &mut WgParams| w.endpoint = "[::1]:443".into(),
+            |w: &mut WgParams| w.endpoint = "1.2.3.4:0".into(),
+            |w: &mut WgParams| w.address = "1.2.3.4".into(),
+            |w: &mut WgParams| w.address = "1.2.3.4/99".into(),
+            |w: &mut WgParams| w.keepalive = 9999,
+        ] {
+            let mut w = wg_params();
+            bad(&mut w);
+            assert!(validate_wg(&w).is_err());
+        }
+        let mut p = params();
+        p.tun_name = "sepehrwg0".into();
+        p.relay_socks = "not an address".into(); // irrelevant for Kernel WireGuard
+        p.wg = Some(wg_params());
+        let (_, dns) = validate(&p).unwrap();
+        assert_eq!(dns, "10.255.255.1".parse::<Ipv4Addr>().unwrap());
+        let dbg = format!("{:?}", p.wg.as_ref().unwrap());
+        assert!(dbg.contains("redacted") && !dbg.contains(&"A".repeat(43)));
+    }
+
+    #[test]
+    fn every_ruleset_is_also_generated_for_sepehrwg0() {
+        for chain in [false, true] {
+            let all = print_all_rulesets(chain, true);
+            let main = &all.iter().find(|(n, _)| *n == "main").unwrap().1;
+            assert!(main.contains("oifname != \"sepehrwg0\""));
+            let ks = &all.iter().find(|(n, _)| *n == "killswitch").unwrap().1;
+            assert!(
+                ks.contains("oifname \"sepehrwg0\" accept") && ks.contains("meta mark 0xff accept")
+            );
+        }
     }
 }

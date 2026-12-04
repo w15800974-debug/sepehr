@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased — work towards 0.4.0 (Windscribe)
+
+This branch is **not a release**: the Windscribe connection engines are not finished (see "Still open").
+
+### Fixed
+- **`[hidden]` never won against `.btn { display:inline-flex }` / `.row { display:flex }`**, so `#btn-rotate`
+  (even in Aether-only / disconnected) and `#row-ech`, `#row-lanpw` were always visible. `style.css` now has
+  `[hidden] { display: none !important; }` and `check.js` fails if it is removed.
+- Persian translations (`msgFa`) for `Aether could not establish a tunnel: abandoned early: UDP carrier silent`
+  and for every Windscribe error (wrong password, 2FA needed / wrong, rate limit, disabled account, expired
+  session, CAPTCHA, key limit, quota used up, network error, not logged in).
+
+### Added
+- `crates/core/src/windscribe.rs` — Windscribe account/API client in pure Rust, modelled on the open-source
+  `Windscribe/Desktop-App` and `Windscribe/wsnet`: login with 2FA (errors 1340/1341), `SessionStatus`
+  (free/Pro, `traffic_used`/`traffic_max`, reset date), logout, locations + nodes (free vs Pro data centres),
+  `WgConfigs/init` + `WgConfigs/connect`, client-address derivation from `HashedCIDR`, key generation.
+  Direct first, then through the local Aether SOCKS5 port when the network is filtered (`Route::Aether` for
+  "log in via Aether"). Session file `~/.local/share/sepehr/windscribe.json` is written with mode 0600; the
+  password is never stored; private keys / session hash are redacted from `Debug` and from `log::redact`.
+- `sepehr windscribe login | logout | status | locations`.
+- `sepehr-helper`: **Kernel WireGuard backend** for the TUN path (`UpParams.wg`): `sepehrwg0` (`ip link add … type
+  wireguard`, `wg set` with key *files* in `/run/sepehr` (0600, deleted at once), `fwmark`), same table 7777,
+  fwmark loop guard, `sepehr_rt` Iran/LAN bypass, IPv6/DNS guard and `sepehr_ks` kill switch as `sepehr0`.
+  Needs `wireguard-tools` (`wg`). `print-nft --wg` + CI now validate every ruleset for `sepehrwg0` too.
+
+### Still open (not implemented in this branch)
+- `Mode::Windscribe` / `Mode::AetherWindscribe` in `sepehr-core`'s session (the helper backend above is not
+  driven by a session yet), so there are no `--mode windscribe` flags and no tray / home-page selector.
+- Userspace WireGuard (boringtun + TCP/IP stack) for system-proxy mode and as fallback without the kernel module.
+- WireGuard over Aether's SOCKS5 UDP ASSOCIATE (MTU 1280) and the live Aether ↔ Aether + Windscribe switch.
+- GUI: Windscribe account card, location tab, Tauri commands.
+- Direct netlink instead of `wg`; `wireguard-tools` is not yet listed in the packages.
+- The public Windscribe sources contain **no** alternate "CircumventCensorship" API domains (only
+  `api.windscribe.com`); `Api::extra_domains` is the hook, the real fallback is Aether.
+- The login endpoint may demand a CAPTCHA (the official app solves it in its UI); this is reported as such.
+- None of the Windscribe endpoints were exercised against the live service (no account available).
+
 ## 0.3.0
 
 ### Fixed (bugs found in 0.2.0)

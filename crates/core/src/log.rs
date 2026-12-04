@@ -74,6 +74,36 @@ fn is_ipv4_at(b: &[u8]) -> Option<usize> {
 /// * values after `password`, `token`, `secret`, `--access-*`
 /// * public IPv4: `203.0.113.77` → `203.0.x.x`; loopback/private are kept.
 pub fn redact(s: &str) -> String {
+    redact_inner(&scrub_wg_keys(s))
+}
+
+/// Any 44-character base64 token ending in `=` is a WireGuard key (private,
+/// preshared or public): never let one reach a log or a diagnostic report.
+fn scrub_wg_keys(s: &str) -> String {
+    let is_b64 = |c: char| c.is_ascii_alphanumeric() || c == '+' || c == '/';
+    let mut out = String::with_capacity(s.len());
+    let mut tok = String::new();
+    let flush = |tok: &mut String, out: &mut String| {
+        if tok.len() == 44 && tok.ends_with('=') && tok[..43].chars().all(is_b64) {
+            out.push_str("<wg-key>");
+        } else {
+            out.push_str(tok);
+        }
+        tok.clear();
+    };
+    for c in s.chars() {
+        if is_b64(c) || c == '=' {
+            tok.push(c);
+        } else {
+            flush(&mut tok, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut tok, &mut out);
+    out
+}
+
+fn redact_inner(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     // 1. URL credentials
     let mut rest = s;
@@ -98,7 +128,18 @@ pub fn redact(s: &str) -> String {
     let bytes = out.as_bytes();
     while i < out.len() {
         let mut hit = None;
-        for key in ["password", "token", "secret", "passwd"] {
+        for key in [
+            "password",
+            "token",
+            "secret",
+            "passwd",
+            "privatekey",
+            "private_key",
+            "presharedkey",
+            "preshared_key",
+            "auth_hash",
+            "wg_private",
+        ] {
             if lower[i..].starts_with(key) {
                 hit = Some(key.len());
                 break;

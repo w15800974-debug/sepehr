@@ -53,6 +53,15 @@ CONNECT OPTIONS:
   --no-reconnect               do not reconnect automatically
   --detach                     run in the background and return once connected
   --save                       save these options as the defaults
+
+Windscribe account (v0.4.0):
+  sepehr windscribe login --user NAME [--2fa CODE] [--via-aether]
+                               the password is read from $SEPEHR_WS_PASSWORD or prompted
+                               (never a command-line argument); --via-aether sends the
+                               login only through the running Aether proxy (filtered networks)
+  sepehr windscribe status     plan, data used / quota, reset date (refreshes from the API)
+  sepehr windscribe locations [QUERY]   countries and cities; PRO = needs a Pro account
+  sepehr windscribe logout     ends the session and deletes the local files
 ";
 
 fn main() {
@@ -79,6 +88,7 @@ async fn real_main() -> Result<i32> {
         "status" => status(rest.iter().any(|a| a == "--json")).await,
         "disconnect" => disconnect().await,
         "mode" => mode_cmd(rest.first().map(|s| s.as_str())).await,
+        "windscribe" => windscribe_cmd(rest).await,
         "rotate" => rotate_cmd().await,
         "update" => update_cmd(rest.iter().any(|a| a == "--install")).await,
         "reset-memory" => reset_memory_cmd(rest.iter().any(|a| a == "--warp")).await,
@@ -477,6 +487,160 @@ async fn mode_cmd(m: Option<&str>) -> Result<i32> {
         Ok(0)
     } else {
         bail!("{}", r["error"].as_str().unwrap_or("the session refused"))
+    }
+}
+
+fn read_secret(prompt: &str, hide: bool) -> Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let tty = std::io::stdin().is_terminal();
+    if tty {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        if hide {
+            let _ = std::process::Command::new("stty").arg("-echo").status();
+        }
+    }
+    let mut line = String::new();
+    let r = std::io::stdin().lock().read_line(&mut line);
+    if tty && hide {
+        let _ = std::process::Command::new("stty").arg("echo").status();
+        eprintln!();
+    }
+    r?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn ws_api(via_aether: bool) -> sepehr_core::windscribe::Api {
+    sepehr_core::windscribe::Api {
+        route: if via_aether {
+            sepehr_core::windscribe::Route::Aether
+        } else {
+            sepehr_core::windscribe::Route::Auto
+        },
+        ..Default::default()
+    }
+}
+
+fn print_ws_status() {
+    let v = sepehr_core::windscribe::public_view();
+    if v["logged_in"] != true {
+        println!("Windscribe: not logged in");
+        return;
+    }
+    println!(
+        "Windscribe account : {}",
+        v["username"].as_str().unwrap_or("")
+    );
+    println!(
+        "Plan               : {}",
+        v["plan"].as_str().unwrap_or("free")
+    );
+    println!("Data used          : {}", v["usage"].as_str().unwrap_or(""));
+    if let Some(r) = v["last_reset"].as_str().filter(|r| !r.is_empty()) {
+        println!("Last reset         : {r}");
+    }
+}
+
+async fn windscribe_cmd(args: &[String]) -> Result<i32> {
+    use sepehr_core::windscribe as ws;
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    let flag = |f: &str| rest.iter().any(|a| a == f);
+    let opt = |f: &str| {
+        rest.iter()
+            .position(|a| a == f)
+            .and_then(|i| rest.get(i + 1))
+            .cloned()
+    };
+    match sub {
+        "login" => {
+            let user = match opt("--user") {
+                Some(u) => u,
+                None => read_secret("Windscribe username: ", false)?,
+            };
+            if user.trim().is_empty() {
+                bail!("usage: sepehr windscribe login --user NAME [--2fa CODE] [--via-aether]");
+            }
+            let pass = match std::env::var("SEPEHR_WS_PASSWORD") {
+                Ok(p) if !p.is_empty() => p,
+                _ => read_secret("Password: ", true)?,
+            };
+            let api = ws_api(flag("--via-aether"));
+            let mut code = opt("--2fa").unwrap_or_default();
+            loop {
+                match api.login(user.trim(), &pass, &code).await {
+                    Ok(_) => {
+                        print_ws_status();
+                        return Ok(0);
+                    }
+                    Err(ws::WsError::Need2fa) if code.is_empty() => {
+                        code = read_secret("2FA code: ", false)?;
+                        if code.trim().is_empty() {
+                            bail!("{}", ws::WsError::Need2fa);
+                        }
+                    }
+                    Err(e) => bail!("{e}"),
+                }
+            }
+        }
+        "status" => {
+            if let Err(e) = ws_api(false).status().await {
+                eprintln!("(could not refresh: {e})");
+            }
+            print_ws_status();
+            Ok(0)
+        }
+        "locations" => {
+            let inv = ws_api(false)
+                .inventory(flag("--refresh"))
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            let q = rest
+                .iter()
+                .find(|a| !a.starts_with("--"))
+                .map(|s| s.to_lowercase());
+            let premium = ws::Stored::load()
+                .map(|s| s.info.is_premium)
+                .unwrap_or(false);
+            for l in &inv.locations {
+                if let Some(q) = &q {
+                    if !l.name.to_lowercase().contains(q)
+                        && !l.country_code.to_lowercase().contains(q)
+                    {
+                        continue;
+                    }
+                }
+                for d in l.datacenters.iter().filter(|d| d.status != 0) {
+                    println!(
+                        "{:>5}  {:<2}  {:<22} {} ({}){}",
+                        d.id,
+                        l.country_code,
+                        l.name,
+                        d.city,
+                        d.nick,
+                        if d.premium {
+                            if premium {
+                                "  [PRO]"
+                            } else {
+                                "  [PRO - locked]"
+                            }
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
+            Ok(0)
+        }
+        "logout" => {
+            ws_api(false).logout().await;
+            println!("logged out; local Windscribe files removed");
+            Ok(0)
+        }
+        _ => {
+            eprintln!("usage: sepehr windscribe login|logout|status|locations");
+            Ok(2)
+        }
     }
 }
 
