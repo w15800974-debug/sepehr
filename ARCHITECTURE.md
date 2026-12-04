@@ -77,13 +77,40 @@ x86_64 only; the AppImage depends on the host WebKitGTK. Domain bypass in TUN mo
 CDN addresses shared with foreign sites can become direct for 15 minutes. `sepehr bypass` in TUN mode needs `sg` and membership of the group `sepehr`.
 `netwatch.rs` is event-driven where possible (`ip monitor`, logind `PrepareForSleep` via `busctl`) with route + clock polling as the fallback.
 
-
-## Windscribe (0.4.0 work in progress)
+## v0.4.0: Windscribe
 
 ```text
- login/status/locations  ──►  core::windscribe::Api ──direct──► api.windscribe.com
-                                      └─(filtered)─► Aether SOCKS5 127.0.0.1:1819 ─► api.windscribe.com
- TUN, Windscribe direct  ──►  helper UpParams.wg ──► sepehrwg0 (kernel WireGuard, MTU 1420, fwmark 0xff)
-                              table 7777 · sepehr_rt bypass · sepehr nft guard · sepehr_ks kill switch
+ windscribe (TUN)            you ── sepehrwg0 (kernel WireGuard, MTU 1420) ──────────────────────► Windscribe ► web
+ windscribe (proxy/fallback) app ► bridge ► userspace WG (boringtun + smoltcp SOCKS5) ── UDP ────► Windscribe ► web
+ aether_windscribe (TUN)     you ── sepehrwg0 (MTU 1280) ► 127.0.0.1 relay ─ SOCKS5 UDP ASSOCIATE ► Aether ► Windscribe ► web
+ aether_windscribe (proxy)   app ► bridge ► userspace WG ► relay ─ SOCKS5 UDP ASSOCIATE ► Aether ► Windscribe ► web
 ```
-Planned (not yet implemented): userspace WireGuard for proxy mode, WireGuard over Aether SOCKS5 UDP ASSOCIATE.
+
+Modules (all in `sepehr-core` unless noted):
+
+| module | role |
+| --- | --- |
+| `windscribe.rs` | API client (login/2FA, session, locations, `WgConfigs`), session file `0600`, redaction |
+| `wsmode.rs` | the Windscribe stage of a session: config fetch, kernel-vs-userspace choice, port search, `UpParams` for `sepehrwg0`, interface counters |
+| `wgudp.rs` | local UDP relay; direct or SOCKS5 `UDP ASSOCIATE` through Aether; destination port is switchable; re-associates when Aether restarts its carrier |
+| `wgstack.rs` | userspace WireGuard: `boringtun::Tunn` + `smoltcp` (IP medium) + SOCKS5 server; DNS inside the tunnel; handshake age for health |
+| `session.rs` | `establish` (stage 1 optional, stage 2 = Psiphon or Windscribe), `hot_add/remove_windscribe`, `switch_kind` planner, kernel/userspace monitoring |
+| `sepehr-helper` `tun.rs` | `up_wg` (`ip link add … type wireguard`, `wg set` with key *files*, table 7777, `sepehr_rt`, guard, `sepehr_ks`), `wg_endpoint`, handshake age in `Status` |
+
+Decisions:
+- **Kernel first.** With `--tun` the kernel carries the packets; the local bridge and the shim are not started at all
+  for `windscribe`. The WireGuard socket carries fwmark 0xff, so it can never loop into the tunnel.
+- **Fallback is automatic** when `wg` or the module is missing (`kernel_possible()` and the helper's “unavailable”
+  error). In the userspace fallback TUN the hev TUN is used with the userspace engine as egress (chain-style: IPv6
+  and QUIC are rejected) and the node's IP is excluded from the TUN (`keep_direct`) because no marked process exists.
+- **Hot-switch** (`Aether ↔ Aether + Windscribe`) never touches stage 1. Proxy/userspace: the egress `RwLock` moves
+  after the gate passes. Kernel: the helper replaces hev by `sepehrwg0` (and back); a failure restores the old TUN
+  from `Live.tun_params`, and only if that fails the session reconnects (`SwitchFail.restart`).
+- **Ports** are searched at session level (`search_ports`): the handshake is the success criterion; the kernel
+  peer is moved with `wg set … endpoint`, the relay by `Relay::set_port`.
+- Secrets: private/preshared keys only cross the root-only helper socket, are written to `0600` files for one command
+  and deleted; `Debug`/log redaction hides them; the password is never stored.
+
+## Known limits (v0.4.0)
+Windscribe was only exercised against fake nodes in CI (no account available while developing). Userspace WireGuard
+carries TCP and in-tunnel DNS only. Kernel WireGuard needs `wireguard-tools` and the module.

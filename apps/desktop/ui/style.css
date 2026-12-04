@@ -212,3 +212,20 @@ select.input { appearance: auto; }
 
 /* ---- 0.4.0: the HTML `hidden` attribute must beat .btn / .row (display:inline-flex / flex) ---- */
 [hidden] { display: none !important; }
+
+/* ---- 0.4.0 Windscribe (flat: no backdrop-filter, no drop-shadow, no animated strokes) ---- */
+.seg.four { display: grid; grid-template-columns: 1fr 1fr; }
+.seg.four button { white-space: nowrap; padding: 8px 6px; }
+#chain-svg .node.ws circle { stroke: #f59e0b; } #chain-svg .node.ws.on circle { stroke: var(--ok); }
+#chain-svg .node.ws text { font-size: 8.5px; }
+.ws-form { display: grid; gap: 6px; margin-bottom: 8px; }
+.check { display: flex; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 8px; cursor: pointer; }
+.badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: var(--field); }
+.badge.pro { background: linear-gradient(135deg, #fbbf24, #f59e0b); color: #1b1300; } .badge.free { color: var(--muted); }
+.usage { margin: 6px 0 10px; } .usage-t { display: flex; justify-content: space-between; font-size: 12.5px; margin-top: 6px; }
+.bar { height: 8px; border-radius: 999px; background: var(--field); overflow: hidden; }
+.bar i { display: block; height: 100%; width: 0; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--accent2)); }
+.bar.full i { background: var(--bad); } .bar.unl i { background: #fbbf24; }
+.region .pro { font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: #fbbf24; color: #1b1300; }
+.region.locked { opacity: .55; } .region.locked .pro { background: var(--field); color: var(--muted); }
+.region .grp { color: var(--muted); font-size: 11px; }

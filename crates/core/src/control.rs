@@ -61,17 +61,17 @@ pub async fn serve(
                             let _ = cancel.send(true);
                             json!({"ok": true})
                         }
-                        Some("mode") => match v.get("mode").and_then(|m| m.as_str()) {
-                            Some("chain") => {
-                                let _ = cmds.send(Command::SetMode(Mode::Chain));
-                                json!({"ok": true})
+                        Some("mode") => {
+                            match v.get("mode").and_then(|m| m.as_str()).and_then(Mode::parse) {
+                                Some(m) => {
+                                    let _ = cmds.send(Command::SetMode(m));
+                                    json!({"ok": true})
+                                }
+                                None => {
+                                    json!({"ok": false, "error": "mode must be aether, chain, windscribe or aether_windscribe"})
+                                }
                             }
-                            Some("aether") => {
-                                let _ = cmds.send(Command::SetMode(Mode::Aether));
-                                json!({"ok": true})
-                            }
-                            _ => json!({"ok": false, "error": "mode must be aether or chain"}),
-                        },
+                        }
                         Some("rotate") => {
                             let _ = cmds.send(Command::Rotate);
                             json!({"ok": true})

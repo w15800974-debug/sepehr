@@ -18,6 +18,8 @@ use crate::psiphon::{self, Psiphon, PsiphonSpec};
 use crate::routes::RouteIndex;
 use crate::tunshim::{self, BypassMsg, Shim};
 use crate::uplink::{self, Uplink};
+use crate::wgudp::{Relay, Upstream};
+use crate::wsmode::{self, WsLive};
 use crate::{
     log, netwatch, paths, probe_period, procguard, regions, sysproxy, FWMARK, SHIM_PORT,
     STAGE1_PORT, TUN_MTU, TUN_NAME,
@@ -39,7 +41,8 @@ const RACE_BASE_PORT: u16 = 18191;
 /// Live commands for a running session (GUI, tray, CLI, control socket).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    /// Hot-switch Aether-only <-> Aether + Psiphon without dropping Aether.
+    /// Hot-switch Aether-only <-> Aether + Psiphon / Aether + Windscribe without
+    /// dropping Aether. Any other change reconnects.
     SetMode(Mode),
     /// Replace only stage 2 (new Psiphon server / IP); Aether stays up.
     Rotate,
@@ -98,6 +101,12 @@ pub struct Status {
     /// One-shot message for the UI (e.g. why a live switch was rolled back).
     pub notice: String,
     pub notice_seq: u64,
+    /// Windscribe stage: `"kernel"` (sepehrwg0) or `"userspace"`; empty when not used.
+    pub ws_engine: String,
+    /// WireGuard UDP port in use (443 or an alternative).
+    pub ws_port: u16,
+    /// Windscribe node host name.
+    pub ws_location: String,
 }
 
 pub struct Session {
@@ -165,7 +174,8 @@ impl Session {
 
 #[allow(dead_code)]
 struct Live {
-    engine: Engine,
+    /// `None` in `windscribe` (direct) mode.
+    engine: Option<Engine>,
     psiphon: Option<Psiphon>,
     bridges: Vec<BridgeHandle>,
     egress: Arc<RwLock<SocketAddr>>,
@@ -180,6 +190,25 @@ struct Live {
     /// Currently running as Aether + Psiphon (changes with a hot-switch).
     chain: bool,
     stage1: SocketAddr,
+    /// The Windscribe stage (kernel or userspace), when the mode uses it.
+    ws: Option<WsLive>,
+    /// The hev-socks5-tunnel parameters of the TUN (kept to restore it after a live
+    /// switch back from Kernel WireGuard).
+    tun_params: Option<ipc::UpParams>,
+}
+
+fn live_mode(live: &Live) -> Mode {
+    if live.ws.is_some() {
+        if live.engine.is_some() {
+            Mode::AetherWindscribe
+        } else {
+            Mode::Windscribe
+        }
+    } else if live.chain {
+        Mode::Chain
+    } else {
+        Mode::Aether
+    }
 }
 
 impl Live {
@@ -203,7 +232,12 @@ impl Live {
         if let Some(mut p) = self.psiphon.take() {
             p.stop().await;
         }
-        self.engine.stop().await;
+        if let Some(mut w) = self.ws.take() {
+            w.stop();
+        }
+        if let Some(mut e) = self.engine.take() {
+            e.stop().await;
+        }
         log::info(TAG, "torn down");
     }
 }
@@ -287,6 +321,9 @@ async fn run(
                 live.teardown().await;
                 match reason {
                     Exit::Stop => break,
+                    Exit::Restart => {
+                        log::info(TAG, "mode changed: reconnecting in the new mode");
+                    }
                     Exit::Reconnect(why) => {
                         if !settings.auto_reconnect {
                             publish(&tx, |s| {
@@ -343,6 +380,9 @@ async fn finish(nw: tokio::task::JoinHandle<()>, tx: &watch::Sender<Status>) {
 enum Exit {
     Stop,
     Reconnect(String),
+    /// A deliberate mode change that cannot be done live: reconnect even when
+    /// auto-reconnect is off.
+    Restart,
 }
 
 async fn next_cmd(rx: &mut mpsc::UnboundedReceiver<Command>) -> Command {
@@ -367,7 +407,9 @@ pub fn tun_health_verdict(data: Option<&serde_json::Value>) -> Result<(), &'stat
         return Err("the TUN interface was torn down");
     }
     if d["relay_alive"].as_bool() != Some(true) {
-        return Err("hev-socks5-tunnel (TUN relay) stopped unexpectedly");
+        return Err(
+            "the TUN relay (hev-socks5-tunnel / the WireGuard interface) stopped unexpectedly",
+        );
     }
     Ok(())
 }
@@ -499,6 +541,255 @@ async fn hot_remove_psiphon(
     Ok(())
 }
 
+/// How a requested mode change is carried out on a running session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchKind {
+    Same,
+    /// Live, with Aether (stage 1) untouched; the label is the `Status.switching` value.
+    Hot(&'static str),
+    /// Needs a different stage 1: reconnect.
+    Restart,
+}
+
+pub fn switch_kind(from: Mode, to: Mode) -> SwitchKind {
+    match (from, to) {
+        (a, b) if a == b => SwitchKind::Same,
+        (Mode::Aether, Mode::Chain) => SwitchKind::Hot("to_chain"),
+        (Mode::Aether, Mode::AetherWindscribe) => SwitchKind::Hot("to_windscribe"),
+        (Mode::Chain, Mode::Aether) | (Mode::AetherWindscribe, Mode::Aether) => {
+            SwitchKind::Hot("to_aether")
+        }
+        _ => SwitchKind::Restart,
+    }
+}
+
+/// A failed live switch: `restart` = the TUN could not be restored, reconnect.
+struct SwitchFail {
+    err: anyhow::Error,
+    restart: bool,
+}
+
+impl From<anyhow::Error> for SwitchFail {
+    fn from(err: anyhow::Error) -> Self {
+        SwitchFail {
+            err,
+            restart: false,
+        }
+    }
+}
+
+fn publish_ws(tx: &watch::Sender<Status>, ws: Option<&WsLive>) {
+    publish(tx, |s| match ws {
+        Some(w) => {
+            s.stage2 = true;
+            s.ws_engine = if w.kernel { "kernel" } else { "userspace" }.into();
+            s.ws_port = w.port;
+            s.ws_location = w.location.clone();
+        }
+        None => {
+            s.ws_engine.clear();
+            s.ws_port = 0;
+            s.ws_location.clear();
+        }
+    });
+}
+
+/// Put the hev-socks5-tunnel TUN back (after Kernel WireGuard replaced it).
+async fn restore_hev_tun(live: &mut Live) -> Result<()> {
+    let params = live
+        .tun_params
+        .clone()
+        .ok_or_else(|| anyhow!("no TUN parameters to restore"))?;
+    let h = live
+        .helper
+        .as_mut()
+        .ok_or_else(|| anyhow!("the helper is gone"))?;
+    h.call(&Request::Up(params))
+        .await
+        .map(|_| ())
+        .map_err(|e| anyhow!("could not restore the TUN: {e}"))
+}
+
+/// Aether-only -> Aether + Windscribe, live. Aether (stage 1) is never touched. In TUN
+/// mode Kernel WireGuard (`sepehrwg0`) replaces the hev TUN (WireGuard UDP rides Aether's
+/// SOCKS5 UDP ASSOCIATE, MTU 1280); otherwise (proxy mode, or no kernel module) the
+/// userspace engine becomes the bridge's egress. Any failure rolls back to Aether-only.
+async fn hot_add_windscribe(
+    settings: &mut Settings,
+    live: &mut Live,
+    tx: &watch::Sender<Status>,
+) -> Result<(), SwitchFail> {
+    let stage1 = live.stage1;
+    let bridge_addr = live.bridges[0].addr;
+    let cfg = wsmode::fetch_config(settings, Some(stage1)).await?;
+    if live.tun && wsmode::kernel_possible() {
+        let relay = Relay::start(Upstream::Socks5(stage1), cfg.endpoint_ip, cfg.port).await?;
+        let started = {
+            let h = live
+                .helper
+                .as_mut()
+                .ok_or_else(|| anyhow!("TUN mode needs the helper"))?;
+            wsmode::start_kernel(h, settings, &cfg, Some(&relay)).await
+        };
+        match started {
+            Ok(port) => match engine::connection_gate_direct(Duration::from_secs(20)).await {
+                Ok(info) => {
+                    let ws = WsLive {
+                        cfg: cfg.with_port(port),
+                        kernel: true,
+                        relay: Some(relay),
+                        user: None,
+                        port,
+                        location: cfg.host.clone(),
+                    };
+                    settings.mode = Mode::AetherWindscribe;
+                    publish_ws(tx, Some(&ws));
+                    publish(tx, |s| {
+                        s.mode = Mode::AetherWindscribe;
+                        s.exit_ip = info.ip.clone();
+                        s.exit_country = info.loc.clone();
+                        s.colo = info.colo.clone();
+                    });
+                    live.ws = Some(ws);
+                    log::info(
+                        TAG,
+                        "hot-switch: Windscribe (Kernel WireGuard) added, Aether untouched",
+                    );
+                    return Ok(());
+                }
+                Err(e) => {
+                    relay.stop();
+                    let restored = restore_hev_tun(live).await;
+                    return Err(SwitchFail {
+                        err: anyhow!("Windscribe did not pass the connection gate: {e:#}"),
+                        restart: restored.is_err(),
+                    });
+                }
+            },
+            Err(e) => {
+                relay.stop();
+                let restored = restore_hev_tun(live).await;
+                if !wsmode::kernel_unavailable(&format!("{e:#}")) || restored.is_err() {
+                    return Err(SwitchFail {
+                        err: e,
+                        restart: restored.is_err(),
+                    });
+                }
+                log::warn(
+                    TAG,
+                    "Kernel WireGuard unavailable: using the userspace engine",
+                );
+            }
+        }
+    }
+    // userspace engine as stage 2 behind the bridge
+    let (user, relay, port) = wsmode::start_userspace(settings, &cfg, Some(stage1)).await?;
+    let new_eg = user.socks;
+    let old_eg = *live.egress.read().unwrap_or_else(|e| e.into_inner());
+    *live.egress.write().unwrap_or_else(|e| e.into_inner()) = new_eg;
+    let info = match engine::connection_gate(bridge_addr, Duration::from_secs(20)).await {
+        Ok(i) => i,
+        Err(e) => {
+            *live.egress.write().unwrap_or_else(|e| e.into_inner()) = old_eg;
+            user.stop();
+            if let Some(r) = relay {
+                r.stop();
+            }
+            return Err(anyhow!("Windscribe did not pass the connection gate: {e:#}").into());
+        }
+    };
+    if let Some(sh) = &live.shim {
+        sh.set_udp_upstream(shim_udp_upstream(true, stage1)); // no UDP inside the userspace tunnel
+    }
+    if live.tun {
+        if let Some(h) = live.helper.as_mut() {
+            if let Err(e) = h.call(&Request::SetChain { chain: true }).await {
+                *live.egress.write().unwrap_or_else(|e| e.into_inner()) = old_eg;
+                if let Some(sh) = &live.shim {
+                    sh.set_udp_upstream(shim_udp_upstream(false, stage1));
+                }
+                user.stop();
+                if let Some(r) = relay {
+                    r.stop();
+                }
+                return Err(anyhow!("helper refused the QUIC rule: {e}").into());
+            }
+        }
+    }
+    let ws = WsLive {
+        cfg: cfg.with_port(port),
+        kernel: false,
+        relay,
+        user: Some(user),
+        port,
+        location: cfg.host.clone(),
+    };
+    settings.mode = Mode::AetherWindscribe;
+    publish_ws(tx, Some(&ws));
+    publish(tx, |s| {
+        s.mode = Mode::AetherWindscribe;
+        s.exit_ip = info.ip.clone();
+        s.exit_country = info.loc.clone();
+        s.colo = info.colo.clone();
+    });
+    live.ws = Some(ws);
+    log::info(
+        TAG,
+        "hot-switch: Windscribe (userspace) added, Aether untouched",
+    );
+    Ok(())
+}
+
+/// Aether + Windscribe -> Aether-only, live: only stage 2 stops.
+async fn hot_remove_windscribe(
+    settings: &mut Settings,
+    live: &mut Live,
+    tx: &watch::Sender<Status>,
+) -> Result<(), SwitchFail> {
+    let bridge_addr = live.bridges[0].addr;
+    let kernel = live.ws.as_ref().map(|w| w.kernel).unwrap_or(false);
+    if kernel {
+        // Kernel WireGuard -> the hev TUN through Aether again
+        if let Err(e) = restore_hev_tun(live).await {
+            return Err(SwitchFail {
+                err: e,
+                restart: true,
+            });
+        }
+    } else {
+        *live.egress.write().unwrap_or_else(|e| e.into_inner()) = live.stage1;
+        if let Some(sh) = &live.shim {
+            sh.set_udp_upstream(shim_udp_upstream(false, live.stage1));
+        }
+        if live.tun {
+            if let Some(h) = live.helper.as_mut() {
+                if let Err(e) = h.call(&Request::SetChain { chain: false }).await {
+                    log::warn(TAG, &format!("helper could not lift the QUIC rule: {e}"));
+                }
+            }
+        }
+    }
+    if let Some(mut w) = live.ws.take() {
+        w.stop();
+    }
+    settings.mode = Mode::Aether;
+    publish_ws(tx, None);
+    publish(tx, |s| {
+        s.mode = Mode::Aether;
+        s.stage2 = false;
+        s.region_connected.clear();
+    });
+    if let Ok(i) = engine::connection_gate(bridge_addr, Duration::from_secs(15)).await {
+        publish(tx, |s| {
+            s.exit_ip = i.ip.clone();
+            s.exit_country = i.loc.clone();
+            s.colo = i.colo.clone();
+        });
+    }
+    log::info(TAG, "hot-switch: back to Aether only, Aether untouched");
+    Ok(())
+}
+
 async fn handle_command(
     cmd: Command,
     settings: &mut Settings,
@@ -507,24 +798,46 @@ async fn handle_command(
 ) -> Option<Exit> {
     match cmd {
         Command::SetMode(m) => {
-            let want_chain = m == Mode::Chain;
-            if want_chain == live.chain {
+            let from = live_mode(live);
+            if m == from {
                 settings.mode = m;
                 return None;
             }
-            publish(tx, |s| {
-                s.switching = if want_chain { "to_chain" } else { "to_aether" }.into()
-            });
-            let r = if want_chain {
-                hot_add_psiphon(settings, live, tx).await
-            } else {
-                hot_remove_psiphon(settings, live, tx).await
+            let label = match switch_kind(from, m) {
+                SwitchKind::Same => return None,
+                SwitchKind::Hot(label) => label,
+                // everything else needs another stage 1 / stage 2 combination
+                SwitchKind::Restart => {
+                    settings.mode = m;
+                    return Some(Exit::Restart);
+                }
+            };
+            publish(tx, |s| s.switching = label.into());
+            let r = match (from, m) {
+                (Mode::Aether, Mode::Chain) => hot_add_psiphon(settings, live, tx)
+                    .await
+                    .map_err(SwitchFail::from),
+                (Mode::Chain, Mode::Aether) => hot_remove_psiphon(settings, live, tx)
+                    .await
+                    .map_err(SwitchFail::from),
+                (Mode::Aether, Mode::AetherWindscribe) => {
+                    hot_add_windscribe(settings, live, tx).await
+                }
+                _ => hot_remove_windscribe(settings, live, tx).await,
             };
             publish(tx, |s| s.switching.clear());
-            if let Err(e) = r {
+            if let Err(f) = r {
+                if f.restart {
+                    settings.mode = Mode::Aether;
+                    notice(tx, format!("live switch failed, reconnecting: {:#}", f.err));
+                    return Some(Exit::Restart);
+                }
                 notice(
                     tx,
-                    format!("live switch failed, staying on Aether only: {e:#}"),
+                    format!(
+                        "live switch failed, staying in the previous mode: {:#}",
+                        f.err
+                    ),
                 );
             }
             None
@@ -578,12 +891,27 @@ async fn monitor(
             }
             _ = tick.tick() => {
                 n += 1;
-                let rx = live.stats.rx.load(Ordering::Relaxed);
-                let txb = live.stats.tx.load(Ordering::Relaxed);
+                // Kernel WireGuard: the live counters come straight from the interface
+                let kernel = live.ws.as_ref().map(|w| w.kernel).unwrap_or(false);
+                let (rx, txb) = if kernel {
+                    wsmode::iface_bytes().unwrap_or((last_rx, last_tx))
+                } else {
+                    (live.stats.rx.load(Ordering::Relaxed), live.stats.tx.load(Ordering::Relaxed))
+                };
                 let (d, u) = (rx.saturating_sub(last_rx) as f64, txb.saturating_sub(last_tx) as f64);
                 last_rx = rx; last_tx = txb;
-                if !live.engine.is_alive() {
-                    return Exit::Reconnect("Aether stopped unexpectedly".into());
+                if let Some(e) = live.engine.as_mut() {
+                    if !e.is_alive() {
+                        return Exit::Reconnect("Aether stopped unexpectedly".into());
+                    }
+                }
+                if let Some(u) = live.ws.as_ref().and_then(|w| w.user.as_ref()) {
+                    if !u.is_alive() {
+                        return Exit::Reconnect("the WireGuard engine stopped unexpectedly".into());
+                    }
+                    if u.handshake_age().map(|a| a.as_secs() > wsmode::STALE_SECS).unwrap_or(false) {
+                        return Exit::Reconnect("Windscribe stopped answering (stale WireGuard handshake)".into());
+                    }
                 }
                 if let Some(p) = live.psiphon.as_mut() {
                     if !p.is_alive() {
@@ -604,6 +932,9 @@ async fn monitor(
                                 if let Err(why) = tun_health_verdict(data.as_ref()) {
                                     return Exit::Reconnect(why.into());
                                 }
+                                if kernel && wsmode::stale(wsmode::handshake_age_of(data.as_ref())) {
+                                    return Exit::Reconnect("Windscribe stopped answering (stale WireGuard handshake)".into());
+                                }
                             }
                             Ok(Err(e)) => return Exit::Reconnect(format!("lost sepehr-helper: {e}")),
                             Err(_) => return Exit::Reconnect("sepehr-helper did not answer".into()),
@@ -613,7 +944,7 @@ async fn monitor(
                 let mut ping = None;
                 if n % probe_period(d + u) == 1 {
                     let eg = *live.egress.read().unwrap_or_else(|e| e.into_inner());
-                    ping = engine::ping_ms(eg).await;
+                    ping = if kernel { engine::ping_direct().await } else { engine::ping_ms(eg).await };
                     if let Some(p) = ping {
                         if prev_ping.is_finite() { jitter = jitter * 0.8 + (p - prev_ping).abs() * 0.2; }
                         prev_ping = p;
@@ -647,8 +978,15 @@ fn locate(name: &str, what: &str) -> Result<std::path::PathBuf> {
 async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Live> {
     paths::ensure_dir(&paths::data_dir())?;
     let tun = settings.routing == Routing::Tun;
-    let chain = settings.mode == Mode::Chain;
-    let aether_bin = locate(engine::EXE_NAME, "Aether")?;
+    let mode = settings.mode;
+    let use_aether = mode.uses_aether();
+    let use_ws = mode.uses_windscribe();
+    let chain = mode == Mode::Chain;
+    let mut aether_bin = if use_aether {
+        Some(locate(engine::EXE_NAME, "Aether")?)
+    } else {
+        None
+    };
     let psiphon_bin = if chain {
         Some(locate(psiphon::EXE_NAME, "Psiphon")?)
     } else {
@@ -656,20 +994,24 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
     };
 
     // stale listeners of ours from a crashed run
-    procguard::reclaim_port(STAGE1_PORT, &[engine::EXE_NAME]);
+    if use_aether {
+        procguard::reclaim_port(STAGE1_PORT, &[engine::EXE_NAME]);
+    }
     procguard::reclaim_port(settings.bridge_port, &["sepehr", "sepehr-desktop"]);
     procguard::reclaim_port(SHIM_PORT, &["sepehr", "sepehr-desktop"]);
 
     // TUN: get the privileged helper first (so the Polkit prompt is not at the end)
     let mut helper = None;
-    let mut aether_bin = aether_bin;
     if tun {
         say(tx, Phase::Connecting, "requesting the privileged helper…");
         let mut c = ipc::Client::connect_or_launch().await?;
         c.call(&Request::Ping).await?;
-        aether_bin = ensure_mark_capability(&mut c, aether_bin).await?;
+        if let Some(b) = aether_bin.take() {
+            aether_bin = Some(ensure_mark_capability(&mut c, b).await?);
+        }
         helper = Some(c);
-    } else if settings.anti_webrtc {
+    } else if settings.anti_webrtc && !use_ws {
+        // (not with Windscribe: the userspace WireGuard engine itself needs UDP)
         if let Ok(mut c) = ipc::Client::connect_or_launch().await {
             // SAFETY: getuid has no preconditions.
             let uid = unsafe { libc::getuid() };
@@ -680,16 +1022,42 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
     }
 
     // ---- stage 1 -----------------------------------------------------------
-    say(tx, Phase::Connecting, "stage 1: Aether (anti-DPI)…");
-    let (engine, tactic) = bring_up_stage1(settings, &aether_bin, tun, tx).await?;
-    publish(tx, |s| {
-        s.tactic = tactic.id.to_string();
-        s.stage1 = true;
-    });
     let stage1: SocketAddr = ([127, 0, 0, 1], STAGE1_PORT).into();
+    let mut engine: Option<Engine> = None;
+    if let Some(bin) = aether_bin.as_ref() {
+        say(tx, Phase::Connecting, "stage 1: Aether (anti-DPI)…");
+        let (e, tactic) = bring_up_stage1(settings, bin, tun, tx).await?;
+        publish(tx, |s| {
+            s.tactic = tactic.id.to_string();
+            s.stage1 = true;
+        });
+        engine = Some(e);
+    }
+    // on any later failure: tear down what exists
+    async fn abort(
+        engine: &mut Option<Engine>,
+        helper: &mut Option<ipc::Client>,
+        psi: &mut Option<Psiphon>,
+        ws: &mut Option<WsLive>,
+    ) {
+        if let Some(mut h) = helper.take() {
+            let _ = h.request(&Request::Down).await;
+        }
+        let _ = sysproxy::restore();
+        if let Some(mut p) = psi.take() {
+            p.stop().await;
+        }
+        if let Some(mut w) = ws.take() {
+            w.stop();
+        }
+        if let Some(mut e) = engine.take() {
+            e.stop().await;
+        }
+    }
 
     // ---- stage 2 -----------------------------------------------------------
     let mut psi = None;
+    let mut ws: Option<WsLive> = None;
     let mut egress_addr = stage1;
     // one Health shared by the bridges and (now or later) stage 2
     let health = Arc::new(psiphon::Health::default());
@@ -712,8 +1080,7 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
             Ok(port) => port,
             Err(e) => {
                 p.stop().await;
-                let mut engine = engine;
-                engine.stop().await;
+                abort(&mut engine, &mut helper, &mut psi, &mut ws).await;
                 return Err(e);
             }
         };
@@ -724,50 +1091,91 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
         });
         psi = Some(p);
     }
+    if use_ws {
+        say(
+            tx,
+            Phase::Connecting,
+            if use_aether {
+                "stage 2: Windscribe (WireGuard through Aether)…"
+            } else {
+                "connecting to Windscribe (WireGuard)…"
+            },
+        );
+        match wsmode::connect(settings, use_aether.then_some(stage1), helper.as_mut(), tun).await {
+            Ok(w) => {
+                if let Some(a) = w.egress() {
+                    egress_addr = a;
+                } else if !use_aether {
+                    egress_addr = ([127, 0, 0, 1], 1).into(); // Kernel WireGuard: no proxy at all
+                }
+                publish_ws(tx, Some(&w));
+                ws = Some(w);
+            }
+            Err(e) => {
+                abort(&mut engine, &mut helper, &mut psi, &mut ws).await;
+                return Err(e);
+            }
+        }
+    }
 
     // build the rest; on any failure tear down what exists
-    let mut engine = engine;
+    let kernel = ws.as_ref().map(|w| w.kernel).unwrap_or(false);
+    let ws_userspace = use_ws && !kernel;
+    let plan = Plan {
+        kernel,
+        use_aether,
+        // Windscribe alone has no marked process: the userspace engine's UDP socket to the
+        // node must never be routed into the TUN
+        keep_direct: match (&ws, use_aether) {
+            (Some(w), false) if ws_userspace => vec![format!("{}/32", w.cfg.endpoint_ip)],
+            _ => vec![],
+        },
+    };
     let res = finish_establish(
         settings,
         tx,
-        &mut engine,
-        &mut psi,
         egress_addr,
         health.clone(),
         tun,
-        chain,
+        chain || ws_userspace, // the TUN shim rejects IPv6 + QUIC and has no UDP upstream
         &mut helper,
+        &plan,
     )
     .await;
     match res {
-        Ok((bridges, egress, stats, uplink_h, shim, system_proxy, stop_uplink)) => Ok(Live {
-            engine,
-            psiphon: psi,
-            bridges,
-            egress,
-            stats,
-            uplink: uplink_h,
-            shim,
-            helper,
-            system_proxy,
-            tun,
-            stop_uplink,
-            health,
-            chain,
-            stage1,
-        }),
+        Ok((bridges, egress, stats, uplink_h, shim, system_proxy, stop_uplink, tun_params)) => {
+            Ok(Live {
+                engine,
+                psiphon: psi,
+                bridges,
+                egress,
+                stats,
+                uplink: uplink_h,
+                shim,
+                helper,
+                system_proxy,
+                tun,
+                stop_uplink,
+                health,
+                chain,
+                stage1,
+                ws,
+                tun_params,
+            })
+        }
         Err(e) => {
-            if let Some(mut h) = helper.take() {
-                let _ = h.request(&Request::Down).await;
-            }
-            let _ = sysproxy::restore();
-            if let Some(mut p) = psi.take() {
-                p.stop().await;
-            }
-            engine.stop().await;
+            abort(&mut engine, &mut helper, &mut psi, &mut ws).await;
             Err(e)
         }
     }
+}
+
+/// What `finish_establish` needs to know about the Windscribe stage.
+struct Plan {
+    /// Kernel WireGuard already carries the traffic (no hev TUN, no proxy gate).
+    kernel: bool,
+    use_aether: bool,
+    keep_direct: Vec<String>,
 }
 
 type Built = (
@@ -778,19 +1186,22 @@ type Built = (
     Option<Arc<Shim>>,
     bool,
     watch::Sender<bool>,
+    Option<ipc::UpParams>,
 );
 
 async fn finish_establish(
     settings: &Settings,
     tx: &watch::Sender<Status>,
-    _engine: &mut Engine,
-    _psi: &mut Option<Psiphon>,
     egress_addr: SocketAddr,
     health: Arc<psiphon::Health>,
     tun: bool,
     chain: bool,
     helper: &mut Option<ipc::Client>,
+    plan: &Plan,
 ) -> Result<Built> {
+    let kernel = plan.kernel;
+    // Windscribe alone on Kernel WireGuard: no bridge, no shim, no proxy on the data path
+    let no_bridge = kernel && !plan.use_aether;
     let egress = Arc::new(RwLock::new(egress_addr));
     let stats = Arc::new(Stats::default());
     let uplink_h = Uplink::new();
@@ -804,27 +1215,29 @@ async fn finish_establish(
     let health_opt = Some(health);
 
     let mut bridges = vec![];
-    bridges.push(
-        bridge::start(BridgeConfig {
-            listen: ([127, 0, 0, 1], settings.bridge_port).into(),
-            egress: egress.clone(),
-            routes: routes.clone(),
-            auth: None,
-            shim: None,
-            uplink: uplink_h.clone(),
-            stats: stats.clone(),
-            health: health_opt.clone(),
-        })
-        .await
-        .map_err(|e| {
-            anyhow!(
-                "cannot open the local bridge on port {}: {e}",
-                settings.bridge_port
-            )
-        })?,
-    );
+    if !no_bridge {
+        bridges.push(
+            bridge::start(BridgeConfig {
+                listen: ([127, 0, 0, 1], settings.bridge_port).into(),
+                egress: egress.clone(),
+                routes: routes.clone(),
+                auth: None,
+                shim: None,
+                uplink: uplink_h.clone(),
+                stats: stats.clone(),
+                health: health_opt.clone(),
+            })
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "cannot open the local bridge on port {}: {e}",
+                    settings.bridge_port
+                )
+            })?,
+        );
+    }
     let mut lan = String::new();
-    if settings.lan_share {
+    if settings.lan_share && !no_bridge {
         let port = settings.bridge_port.saturating_add(1);
         let b = bridge::start(BridgeConfig {
             listen: ([0, 0, 0, 0], port).into(),
@@ -841,7 +1254,7 @@ async fn finish_establish(
         bridges.push(b);
     }
     let mut shim = None;
-    if tun {
+    if tun && !no_bridge {
         // The shim answers the virtual resolver (198.18.0.2) in BOTH modes.
         // v0.1.0 skipped it for Aether-only, so DNS went to an unreachable
         // address and the whole system lost name resolution.
@@ -885,7 +1298,7 @@ async fn finish_establish(
 
     // adaptive uplink controller
     let (stop_uplink, srx) = watch::channel(false);
-    {
+    if !no_bridge {
         let eg = egress.clone();
         let up = uplink_h.clone();
         tokio::spawn(async move {
@@ -903,11 +1316,20 @@ async fn finish_establish(
         Phase::Connecting,
         "checking the connection with a real request…",
     );
-    let bridge_addr = bridges[0].addr;
+    let bridge_addr: SocketAddr = bridges
+        .first()
+        .map(|b| b.addr)
+        .unwrap_or_else(|| ([127, 0, 0, 1], 0).into());
     let mut info = None;
     let mut last_err = String::new();
     for attempt in 0..3 {
-        match engine::connection_gate(bridge_addr, Duration::from_secs(20)).await {
+        let gate = if kernel {
+            // Kernel WireGuard is already the system route: no proxy in between
+            engine::connection_gate_direct(Duration::from_secs(20)).await
+        } else {
+            engine::connection_gate(bridge_addr, Duration::from_secs(20)).await
+        };
+        match gate {
             Ok(i) => {
                 info = Some(i);
                 break;
@@ -928,8 +1350,11 @@ async fn finish_establish(
 
     // ---- routing ------------------------------------------------------------
     let mut system_proxy = false;
-    if tun {
-        say(tx, Phase::Connecting, "bringing up the TUN interface…");
+    let mut tun_params = None;
+    if tun && !no_bridge {
+        if !kernel {
+            say(tx, Phase::Connecting, "bringing up the TUN interface…");
+        }
         // hev always talks to the shim: DNS, ad block and (Aether-only) UDP relay live there
         let relay = tun_relay();
         let mut bypass: Vec<String> = [
@@ -956,15 +1381,20 @@ async fn finish_establish(
             bypass_cidrs: bypass,
             bypass_uids: settings.split_bypass_uids.clone(),
             hev_bin: paths::find_binary("hev-socks5-tunnel").map(|p| p.display().to_string()),
-            keep_direct: vec![],
+            keep_direct: plan.keep_direct.clone(),
             wg: None,
         };
-        let h = helper
-            .as_mut()
-            .ok_or_else(|| anyhow!("TUN mode needs the helper"))?;
-        h.call(&Request::Up(params))
-            .await
-            .map_err(|e| anyhow!("TUN setup failed: {e}"))?;
+        if !kernel {
+            let h = helper
+                .as_mut()
+                .ok_or_else(|| anyhow!("TUN mode needs the helper"))?;
+            h.call(&Request::Up(params.clone()))
+                .await
+                .map_err(|e| anyhow!("TUN setup failed: {e}"))?;
+        }
+        tun_params = Some(params);
+    } else if tun {
+        // Windscribe on Kernel WireGuard: already up
     } else if settings.set_system_proxy {
         match sysproxy::apply("127.0.0.1", settings.bridge_port, settings.bridge_port) {
             Ok(how) => {
@@ -985,7 +1415,10 @@ async fn finish_establish(
         s.exit_country = info.loc.clone();
         s.colo = info.colo.clone();
         s.ping_ms = info.rtt_ms as f64;
-        s.bridge = bridge_addr.to_string();
+        s.bridge = bridges
+            .first()
+            .map(|b| b.addr.to_string())
+            .unwrap_or_default();
         s.lan_share = lan.clone();
         s.tun = tun;
         s.system_proxy = system_proxy;
@@ -999,6 +1432,7 @@ async fn finish_establish(
         shim,
         system_proxy,
         stop_uplink,
+        tun_params,
     ))
 }
 
@@ -1580,5 +2014,43 @@ mod tests {
         assert!(serde_json::to_string(&s)
             .unwrap()
             .contains("\"phase\":\"connected\""));
+    }
+
+    #[test]
+    fn live_switch_between_aether_and_aether_windscribe_never_restarts_stage_1() {
+        use SwitchKind::*;
+        assert_eq!(
+            switch_kind(Mode::Aether, Mode::AetherWindscribe),
+            Hot("to_windscribe")
+        );
+        assert_eq!(
+            switch_kind(Mode::AetherWindscribe, Mode::Aether),
+            Hot("to_aether")
+        );
+        assert_eq!(switch_kind(Mode::Aether, Mode::Chain), Hot("to_chain"));
+        assert_eq!(switch_kind(Mode::Chain, Mode::Aether), Hot("to_aether"));
+        assert_eq!(switch_kind(Mode::Chain, Mode::Chain), Same);
+        // Windscribe alone has no Aether, and chain <-> windscribe changes stage 2 kind: reconnect
+        for (a, b) in [
+            (Mode::Aether, Mode::Windscribe),
+            (Mode::Windscribe, Mode::Aether),
+            (Mode::Windscribe, Mode::AetherWindscribe),
+            (Mode::AetherWindscribe, Mode::Windscribe),
+            (Mode::Chain, Mode::AetherWindscribe),
+            (Mode::AetherWindscribe, Mode::Chain),
+        ] {
+            assert_eq!(switch_kind(a, b), Restart, "{a:?} -> {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_switch_keeps_aether_unless_the_tun_could_not_be_restored() {
+        let soft: SwitchFail = anyhow!("gate failed").into();
+        assert!(!soft.restart, "rollback leaves the previous mode running");
+        let hard = SwitchFail {
+            err: anyhow!("no TUN"),
+            restart: true,
+        };
+        assert!(hard.restart);
     }
 }

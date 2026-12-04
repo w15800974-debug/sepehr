@@ -10,6 +10,41 @@ pub enum Mode {
     Aether,
     /// Aether (anti-DPI hop) → Psiphon (clean exit IP).
     Chain,
+    /// Windscribe alone, direct WireGuard (kernel WireGuard in TUN mode): near-zero overhead.
+    Windscribe,
+    /// Aether (anti-DPI hop) → Windscribe: the WireGuard UDP packets travel through
+    /// Aether's SOCKS5 UDP ASSOCIATE.
+    #[serde(rename = "aether_windscribe")]
+    AetherWindscribe,
+}
+
+impl Mode {
+    /// Stage 1 (Aether) runs in this mode.
+    pub fn uses_aether(self) -> bool {
+        !matches!(self, Mode::Windscribe)
+    }
+    /// Stage 2 is Windscribe (alone or behind Aether).
+    pub fn uses_windscribe(self) -> bool {
+        matches!(self, Mode::Windscribe | Mode::AetherWindscribe)
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            Mode::Aether => "aether",
+            Mode::Chain => "chain",
+            Mode::Windscribe => "windscribe",
+            Mode::AetherWindscribe => "aether_windscribe",
+        }
+    }
+    /// Accepts the ids above and the CLI spelling `aether-windscribe`.
+    pub fn parse(s: &str) -> Option<Mode> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "aether" => Some(Mode::Aether),
+            "chain" | "aether_psiphon" => Some(Mode::Chain),
+            "windscribe" => Some(Mode::Windscribe),
+            "aether_windscribe" => Some(Mode::AetherWindscribe),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -59,6 +94,14 @@ pub struct Settings {
     pub favorites: Vec<String>,
     /// `"dark"` or `"light"`.
     pub theme: String,
+    /// Windscribe data centre id (`0` = automatic: the best usable one).
+    pub windscribe_location: i64,
+    /// Preferred Windscribe WireGuard UDP port (443 by default; the others are fallbacks).
+    pub windscribe_port: u16,
+    /// Pinned Windscribe data centres (shown first).
+    pub windscribe_favorites: Vec<i64>,
+    /// Resolver inside the Windscribe tunnel; empty = Windscribe's own (10.255.255.1).
+    pub windscribe_dns: String,
 }
 
 impl Default for Settings {
@@ -87,6 +130,10 @@ impl Default for Settings {
             lang: "fa".into(),
             favorites: vec![],
             theme: "dark".into(),
+            windscribe_location: 0,
+            windscribe_port: 443,
+            windscribe_favorites: vec![],
+            windscribe_dns: String::new(),
         }
     }
 }
@@ -124,6 +171,19 @@ impl Settings {
         if !["dark", "light"].contains(&self.theme.as_str()) {
             self.theme = "dark".into();
         }
+        if !crate::windscribe::WG_PORTS.contains(&self.windscribe_port) {
+            self.windscribe_port = 443;
+        }
+        if self.windscribe_location < 0 {
+            self.windscribe_location = 0;
+        }
+        if self.windscribe_dns.parse::<std::net::Ipv4Addr>().is_err() {
+            self.windscribe_dns.clear();
+        }
+        let mut seen_dc = std::collections::HashSet::new();
+        self.windscribe_favorites
+            .retain(|d| *d > 0 && seen_dc.insert(*d));
+        self.windscribe_favorites.truncate(64);
         let mut seen = std::collections::HashSet::new();
         self.favorites = self
             .favorites
@@ -232,6 +292,56 @@ mod tests {
         assert_eq!(s.split_bypass_cidrs, vec!["10.0.0.0/8"]);
         assert_eq!(s.ech, None);
         assert_eq!(s.lang, "fa");
+    }
+
+    #[test]
+    fn four_modes_with_stable_ids() {
+        for (m, id) in [
+            (Mode::Aether, "aether"),
+            (Mode::Chain, "chain"),
+            (Mode::Windscribe, "windscribe"),
+            (Mode::AetherWindscribe, "aether_windscribe"),
+        ] {
+            assert_eq!(m.id(), id);
+            assert_eq!(Mode::parse(id), Some(m));
+            assert_eq!(serde_json::to_string(&m).unwrap(), format!("\"{id}\""));
+            let back: Mode = serde_json::from_str(&format!("\"{id}\"")).unwrap();
+            assert_eq!(back, m);
+        }
+        assert_eq!(
+            Mode::parse("aether-windscribe"),
+            Some(Mode::AetherWindscribe)
+        );
+        assert_eq!(Mode::parse("tor"), None);
+        assert!(!Mode::Windscribe.uses_aether());
+        assert!(Mode::AetherWindscribe.uses_aether() && Mode::AetherWindscribe.uses_windscribe());
+        assert!(!Mode::Chain.uses_windscribe());
+    }
+
+    #[test]
+    fn windscribe_settings_are_sanitized() {
+        let s = Settings {
+            windscribe_port: 8080,
+            windscribe_location: -4,
+            windscribe_dns: "evil; rm".into(),
+            windscribe_favorites: vec![5, 5, -1, 0, 9],
+            ..Default::default()
+        }
+        .sanitize();
+        assert_eq!(s.windscribe_port, 443);
+        assert_eq!(s.windscribe_location, 0);
+        assert!(s.windscribe_dns.is_empty());
+        assert_eq!(s.windscribe_favorites, vec![5, 9]);
+        let ok = Settings {
+            windscribe_port: 1194,
+            windscribe_dns: "9.9.9.9".into(),
+            ..Default::default()
+        }
+        .sanitize();
+        assert_eq!(
+            (ok.windscribe_port, ok.windscribe_dns.as_str()),
+            (1194, "9.9.9.9")
+        );
     }
 
     #[test]

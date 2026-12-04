@@ -17,7 +17,9 @@ USAGE:
   sepehr connect [OPTIONS]     bring the tunnel up (foreground; Ctrl-C disconnects)
   sepehr status [--json]       show the live state of the running session
   sepehr disconnect            stop the running session and restore all settings
-  sepehr mode aether|chain     switch a running session LIVE (Aether is never dropped)
+  sepehr up [OPTIONS]          same as `connect`
+  sepehr mode MODE             switch a running session LIVE (Aether is never dropped):
+                               aether <-> chain, aether <-> aether-windscribe
   sepehr rotate                new Psiphon server / IP (Aether + Psiphon only, Aether stays up)
   sepehr update [--install]    check GitHub Releases; --install downloads, verifies SHA-256, installs
   sepehr reset-memory [--warp] wipe the smart memory (memory.json); --warp also resets the WARP identity
@@ -30,7 +32,14 @@ USAGE:
   sepehr version
 
 CONNECT OPTIONS:
-  --mode aether|chain          aether = Aether only; chain = Aether then Psiphon   [aether]
+  --mode MODE                  exactly four modes                                  [aether]
+                                 aether            Aether only
+                                 chain             Aether, then Psiphon
+                                 windscribe        Windscribe alone (direct WireGuard; kernel in --tun)
+                                 aether-windscribe Aether, then Windscribe (WireGuard over Aether's UDP)
+  --ws-location ID             Windscribe data centre id (see `sepehr windscribe locations`); 0 = auto
+  --ws-port N                  Windscribe WireGuard port: 443 (default), 80, 53, 123, 1194, 65142
+  --ws-dns IPV4                resolver inside the Windscribe tunnel (default: Windscribe's own)
   --region CC                  Psiphon exit country (e.g. DE); omit or 'auto' = automatic
   --tun                        full-system TUN through sepehr-helper (needs install/Polkit)
   --proxy                      system proxy mode, no root                          [default]
@@ -84,7 +93,7 @@ async fn real_main() -> Result<i32> {
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("help");
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
     match cmd {
-        "connect" => connect(rest).await,
+        "connect" | "up" => connect(rest).await,
         "status" => status(rest.iter().any(|a| a == "--json")).await,
         "disconnect" => disconnect().await,
         "mode" => mode_cmd(rest.first().map(|s| s.as_str())).await,
@@ -193,12 +202,33 @@ fn parse_connect(args: &[String]) -> Result<(Settings, bool, bool)> {
     while i < args.len() {
         match args[i].as_str() {
             "--mode" => {
-                s.mode = match val(&mut i, "--mode")?.as_str() {
-                    "aether" | "aether-only" => Mode::Aether,
-                    "chain" | "aether+psiphon" => Mode::Chain,
-                    m => bail!("unknown mode '{m}' (use aether or chain)"),
+                let m = val(&mut i, "--mode")?;
+                s.mode = match m.as_str() {
+                    "aether-only" => Mode::Aether,
+                    "aether+psiphon" => Mode::Chain,
+                    "aether+windscribe" => Mode::AetherWindscribe,
+                    other => Mode::parse(other).ok_or_else(|| {
+                        anyhow!(
+                            "unknown mode '{m}' (use aether, chain, windscribe or aether-windscribe)"
+                        )
+                    })?,
                 }
             }
+            "--ws-location" => {
+                s.windscribe_location = val(&mut i, "--ws-location")?
+                    .parse()
+                    .map_err(|_| anyhow!("bad location id"))?
+            }
+            "--ws-port" => {
+                let p: u16 = val(&mut i, "--ws-port")?
+                    .parse()
+                    .map_err(|_| anyhow!("bad port"))?;
+                if !sepehr_core::windscribe::WG_PORTS.contains(&p) {
+                    bail!("the Windscribe WireGuard ports are 443, 80, 53, 123, 1194 and 65142");
+                }
+                s.windscribe_port = p;
+            }
+            "--ws-dns" => s.windscribe_dns = val(&mut i, "--ws-dns")?,
             "--region" => {
                 let r = val(&mut i, "--region")?;
                 if r.eq_ignore_ascii_case("auto") {
@@ -272,6 +302,9 @@ fn describe(st: &Status) -> String {
 
 async fn connect(args: &[String]) -> Result<i32> {
     let (settings, detach, save) = parse_connect(args)?;
+    if settings.mode.uses_windscribe() && sepehr_core::windscribe::Stored::load().is_none() {
+        bail!("this mode needs a Windscribe account — run `sepehr windscribe login --user NAME` first");
+    }
     if control::is_running().await {
         bail!("a session is already running — use `sepehr status` or `sepehr disconnect`");
     }
@@ -399,7 +432,7 @@ async fn status(json_out: bool) -> Result<i32> {
                 println!(
                     "chain      : stage1 {}{}",
                     if st.stage1 { "up" } else { "down" },
-                    if st.mode == Mode::Chain {
+                    if st.mode == Mode::Chain || st.mode == Mode::AetherWindscribe {
                         format!(" → stage2 {}", if st.stage2 { "up" } else { "down" })
                     } else {
                         String::new()
@@ -423,6 +456,12 @@ async fn status(json_out: bool) -> Result<i32> {
                         } else {
                             &st.region_connected
                         }
+                    );
+                }
+                if st.mode.uses_windscribe() {
+                    println!(
+                        "windscribe : {} — WireGuard {} on UDP {}",
+                        st.ws_location, st.ws_engine, st.ws_port
                     );
                 }
                 println!("ping/jitter: {:.0} ms / {:.0} ms", st.ping_ms, st.jitter_ms);
@@ -477,10 +516,10 @@ fn human(b: f64) -> String {
 }
 
 async fn mode_cmd(m: Option<&str>) -> Result<i32> {
-    let m = match m {
-        Some(m @ ("aether" | "chain")) => m,
-        _ => bail!("usage: sepehr mode aether|chain"),
-    };
+    let mode = m
+        .and_then(Mode::parse)
+        .ok_or_else(|| anyhow!("usage: sepehr mode aether|chain|windscribe|aether-windscribe"))?;
+    let m = mode.id();
     let r = control::request(json!({"cmd": "mode", "mode": m})).await?;
     if r["ok"] == true {
         println!("switching to {m} (live) - watch it with `sepehr status`");
@@ -790,9 +829,38 @@ mod tests {
     }
 
     #[test]
+    fn the_four_modes_and_windscribe_options_parse() {
+        for (flag, want) in [
+            ("aether", Mode::Aether),
+            ("chain", Mode::Chain),
+            ("windscribe", Mode::Windscribe),
+            ("aether-windscribe", Mode::AetherWindscribe),
+        ] {
+            let (s, _, _) = parse_connect(&a(&["--mode", flag])).unwrap();
+            assert_eq!(s.mode, want, "{flag}");
+        }
+        let (s, _, _) = parse_connect(&a(&[
+            "--mode",
+            "aether-windscribe",
+            "--tun",
+            "--ws-location",
+            "42",
+            "--ws-port",
+            "123",
+            "--ws-dns",
+            "9.9.9.9",
+        ]))
+        .unwrap();
+        assert_eq!(s.windscribe_location, 42);
+        assert_eq!(s.windscribe_port, 123);
+        assert_eq!(s.windscribe_dns, "9.9.9.9");
+    }
+
+    #[test]
     fn bad_input_is_rejected() {
         assert!(parse_connect(&a(&["--region", "XX"])).is_err());
         assert!(parse_connect(&a(&["--mode", "tor"])).is_err());
+        assert!(parse_connect(&a(&["--ws-port", "8080"])).is_err());
         assert!(parse_connect(&a(&["--bogus"])).is_err());
         assert!(parse_connect(&a(&["--port"])).is_err());
     }

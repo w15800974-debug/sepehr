@@ -19,12 +19,21 @@
   let flagCode = null; // exit country currently drawn in #s-flag
   let lastNoticeSeq = 0;
   let lanSig = "";
+  let ws = { logged_in: false }; // Windscribe account view (the backend never sends secrets)
+  let wsInv = null; // { premium, ports, locations } for the Countries tab
+  let wsNeed2fa = false;
+  let wsStatusAt = 0;
+  let chainDirect = null; // chain diagram layout currently drawn
   const hist = { down: [], up: [] };
   const SPARK_N = 60;
 
   const t = (k) => (window.I18N[lang] && window.I18N[lang][k]) || k;
   const norm = (s) => String(s).toLowerCase().replace(/ي/g, "ی").replace(/ك/g, "ک").replace(/[\u200c\u200f]/g, "");
   const faName = (code) => window.FA_COUNTRIES[code] || code;
+  const isWs = (m) => m === "windscribe" || m === "aether_windscribe";
+  const WS_PORTS = [443, 80, 53, 123, 1194, 65142];
+  // IL is shown as «فلسطین اشغالی» in the Windscribe list too (FA_COUNTRIES)
+  const wsCountry = (loc) => (lang === "fa" ? faName((loc.cc || "").toUpperCase()) : loc.name);
 
   // Only touch the DOM when the value really changed (no needless relayout/repaint).
   function setT(id, v) {
@@ -45,10 +54,18 @@
     [/^bringing up the TUN interface/, "راه‌اندازی رابط TUN…"],
     [/^network changed$/, "شبکه تغییر کرد؛ اتصال مجدد…"],
     [/^woke from sleep$/, "سیستم از خواب بیدار شد؛ اتصال مجدد…"],
+    [/^stage 2: Windscribe/, "مرحله ۲: ویندسکرایب (WireGuard از مسیر اتر)…"],
+    [/^connecting to Windscribe/, "در حال اتصال به ویندسکرایب (WireGuard)…"],
+    [/Windscribe did not answer on any WireGuard port/, "ویندسکرایب روی هیچ‌کدام از پورت‌های WireGuard (443، 80، 53، 123، 1194، 65142) پاسخ نداد؛ فیلترینگ یا قطعی شبکه."],
+    [/Windscribe did not pass the connection gate/, "ویندسکرایب آزمایش اتصال را پاس نکرد."],
+    [/Windscribe stopped answering/, "ویندسکرایب پاسخ نمی‌دهد (هندشیک WireGuard کهنه شد)؛ اتصال مجدد…"],
+    [/WireGuard engine stopped unexpectedly/, "موتور WireGuard ناگهان متوقف شد؛ اتصال مجدد…"],
+    [/live switch failed, reconnecting/, "سوییچ زنده ناموفق بود؛ اتصال مجدد…"],
+    [/kernel WireGuard is unavailable/i, "WireGuard هسته در این سیستم در دسترس نیست."],
     [/Aether stopped unexpectedly/, "اتر ناگهان متوقف شد؛ اتصال مجدد…"],
     [/Psiphon stopped unexpectedly/, "سایفون ناگهان متوقف شد؛ اتصال مجدد…"],
     [/Psiphon rotation failed/, "تعویض سرور سایفون ناموفق بود؛ اتصال مجدد…"],
-    [/hev-socks5-tunnel \(TUN relay\) stopped/, "رله TUN (hev-socks5-tunnel) متوقف شد؛ اتصال مجدد…"],
+    [/TUN relay .*stopped/, "رله TUN (hev-socks5-tunnel / رابط WireGuard) متوقف شد؛ اتصال مجدد…"],
     [/TUN interface was torn down/, "رابط TUN از بین رفت؛ اتصال مجدد…"],
     [/lost sepehr-helper|sepehr-helper did not answer|sent no status/, "ارتباط با sepehr-helper قطع شد؛ اتصال مجدد…"],
     [/cannot open the local bridge on port (\d+)/, (m) => "پورت پل " + m[1] + " در دسترس نیست؛ در تنظیمات پیشرفته پورت دیگری بدهید."],
@@ -60,7 +77,7 @@
     [/TUN setup failed/, "راه‌اندازی TUN ناموفق بود."],
     [/another sepehr session/, "یک نشست دیگر سپهر (CLI) در حال اجراست؛ ابتدا قطعش کنید."],
     [/disconnect first/, "ابتدا اتصال را قطع کنید."],
-    [/live switch failed, staying on Aether only/, "سوییچ زنده ناموفق بود؛ روی «اتر خالی» ماندید."],
+    [/live switch failed, staying in the previous mode/, "سوییچ زنده ناموفق بود؛ در حالت قبلی ماندید (اتر قطع نشد)."],
     [/no Psiphon stage is running/, "مرحلهٔ سایفون در حال اجرا نیست."],
     [/SHA-256 mismatch/, "هش SHA-256 فایل با فهرست ریلیز نمی‌خواند؛ نصب انجام نشد."],
     [/not listed in SHA256SUMS/, "فایل در SHA256SUMS.txt نیست؛ نصب انجام نشد."],
@@ -203,8 +220,17 @@
   // ------------------------------------------------------- region quick chip --
   function renderChip() {
     const c = $("chip-region");
-    c.hidden = !(S && S.mode === "chain");
+    c.hidden = !(S && (S.mode === "chain" || isWs(S.mode)));
     if (c.hidden) return;
+    if (isWs(S.mode)) {
+      const dc = wsFind(S.windscribe_location);
+      const name = dc ? wsCity(dc.dc) + ", " + wsCountry(dc.loc) : t("ws_auto");
+      const key = "ws|" + (dc ? dc.dc.id : 0) + "|" + lang;
+      if (c.dataset.k === key) return;
+      c.dataset.k = key;
+      c.replaceChildren(flagEl(dc ? (dc.loc.cc || "").toUpperCase() : ""), el("span", { text: t("chip_loc") + ": " + name }));
+      return;
+    }
     const code = S.region || "";
     const name = code ? (lang === "fa" ? faName(code) : (regions.find((r) => r.code === code) || {}).name || code) : t("auto");
     const key = code + "|" + lang;
@@ -375,11 +401,23 @@
     renderDns();
     renderChip();
     $("routing-hint").textContent = S.routing === "tun" ? t("hint_tun") : t("hint_proxy");
-    $("region-hint").textContent = S.mode === "chain" ? t("region_hint_chain") : t("region_hint_aether");
+    syncRegionTexts();
+    $("in-wsdns").value = S.windscribe_dns || "";
     renderRegions();
+    renderWsAccount();
+    renderWsLocations();
     updateBanner();
   }
-  const SNAP_KEYS = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "lan_share", "race", "fragment", "ech", "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "dns_servers"];
+  function syncRegionTexts() {
+    const w = isWs(S.mode);
+    $("psi-regions").hidden = w;
+    $("ws-regions").hidden = !w;
+    const title = $("region-title");
+    title.dataset.i18n = w ? "ws_locations" : "region";
+    title.textContent = t(title.dataset.i18n);
+    $("region-hint").textContent = w ? t("ws_loc_hint") : S.mode === "chain" ? t("region_hint_chain") : t("region_hint_aether");
+  }
+  const SNAP_KEYS = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "lan_share", "race", "fragment", "ech", "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "windscribe_location", "windscribe_port", "windscribe_dns", "dns_servers"];
   function snapshot() {
     return JSON.stringify(SNAP_KEYS.map((k) => S[k]));
   }
@@ -402,7 +440,7 @@
         refreshLan();
         renderSplit();
         renderChip();
-        $("region-hint").textContent = S.mode === "chain" ? t("region_hint_chain") : t("region_hint_aether");
+        syncRegionTexts();
         updateBanner();
       } catch (e) { toast(String(e), true); }
     }, 250);
@@ -426,6 +464,151 @@
     } else {
       b.hidden = true;
     }
+  }
+
+  // -------------------------------------------------------------- Windscribe --
+  const fmtGB = (b) => (b / 1073741824).toFixed(1) + " GB";
+  // The account card lives in Settings; with a Windscribe mode selected and no login it
+  // moves to the Home tab as the quick-access card.
+  function placeWsCard() {
+    if (!S) return;
+    const slot = $(isWs(S.mode) && !ws.logged_in ? "ws-quick-slot" : "ws-settings-slot");
+    const card = $("ws-card");
+    if (card.parentElement !== slot) slot.append(card);
+  }
+  function renderWsAccount() {
+    placeWsCard();
+    $("ws-login").hidden = !!ws.logged_in;
+    $("ws-account").hidden = !ws.logged_in;
+    $("ws-2fa").hidden = !wsNeed2fa;
+    if (!ws.logged_in) return;
+    setT("ws-name", ws.username || "");
+    setT("ws-email", ws.email || "");
+    const pro = ws.plan === "pro";
+    const badge = $("ws-plan");
+    setT("ws-plan", pro ? t("ws_plan_pro") : t("ws_plan_free"));
+    badge.className = "badge " + (pro ? "pro" : "free");
+    const unl = !!ws.unlimited, used = ws.traffic_used || 0, max = ws.traffic_max || 0;
+    $("ws-bar").style.width = unl ? "100%" : max > 0 ? Math.min(100, (used / max) * 100).toFixed(1) + "%" : "0%";
+    $("ws-barwrap").classList.toggle("unl", unl);
+    $("ws-barwrap").classList.toggle("full", !unl && max > 0 && used >= max);
+    setT("ws-usage", unl ? fmtGB(used) + " / " + t("ws_unlimited") : fmtGB(used) + " / " + fmtGB(max));
+    setT("ws-reset", ws.last_reset ? t("ws_reset") + ": " + ws.last_reset : ws.exhausted ? t("ws_exhausted") : "");
+  }
+  async function wsLogin() {
+    const user = $("ws-user").value.trim(), pass = $("ws-pass").value;
+    if (!user || !pass) return toast(t("ws_fill"), true);
+    const via = $("ws-via").checked;
+    if (via && !(last && last.stage1 && last.phase === "connected")) return toast(t("ws_via_need"), true);
+    const btn = $("btn-ws-login");
+    btn.disabled = true;
+    try {
+      const r = await invoke("ws_login", { username: user, password: pass, code: $("ws-2fa").value.trim() || null, viaAether: via });
+      if (r.need_2fa) {
+        wsNeed2fa = true;
+        renderWsAccount();
+        $("ws-2fa").focus();
+        toast(t("ws_2fa_needed"));
+      } else {
+        ws = r.account;
+        wsNeed2fa = false;
+        $("ws-pass").value = "";
+        $("ws-2fa").value = "";
+        toast(t("ws_logged_in"));
+        renderWsAccount();
+        loadWsLocations(true);
+      }
+    } catch (e) { toast(String(e), true); }
+    btn.disabled = false;
+  }
+  async function wsRefresh() {
+    const b = $("btn-ws-refresh");
+    b.disabled = true;
+    try {
+      const v = await invoke("ws_status", { refresh: true });
+      ws = v;
+      wsStatusAt = Date.now();
+      renderWsAccount();
+      if (v.error) toast(v.error, true);
+    } catch (e) { toast(String(e), true); }
+    b.disabled = false;
+  }
+  async function wsLogout() {
+    try { ws = await invoke("ws_logout"); } catch (e) { return toast(String(e), true); }
+    wsInv = null;
+    toast(t("ws_logged_out"));
+    renderWsAccount();
+    renderWsLocations();
+    renderChip();
+  }
+  async function loadWsLocations(refresh) {
+    if (!ws.logged_in) { wsInv = null; renderWsLocations(); return; }
+    try { wsInv = await invoke("ws_locations", { refresh: !!refresh }); }
+    catch (e) { wsInv = null; toast(String(e), true); }
+    renderWsLocations();
+    renderChip();
+  }
+  const wsCity = (dc) => dc.city + (dc.nick ? " · " + dc.nick : "");
+  function wsFind(id) {
+    if (!wsInv || !id) return null;
+    for (const loc of wsInv.locations) for (const dc of loc.dcs) if (dc.id === id) return { loc, dc };
+    return null;
+  }
+  function wsRow(loc, dc) {
+    const fav = S.windscribe_favorites.includes(dc.id);
+    const star = el("button", { class: "star" + (fav ? " on" : ""), title: t("favorites"), "aria-label": "favorite" }, icon("star"));
+    star.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      S.windscribe_favorites = fav ? S.windscribe_favorites.filter((x) => x !== dc.id) : [...S.windscribe_favorites, dc.id];
+      persist();
+      renderWsLocations();
+    });
+    const cc = (loc.cc || "").toUpperCase();
+    const row = el("div", { class: "region" + (S.windscribe_location === dc.id ? " sel" : "") + (dc.locked ? " locked" : ""), role: "option" },
+      flagEl(cc),
+      el("div", { class: "nm" }, el("span", { text: wsCity(dc) }), el("small", { text: wsCountry(loc) })),
+      dc.pro ? el("span", { class: "pro", text: dc.locked ? "🔒 " + t("ws_pro") : t("ws_pro") }) : null,
+      star,
+      icon("check", "tick"));
+    row.addEventListener("click", () => {
+      if (dc.locked) return toast(t("ws_locked"), true);
+      S.windscribe_location = dc.id;
+      persist();
+      renderWsLocations();
+      renderChip();
+    });
+    return row;
+  }
+  function renderWsLocations() {
+    if (!S) return;
+    const sel = $("ws-port");
+    const ports = (wsInv && wsInv.ports) || WS_PORTS;
+    if (sel.options.length !== ports.length) sel.replaceChildren(...ports.map((p) => el("option", { value: String(p), text: String(p) })));
+    sel.value = String(S.windscribe_port || 443);
+    const list = $("ws-list"), favBox = $("ws-fav-list");
+    if (!isWs(S.mode)) return;
+    if (!ws.logged_in || !wsInv) {
+      $("ws-fav-card").hidden = true;
+      list.replaceChildren(el("div", { class: "empty", text: ws.logged_in ? t("ws_loc_loading") : t("ws_loc_login") }));
+      return;
+    }
+    const q = norm($("region-search").value.trim());
+    const rows = [], favs = [];
+    for (const loc of wsInv.locations) {
+      const cc = (loc.cc || "").toUpperCase();
+      for (const dc of loc.dcs) {
+        const hay = [loc.name, wsCountry(loc), faName(cc), cc, dc.city, dc.nick].map(norm).join(" ");
+        if (q && !hay.includes(q)) continue;
+        (S.windscribe_favorites.includes(dc.id) ? favs : rows).push(wsRow(loc, dc));
+        if (S.windscribe_favorites.includes(dc.id)) rows.push(wsRow(loc, dc));
+      }
+    }
+    const auto = el("div", { class: "region" + (!S.windscribe_location ? " sel" : "") , role: "option" },
+      flagEl(""), el("div", { class: "nm" }, el("span", { text: t("ws_auto") })), icon("check", "tick"));
+    auto.addEventListener("click", () => { S.windscribe_location = 0; persist(); renderWsLocations(); renderChip(); });
+    $("ws-fav-card").hidden = favs.length === 0;
+    favBox.replaceChildren(...favs);
+    list.replaceChildren(auto, ...(rows.length ? rows : [el("div", { class: "empty", text: "—" })]));
   }
 
   // ----------------------------------------------------------------- regions --
@@ -478,9 +661,24 @@
     svg.querySelector(".line").setAttribute("d", d);
     svg.querySelector(".area").setAttribute("d", d + " L120 34 L0 34 Z");
   }
+  let s2kind = "psi";
   function setNode(id, cls) {
     const n = $(id);
-    n.setAttribute("class", "node" + (id === "n-s2" ? " psi" : "") + (cls ? " " + cls : ""));
+    n.setAttribute("class", "node" + (id === "n-s2" ? " " + s2kind : "") + (cls ? " " + cls : ""));
+  }
+  // direct Windscribe: You → Windscribe → Web (no Aether node); otherwise You → Aether → stage 2 → Web
+  function layoutChain(direct) {
+    if (chainDirect === direct) return;
+    chainDirect = direct;
+    $("n-s1").style.display = direct ? "none" : "";
+    $("c-s1").style.display = direct ? "none" : "";
+    $("l-2").style.display = direct ? "none" : "";
+    $("f-2").style.display = direct ? "none" : "";
+    $("n-s2").setAttribute("transform", direct ? "translate(-120 0)" : "");
+    $("c-s2").setAttribute("x", direct ? "160" : "280");
+    const d3 = direct ? "M182 38H338" : "M302 38H338";
+    $("l-3").setAttribute("d", d3);
+    $("f-3").setAttribute("d", d3);
   }
   function setFlow(id, state) {
     $(id).setAttribute("class", "flow" + (state === "ok" ? " live" : state === "warn" ? " live warn" : ""));
@@ -508,11 +706,16 @@
     $("seg-routing").classList.toggle("disabled", !!(st && st.attached)); // mode can be switched live, even on a CLI session
 
     // chain diagram
-    const chain = (st && st.mode ? st.mode : S && S.mode) === "chain";
+    const mode = st && st.mode ? st.mode : S && S.mode;
+    const chain = mode === "chain" || isWs(mode); // stage 2 present
+    const direct = mode === "windscribe";
+    layoutChain(direct);
+    s2kind = isWs(mode) ? "ws" : "psi";
+    setT("t-s2", isWs(mode) ? "Windscribe" : "Psiphon");
     const connected = phase === "connected";
     const working = ["connecting", "reconnecting"].includes(phase);
     setNode("n-you", on ? "on" : "");
-    setNode("n-s1", connected || (st && st.stage1) ? "on" : working ? "busy" : "");
+    setNode("n-s1", direct ? "off" : connected || (st && st.stage1) ? "on" : working ? "busy" : "");
     setNode("n-s2", !chain ? "off" : connected || (st && st.stage2) ? "on" : working && st && st.stage1 ? "busy" : "");
     setNode("n-net", connected ? "on" : "");
     setFlow("f-1", connected ? "ok" : working ? "warn" : "");
@@ -522,7 +725,9 @@
     setT("t-net", lang === "fa" ? "وب" : "Web");
     setT("c-you", st && st.tun ? "TUN" : on ? "Proxy" : "");
     setT("c-s1", st && st.tactic ? st.tactic : "");
-    setT("c-s2", chain ? (st && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : "") : "—");
+    setT("c-s2", isWs(mode)
+      ? (st && st.ws_port ? "WG " + st.ws_port + " · " + (st.ws_engine === "kernel" ? t("ws_engine_kernel") : t("ws_engine_user")) : "")
+      : chain ? (st && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : "") : "—");
     setT("c-net", connected && st.exit_country ? st.exit_country : "");
 
     // stats
@@ -538,13 +743,13 @@
     cc.title = code;
     setT("s-ping", connected && st.ping_ms ? st.ping_ms.toFixed(0) + " ms / " + st.jitter_ms.toFixed(0) + " ms" : dash);
     setT("s-up-t", connected ? fmtTime(st.uptime_s) : dash);
-    setT("s-tactic", connected && st.tactic ? st.tactic : dash);
+    setT("s-tactic", connected && st.tactic ? st.tactic : connected && st.ws_engine ? "WireGuard" : dash);
     setT("s-down", connected ? fmtRate(st.down_bps) : dash);
     setT("s-upl", connected ? fmtRate(st.up_bps) : dash);
     setT("s-rx", connected ? "Σ " + fmtBytes(st.rx_total) : "");
     setT("s-tx", connected ? "Σ " + fmtBytes(st.tx_total) : "");
     const shim = $("shim");
-    shim.hidden = !(connected && st.tun);
+    shim.hidden = !(connected && st.tun && st.ws_engine !== "kernel");
     if (!shim.hidden) {
       setT("sh-dns", st.dns_answered);
       setT("sh-ads", st.ads_blocked);
@@ -573,6 +778,11 @@
   }
 
   async function doConnect() {
+    if (isWs(S.mode) && !ws.logged_in) {
+      showTab("home");
+      renderWsAccount();
+      return toast(t("ws_need_login"), true);
+    }
     busy = true;
     $("btn-connect").disabled = true;
     applied = snapshot();
@@ -671,6 +881,8 @@
     document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("on", x.dataset.tab === name));
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
     if (name === "diag") refreshLogs();
+    if (name === "regions" && S && isWs(S.mode) && ws.logged_in && !wsInv) loadWsLocations(false);
+    if (name === "settings" && ws.logged_in && Date.now() - wsStatusAt > 60000) { wsStatusAt = Date.now(); invoke("ws_status", { refresh: true }).then((v) => { ws = v; renderWsAccount(); }).catch(() => {}); }
   }
   async function refreshEnv() {
     const port = parseInt($("in-port").value, 10);
@@ -704,10 +916,15 @@
     $("seg-mode").addEventListener("click", (e) => {
       const b = e.target.closest("button"); if (!b) return;
       if (b.dataset.v === S.mode) return;
+      const connected = last && last.phase === "connected";
+      if (isWs(b.dataset.v) && !ws.logged_in && connected) return toast(t("ws_need_login"), true);
       S.mode = b.dataset.v; setSeg("seg-mode", S.mode); renderChip();
-      $("region-hint").textContent = S.mode === "chain" ? t("region_hint_chain") : t("region_hint_aether");
-      if (last && last.phase === "connected") {
-        // LIVE hot-switch: Aether stays connected, only Psiphon is added/removed
+      syncRegionTexts();
+      renderWsAccount();
+      if (isWs(S.mode) && ws.logged_in && !wsInv) loadWsLocations(false);
+      if (connected) {
+        // LIVE hot-switch: Aether stays connected, only stage 2 (Psiphon / Windscribe) changes;
+        // any other change reconnects by itself
         applyLiveMode(S.mode);
         invoke("set_mode_live", { mode: S.mode }).catch((err) => toast(String(err), true)).finally(poll);
       } else {
@@ -727,7 +944,19 @@
       const b = e.target.closest("button"); if (!b) return;
       lang = b.dataset.v; S.lang = lang; persist(); applyLang();
     });
-    $("region-search").addEventListener("input", renderRegions);
+    $("region-search").addEventListener("input", () => { renderRegions(); renderWsLocations(); });
+    $("btn-ws-login").addEventListener("click", wsLogin);
+    $("ws-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") wsLogin(); });
+    $("ws-2fa").addEventListener("keydown", (e) => { if (e.key === "Enter") wsLogin(); });
+    $("btn-ws-refresh").addEventListener("click", wsRefresh);
+    $("btn-ws-logout").addEventListener("click", wsLogout);
+    $("btn-ws-locs").addEventListener("click", () => loadWsLocations(true));
+    $("ws-port").addEventListener("change", () => { S.windscribe_port = parseInt($("ws-port").value, 10) || 443; persist(); });
+    $("in-wsdns").addEventListener("change", () => {
+      const v = $("in-wsdns").value.trim();
+      if (v && !(validIp(v) && !v.includes("/"))) return toast(t("dns_bad"), true);
+      S.windscribe_dns = v; persist();
+    });
     $("in-port").addEventListener("input", refreshEnv); // the env box follows the typed port at once
     $("in-port").addEventListener("change", () => { S.bridge_port = parseInt($("in-port").value, 10) || 18180; persist(); refreshEnv(); });
     $("in-lanpw").addEventListener("change", () => { S.lan_password = $("in-lanpw").value; persist(); });
@@ -759,8 +988,10 @@
     wire();
     const boot = await invoke("bootstrap");
     S = boot.settings;
-    ["favorites", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "dns_servers"].forEach((k) => { if (!Array.isArray(S[k])) S[k] = []; });
+    ["favorites", "windscribe_favorites", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "dns_servers"].forEach((k) => { if (!Array.isArray(S[k])) S[k] = []; });
     regions = boot.regions;
+    ws = boot.windscribe || { logged_in: false };
+    wsStatusAt = Date.now();
     lang = S.lang === "en" ? "en" : "fa";
     envText = boot.env;
     $("ver").textContent = "v" + boot.version;
@@ -781,6 +1012,8 @@
         const b = await invoke("bootstrap");
         S = b.settings;
         if (!Array.isArray(S.favorites)) S.favorites = [];
+        if (!Array.isArray(S.windscribe_favorites)) S.windscribe_favorites = [];
+        ws = b.windscribe || ws;
         writeAll();
         await poll();
       });

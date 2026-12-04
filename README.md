@@ -19,7 +19,7 @@
 
 - **دقیقاً دو حالت اتصال:** «اتر خالی» و «اتر + سایفون» با انتخابگر ۵۶ منطقهٔ خروجی (خودکار + ۵۵ کشور) و فال‌بک خودکار به «خودکار».
 - **دو روش مسیریابی (در هر دو حالت):** *پروکسی سیستم* (بدون root) و *تونل کامل لایهٔ ۳ (TUN / `sepehr0`)* از طریق `sepehr-helper` و `hev-socks5-tunnel`.
-- **سوییچ زندهٔ اتر ↔ سایفون (v0.3.0):** بدون قطع شدن Aether. فقط مرحلهٔ ۲ (سایفون) بالا می‌آید یا پایین می‌رود؛ خروجی (egress) پس از عبور از گیت اتصال جابه‌جا می‌شود. اگر سایفون بالا نیامد، روی «اتر خالی» می‌مانید. از صفحهٔ خانه، منوی Tray و CLI (`sepehr mode …`) کار می‌کند.
+- **سوییچ زندهٔ اتر ↔ سایفون (از v0.3.0؛ از v0.4.0 برای ویندسکرایب هم):** بدون قطع شدن Aether. فقط مرحلهٔ ۲ (سایفون) بالا می‌آید یا پایین می‌رود؛ خروجی (egress) پس از عبور از گیت اتصال جابه‌جا می‌شود. اگر سایفون بالا نیامد، روی «اتر خالی» می‌مانید. از صفحهٔ خانه، منوی Tray و CLI (`sepehr mode …`) کار می‌کند.
 - **تعویض سرور / تغییر IP:** فقط سایفون عوض می‌شود، Aether قطع نمی‌شود.
 - **به‌روزرسانی داخل برنامه:** بررسی آخرین ریلیز GitHub (در حال اتصال، از طریق پل محلی)، دانلود، **بررسی اجباری SHA-256** و نصب (`pkexec` برای deb/rpm، جایگزینی اتمی برای AppImage).
 - **اشتراک LAN:** IP واقعی شبکهٔ محلی، نام کاربری، گذرواژه و **QR Code آفلاین (SVG محلی)** برای گوشی.
@@ -241,10 +241,34 @@ scripts/package.sh v0.3.0
 See [ARCHITECTURE.md](ARCHITECTURE.md) and [CHANGELOG.md](CHANGELOG.md). Licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (published with each release);
 psiphon-tunnel-core is GPL-3.0 and runs as a separate process.
 
+### Windscribe (v0.4.0)
 
-## Windscribe (work in progress, branch `v0.4.0-wip`)
+Four modes: **aether**, **chain** (Aether + Psiphon), **windscribe** and **aether-windscribe**.
 
-Account commands already work from the CLI (`sepehr windscribe login|status|locations|logout`, password via
-`$SEPEHR_WS_PASSWORD` or a hidden prompt; `--via-aether` sends the login only through the running Aether proxy).
-The helper can bring up a Kernel WireGuard interface `sepehrwg0` (needs `wireguard-tools`). Connecting with the
-Windscribe modes from the app is **not finished yet** — see CHANGELOG.md, "Still open".
+```bash
+sepehr windscribe login --user NAME          # password from $SEPEHR_WS_PASSWORD or a hidden prompt
+sepehr windscribe status | locations | logout
+sepehr up --mode windscribe --tun            # Kernel WireGuard sepehrwg0 (MTU 1420), no proxy on the data path
+sepehr up --mode aether-windscribe --tun     # WireGuard UDP through Aether's SOCKS5 UDP ASSOCIATE (MTU 1280)
+sepehr up --mode windscribe --ws-location 12 --ws-port 443
+sepehr mode aether-windscribe                # live switch from Aether, Aether stays up
+```
+
+- `--tun` uses Kernel WireGuard (needs `wireguard-tools` + the module) and falls back to the userspace engine
+  automatically; the default system-proxy mode needs no root at all (userspace WireGuard behind the local bridge).
+- If port 443 does not answer, 80, 53, 123, 1194 and 65142 are tried automatically.
+- Free accounts can only use free locations; the GUI shows the plan and the data used (e.g. 2.4 GB / 10 GB).
+
+### فارسی — ویندسکرایب (v0.4.0)
+
+چهار حالت اتصال: **اتر خالی**، **اتر + سایفون**، **ویندسکرایب خالی** و **اتر + ویندسکرایب**.
+
+- **ویندسکرایب خالی:** در حالت TUN مستقیم از Kernel WireGuard (رابط `sepehrwg0` با MTU=1420) عبور می‌کند؛ نه پل محلی، نه
+  hev-socks5-tunnel؛ افت سرعت عملاً صفر. اگر ماژول کرنل نبود خودکار به موتور userspace (boringtun) برمی‌گردد.
+  در حالت پروکسی سیستم (بدون روت) از موتور userspace پشت همان پل محلی (بایپس ایران و مسدودسازی تبلیغات) استفاده می‌شود.
+- **اتر + ویندسکرایب:** اول اتر با مغز ضد-DPI بالا می‌آید، سپس بسته‌های UDP ی WireGuard ویندسکرایب از
+  `UDP ASSOCIATE` ی SOCKS5 خود اتر عبور می‌کنند (MTU=1280، بدون TCP-over-TCP).
+- پورت‌های جایگزین (۸۰، ۵۳، ۱۲۳، ۱۱۹۴، ۶۵۱۴۲) در صورت پاسخ ندادن ۴۴۳ خودکار امتحان می‌شوند.
+- سوییچ زنده بین «اتر خالی» و «اتر + ویندسکرایب» بدون قطع شدن اتر؛ در صورت خطا به حالت قبل برمی‌گردد.
+- حساب ویندسکرایب (تب تنظیمات): ورود با نام کاربری/رمز/کد 2FA، گزینهٔ «ورود از طریق اتر»، نمایش پلن و حجم مصرفی.
+- کد IL در همهٔ فهرست‌ها در فارسی «فلسطین اشغالی» نمایش داده می‌شود.

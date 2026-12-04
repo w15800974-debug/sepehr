@@ -139,7 +139,19 @@ fn handle(st: Arc<State>, stream: UnixStream) {
             Ok(Request::Status) => {
                 let mut g = st.active.lock().unwrap_or_else(|e| e.into_inner());
                 let alive = g.as_mut().map(|a| a.tun.alive()).unwrap_or(false);
-                Response::data(serde_json::json!({"tun": g.is_some(), "relay_alive": alive}))
+                let wg_age = g.as_ref().and_then(|a| {
+                    a.tun
+                        .is_wg()
+                        .then(|| tun::wg_handshake_age(&a.params.tun_name))
+                        .flatten()
+                });
+                let is_wg = g.as_ref().map(|a| a.tun.is_wg()).unwrap_or(false);
+                Response::data(serde_json::json!({
+                    "tun": g.is_some(),
+                    "relay_alive": alive,
+                    "wg": is_wg,
+                    "wg_handshake_age": wg_age,
+                }))
             }
             Ok(Request::Up(p)) => {
                 let mut g = st.active.lock().unwrap_or_else(|e| e.into_inner());
@@ -212,6 +224,25 @@ fn handle(st: Arc<State>, stream: UnixStream) {
                         }
                     }
                     Some(_) => Response::err("another client owns the TUN"),
+                    None => Response::err("the TUN is not up"),
+                }
+            }
+            Ok(Request::WgEndpoint { endpoint }) => {
+                let g = st.active.lock().unwrap_or_else(|e| e.into_inner());
+                match g.as_ref() {
+                    Some(a) if a.owner == conn && a.tun.is_wg() => {
+                        let peer = a.params.wg.as_ref().map(|w| w.peer_public_key.clone());
+                        match peer {
+                            Some(k) => {
+                                match tun::wg_set_endpoint(&a.params.tun_name, &k, &endpoint) {
+                                    Ok(()) => Response::ok(),
+                                    Err(e) => Response::err(format!("{e:#}")),
+                                }
+                            }
+                            None => Response::err("no WireGuard peer"),
+                        }
+                    }
+                    Some(_) => Response::err("not the owner of a Kernel WireGuard interface"),
                     None => Response::err("the TUN is not up"),
                 }
             }

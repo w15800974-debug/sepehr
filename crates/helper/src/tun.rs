@@ -847,7 +847,55 @@ fn teardown_system(name: &str, batch: Option<&str>, rp_all: Option<&str>) {
         .status();
 }
 
+/// `wg show <if> latest-handshakes` → seconds since the last handshake of the peer
+/// (`None` = never completed). Only the interface name is passed; no secret is involved.
+pub fn wg_handshake_age(name: &str) -> Option<u64> {
+    if !valid_ifname(name) {
+        return None;
+    }
+    let out = Command::new("wg")
+        .args(["show", name, "latest-handshakes"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    parse_latest_handshake(
+        &String::from_utf8_lossy(&out.stdout),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    )
+}
+
+/// `<pubkey>\t<unix time>` lines; `0` means no handshake yet.
+pub fn parse_latest_handshake(out: &str, now: u64) -> Option<u64> {
+    out.lines()
+        .filter_map(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .filter(|t| *t > 0)
+        .max()
+        .map(|t| now.saturating_sub(t))
+}
+
+/// Move the single peer of `name` to a new endpoint (`wg set <if> peer <key> endpoint <ip:port>`).
+pub fn wg_set_endpoint(name: &str, peer_pub: &str, endpoint: &str) -> Result<()> {
+    let ep: SocketAddr = endpoint
+        .parse()
+        .map_err(|_| anyhow!("invalid WireGuard endpoint"))?;
+    if !ep.is_ipv4() || ep.port() == 0 {
+        bail!("the WireGuard endpoint must be IPv4 with a port");
+    }
+    run(
+        "wg",
+        &["set", name, "peer", peer_pub, "endpoint", &ep.to_string()],
+    )
+    .map(|_| ())
+}
+
 impl Tun {
+    pub fn is_wg(&self) -> bool {
+        self.hev.is_none()
+    }
+
     pub fn pid(&self) -> u32 {
         self.hev.as_ref().map(|h| h.id()).unwrap_or(0)
     }
@@ -1155,6 +1203,74 @@ mod tests {
         assert!(!a.contains(&w.private_key));
         let none = wg_set_args(&p, &w, "/k", None);
         assert!(!none.join(" ").contains("preshared-key"));
+    }
+
+    #[test]
+    fn sepehrwg0_routing_built_from_the_real_session_parameters() {
+        use sepehr_core::windscribe::WgConfig;
+        let (private_key, peer_public_key) = sepehr_core::windscribe::generate_keypair().unwrap();
+        let cfg = WgConfig {
+            private_key,
+            preshared_key: String::new(),
+            peer_public_key,
+            address: "100.64.7.7/32".into(),
+            dns: "10.255.255.1".into(),
+            endpoint_ip: "185.9.9.9".parse().unwrap(),
+            port: 443,
+            allowed_ips: "0.0.0.0/0".into(),
+            host: "x".into(),
+        };
+        let st = sepehr_core::config::Settings {
+            kill_switch: true,
+            split_bypass_uids: vec![1000],
+            ..Default::default()
+        }
+        .sanitize();
+        for (via_aether, mtu, ep) in [
+            (false, 1420, "185.9.9.9:443"),
+            (true, 1280, "127.0.0.1:40000"),
+        ] {
+            let p = sepehr_core::wsmode::kernel_params(&st, &cfg, ep.parse().unwrap(), via_aether);
+            let (relay, dns) = validate(&p).expect("the session's own parameters must validate");
+            assert!(relay.ip().is_loopback());
+            assert_eq!(dns.to_string(), "10.255.255.1");
+            assert_eq!(p.mtu, mtu);
+            // table 7777 + fwmark loop guard + uid bypass
+            let batch = route_batch(&p, true);
+            assert!(batch.contains("rule add priority 120 lookup 7777"));
+            assert!(
+                batch.contains("fwmark 0xff lookup main"),
+                "the WG socket never loops"
+            );
+            assert!(batch.contains("uidrange 1000-1000"));
+            // Iran + LAN bypass in table ip sepehr_rt, IPv6/DNS guard + kill switch for sepehrwg0
+            let rt = nft_route(&p, None);
+            assert!(rt.contains("table ip sepehr_rt") && rt.contains("192.168.0.0/16"));
+            let main = nft_main(&p);
+            assert!(
+                main.contains("oifname != \"sepehrwg0\""),
+                "IPv6/DNS leak guard"
+            );
+            let ks = nft_killswitch(&p);
+            assert!(ks.contains("table inet sepehr_ks"));
+            assert!(
+                ks.contains("oifname \"sepehrwg0\" accept") && ks.contains("meta mark 0xff accept")
+            );
+            // the kernel carries QUIC: no chain-mode rejection
+            assert!(!main.contains("udp dport 443 reject"), "{main}");
+            let a = wg_set_args(&p, p.wg.as_ref().unwrap(), "/run/sepehr/k", None);
+            assert!(a.join(" ").contains(&format!("endpoint {ep}")));
+            assert!(a.join(" ").contains("fwmark 255"));
+        }
+    }
+
+    #[test]
+    fn handshake_age_is_parsed_from_wg_show() {
+        let out = "AAAA=\t0\nBBBB=\t1700000100\n";
+        assert_eq!(parse_latest_handshake(out, 1700000130), Some(30));
+        assert_eq!(parse_latest_handshake("AAAA=\t0\n", 1700000130), None);
+        assert_eq!(parse_latest_handshake("", 5), None);
+        assert_eq!(wg_handshake_age("bad name; rm"), None);
     }
 
     #[test]

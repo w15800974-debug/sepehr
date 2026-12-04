@@ -337,6 +337,51 @@ pub async fn connection_gate(addr: SocketAddr, timeout: Duration) -> Result<Gate
     Ok(info)
 }
 
+/// The same gate for a full-system tunnel (Kernel WireGuard): the request simply uses the
+/// system routing, which now points into the tunnel. No proxy is involved.
+pub async fn connection_gate_direct(timeout: Duration) -> Result<GateInfo> {
+    let c = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .build()?;
+    let t0 = Instant::now();
+    let r = c
+        .get("http://cp.cloudflare.com/generate_204")
+        .send()
+        .await?;
+    if !(r.status().as_u16() == 204 || r.status().is_success()) {
+        return Err(anyhow!("HTTP probe answered {}", r.status()));
+    }
+    let rtt_ms = t0.elapsed().as_millis() as u64;
+    let body = c
+        .get("https://www.cloudflare.com/cdn-cgi/trace")
+        .send()
+        .await?
+        .text()
+        .await?;
+    let mut info = parse_trace(&body);
+    info.rtt_ms = rtt_ms;
+    if info.ip.is_empty() {
+        return Err(anyhow!("HTTPS probe returned no trace"));
+    }
+    Ok(info)
+}
+
+/// Latency probe without a proxy: one TCP handshake through the system routing, in ms.
+pub async fn ping_direct() -> Option<f64> {
+    let t = Instant::now();
+    let s = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::net::TcpStream::connect("1.1.1.1:443"),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    drop(s);
+    Some(t.elapsed().as_secs_f64() * 1000.0)
+}
+
 pub fn parse_trace(body: &str) -> GateInfo {
     let mut g = GateInfo::default();
     for l in body.lines() {
