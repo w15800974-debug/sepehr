@@ -56,7 +56,7 @@ jobs:
           set -euo pipefail
           for iface in "" "--wg" "--ike"; do
             for flag in "" "--chain"; do
-              for name in route main main-replace killswitch block-udp; do
+              for name in route main main-replace killswitch block-udp dns-redirect; do
                 ./target/debug/sepehr-helper print-nft $iface $flag "$name" > "/tmp/$name.nft"
                 test -s "/tmp/$name.nft"
                 echo "== nft -c: $name ${iface:-sepehr0} ${flag:-(aether-only)}"

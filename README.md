@@ -39,16 +39,16 @@
 
 ```bash
 # Debian / Ubuntu (پیشنهادی؛ شامل Polkit برای TUN)
-sudo apt install ./sepehr_0.5.6_amd64.deb
+sudo apt install ./sepehr_0.5.7_amd64.deb
 
 # Fedora
-sudo dnf install ./sepehr-0.5.6-1.x86_64.rpm
+sudo dnf install ./sepehr-0.5.7-1.x86_64.rpm
 
 # tar.gz (با install.sh / uninstall.sh)
-tar xzf sepehr-0.5.6-linux-x86_64.tar.gz && cd sepehr-0.5.6-linux-x86_64 && sudo ./install.sh
+tar xzf sepehr-0.5.7-linux-x86_64.tar.gz && cd sepehr-0.5.7-linux-x86_64 && sudo ./install.sh
 
 # AppImage (فقط GUI؛ نیازمند libwebkit2gtk-4.1 روی سیستم)
-chmod +x Sepehr-0.5.6-x86_64.AppImage && ./Sepehr-0.5.6-x86_64.AppImage
+chmod +x Sepehr-0.5.7-x86_64.AppImage && ./Sepehr-0.5.7-x86_64.AppImage
 ```
 
 بسته‌ها `sepehr-helper.socket` را فعال می‌کنند و کاربر نصب‌کننده را به گروه `sepehr` اضافه می‌کنند (یک بار خارج و وارد شوید).
@@ -131,7 +131,7 @@ node apps/desktop/ui/check.js
 scripts/build-engines.sh       # aether (Rust)، psiphon-tunnel-core (Go)، hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.5.6
+scripts/package.sh v0.5.7
 ```
 
 ---
@@ -170,10 +170,10 @@ Aether + Windscribe you ──► Aether ──► Windscribe (WireGuard) ──
 Download from [Releases](../../releases) and verify with `SHA256SUMS.txt`.
 
 ```bash
-sudo apt install ./sepehr_0.5.6_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
-sudo dnf install ./sepehr-0.5.6-1.x86_64.rpm               # Fedora
-tar xzf sepehr-0.5.6-linux-x86_64.tar.gz && cd sepehr-0.5.6-linux-x86_64 && sudo ./install.sh
-chmod +x Sepehr-0.5.6-x86_64.AppImage && ./Sepehr-0.5.6-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
+sudo apt install ./sepehr_0.5.7_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
+sudo dnf install ./sepehr-0.5.7-1.x86_64.rpm               # Fedora
+tar xzf sepehr-0.5.7-linux-x86_64.tar.gz && cd sepehr-0.5.7-linux-x86_64 && sudo ./install.sh
+chmod +x Sepehr-0.5.7-x86_64.AppImage && ./Sepehr-0.5.7-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
 ```
 
 The packages enable `sepehr-helper.socket` and add the installing user to the group `sepehr` (log in again once).
@@ -241,7 +241,7 @@ node apps/desktop/ui/check.js
 scripts/build-engines.sh       # aether (Rust), psiphon-tunnel-core (Go), hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.5.6
+scripts/package.sh v0.5.7
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) and [CHANGELOG.md](CHANGELOG.md). Licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (published with each release);
@@ -257,6 +257,7 @@ sepehr windscribe signup                                  # create a hashed (ano
 sepehr up --ws-auto-switch off                            # default on: next account with data when one runs out
 ```
 
+- **v0.5.7 (smart routing in Kernel TUN):** Windscribe alone on `sepehrwg0` / `sepehrike0` keeps its data in the kernel, and its DNS now goes through a very light local resolver (`127.0.0.1:18185`, reached because the helper `redirect`s the virtual resolver `198.18.0.2:53` to it). Ads and `split_block_domains` get NXDOMAIN at once; the answers of Iranian / `split_direct_domains` names and every answer inside `iran_cidr` go into the kernel's `@dyn_bypass4` set before the application sees them; everything else is forwarded to Windscribe's resolver through the tunnel (no DNS leak). `iran_domains.txt` (~300 suffix rules) and `iran_cidr.txt` (~1760 blocks) were rebuilt, an Iranian site behind Cloudflare is found by name, and `bypass_tx` now also exists when only `split_direct_domains` is set.
 - **v0.5.6 (live updater, one-click IKEv2):** the in-app updater shows check → download → SHA-256 → install → ready with percent, MB and MB/s, and installs `.deb`/`.rpm` through `sepehr-helper` without asking for the password again (the helper re-validates the package name, version, path - no symlinks, no traversal - and the SHA-256 of its own root-owned copy against the official `SHA256SUMS.txt`; `pkexec` remains the automatic fallback). When strongSwan or its plugins are missing, Windscribe's protocol row offers **Install IKEv2 prerequisites** (apt / dnf / pacman, then strongSwan is restarted); the `.deb` now *Recommends* them.
 - **v0.5.5 (faster connect):** the winner of the Aether race is used directly instead of being restarted on 1819; the last working Windscribe WireGuard port is cached (`0600`) and tried first, an explicit IKEv2 choice skips the WireGuard config call, and Auto also probes the cached port and port 80; IKEv2 trust anchors are written once instead of on every connection; the log line names the real protocol; `ProtectKernelModules=yes` was removed from the helper unit; four flags shrank from ~370 KB to ~3 KB.
 - **v0.5.3 fix (IKEv2):** after a successful IKEv2 handshake the helper added the node's `ip rule` (priority 80) a second time and the kernel answered `RTNETLINK answers: File exists`, which closed the tunnel. The rule is now installed once (and still removed on teardown). The plugin check also requires `eap-identity` (Debian/Ubuntu: `sudo apt install libcharon-extra-plugins`, besides `libcharon-extauth-plugins`), and a failed `swanctl --initiate` keeps the end of its output, where the real cause is.
@@ -299,6 +300,7 @@ sepehr mode aether-windscribe                # live switch from Aether, Aether s
 
 ### فارسی — v0.5.0: IKEv2 و حالت خودکار، چند حساب، حساب هَش‌شده
 
+- **v0.5.7 (مسیریابی هوشمند در Kernel TUN):** حالت «ویندسکرایب تنها» روی `sepehrwg0` / `sepehrike0` همچنان داده را مستقیم از کرنل می‌برد، اما DNS آن از یک resolver محلی بسیار سبک می‌گذرد (`127.0.0.1:18185`؛ helper آدرس مجازی `198.18.0.2:53` را به آن `redirect` می‌کند). تبلیغات و `split_block_domains` فوراً NXDOMAIN می‌گیرند؛ IPهای برگشتی دامنه‌های ایرانی / `split_direct_domains` و هر پاسخی که داخل `iran_cidr` باشد پیش از رسیدن به برنامه در `@dyn_bypass4` ثبت می‌شود؛ بقیه از طریق خود تونل به resolver ویندسکرایب می‌روند (بدون نشت DNS). فایل‌های `iran_domains.txt` (حدود ۳۰۰ قاعده) و `iran_cidr.txt` (حدود ۱۷۶۰ بلوک) بازسازی شدند، سایت ایرانی پشت Cloudflare با نام شناخته می‌شود و `bypass_tx` حالا وقتی فقط `split_direct_domains` پر باشد هم ساخته می‌شود.
 - **v0.5.6 (آپدیتر زنده، IKEv2 یک‌کلیکی):** آپدیتر برنامه مراحل بررسی ← دانلود ← SHA-256 ← نصب ← آمادگی را با درصد، مگابایت و MB/s نشان می‌دهد و بسته‌های `.deb`/`.rpm` را از طریق `sepehr-helper` بدون پرسیدن دوبارهٔ رمز نصب می‌کند (هلپر خودش نام و نسخهٔ بسته، مسیر - بدون symlink و path traversal - و SHA-256 نسخهٔ root-owned را با `SHA256SUMS.txt` رسمی می‌سنجد؛ در نبود هلپر خودکار به `pkexec` برمی‌گردد). اگر strongSwan یا افزونه‌هایش ناقص باشد، ردیف پروتکل ویندسکرایب دکمهٔ **نصب پیش‌نیازهای IKEv2** را نشان می‌دهد (apt / dnf / pacman و سپس ری‌استارت strongSwan)؛ بستهٔ `.deb` این پیش‌نیازها را Recommends می‌کند.
 - **v0.5.5 (اتصال سریع‌تر):** برندهٔ مسابقهٔ اتر مستقیم استفاده می‌شود و دوباره روی ۱۸۱۹ راه نمی‌افتد؛ آخرین پورت WireGuard موفق ویندسکرایب (با دسترسی ۰۶۰۰) ذخیره و اول امتحان می‌شود، انتخاب صریح IKEv2 دیگر fetch_config وایرگارد را صدا نمی‌زند و حالت Auto پورت کش‌شده و پورت ۸۰ را هم می‌سنجد؛ گواهی‌های ریشهٔ IKEv2 فقط یک بار نوشته می‌شوند؛ متن لاگ نام پروتکل واقعی را می‌گوید؛ `ProtectKernelModules=yes` از سرویس helper حذف شد؛ حجم چهار پرچم از حدود ۳۷۰ کیلوبایت به حدود ۳ کیلوبایت رسید.
 - **رفع باگ v0.5.3 (IKEv2):** پس از برقراری موفق IKEv2، helper قانون `ip rule` سرور (اولویت ۸۰) را بار دوم اضافه می‌کرد و کرنل با `RTNETLINK answers: File exists` تونل را می‌بست. حالا این قانون فقط یک بار نصب می‌شود (و هنگام قطع همچنان حذف می‌شود). بررسی افزونه‌ها حالا `eap-identity` را هم می‌خواهد (Debian/Ubuntu: `sudo apt install libcharon-extra-plugins` علاوه بر `libcharon-extauth-plugins`) و اگر `swanctl --initiate` خطا بدهد، انتهای خروجی (علت واقعی) حفظ می‌شود.

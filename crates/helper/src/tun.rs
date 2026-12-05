@@ -35,6 +35,8 @@ const NFT_MAIN: &str = "sepehr";
 const NFT_KS: &str = "sepehr_ks";
 const NFT_UDP: &str = "sepehr_udp";
 const NFT_RT: &str = "sepehr_rt";
+/// v0.5.7: `redirect` of the virtual resolver to the session's DNS-only resolver (kernel tunnels).
+const NFT_DNS: &str = "sepehr_dns";
 const NM_DROPIN: &str = "/run/NetworkManager/conf.d/90-sepehr-dns.conf";
 const RP_ALL: &str = "/proc/sys/net/ipv4/conf/all/rp_filter";
 
@@ -197,6 +199,17 @@ pub fn validate(p: &UpParams) -> Result<(SocketAddr, Ipv4Addr)> {
             .parse()
             .map_err(|_| anyhow!("invalid virtual DNS"))?,
     };
+    if let Some(port) = p.dns_local {
+        if p.wg.is_none() && p.ike.is_none() {
+            bail!("the local DNS resolver is only for the kernel tunnels");
+        }
+        if port < 1024 {
+            bail!("invalid local DNS port");
+        }
+        if dns == sepehr_core::tunshim::VIRTUAL_DNS {
+            bail!("the tunnel's resolver cannot be the redirected virtual resolver");
+        }
+    }
     if !(p.bypass_cidrs.iter().chain(p.keep_direct.iter())).all(|c| valid_cidr(c)) {
         bail!("invalid CIDR in bypass list");
     }
@@ -345,6 +358,36 @@ pub fn nft_route(p: &UpParams, gid: Option<u32>) -> String {
     s
 }
 
+/// The resolver address the system is given. Normally the tunnel's own resolver; with the
+/// DNS-only resolver (v0.5.7) it is the virtual address [`nft_dns_redirect`] steers to loopback.
+pub fn system_dns(p: &UpParams, tunnel_dns: Ipv4Addr) -> Ipv4Addr {
+    if p.dns_local.is_some() {
+        sepehr_core::tunshim::VIRTUAL_DNS
+    } else {
+        tunnel_dns
+    }
+}
+
+/// Steer DNS aimed at the virtual resolver (UDP and TCP port 53) to the session's DNS-only
+/// resolver on loopback. `redirect` is the standard way to hand locally generated packets to a
+/// local daemon: the destination becomes 127.0.0.1:<port>, the reply is NAT-reversed
+/// automatically. Only the virtual address matches, so the resolver's own upstream queries (to the
+/// tunnel's real resolver, inside the tunnel) can never loop back into it.
+pub fn nft_dns_redirect(port: u16) -> String {
+    let virt = sepehr_core::tunshim::VIRTUAL_DNS;
+    format!(
+        "table ip {NFT_DNS} {{\n  chain out {{\n    type nat hook output priority -100; policy accept;\n    ip daddr {virt} udp dport 53 redirect to :{port}\n    ip daddr {virt} tcp dport 53 redirect to :{port}\n  }}\n}}\n"
+    )
+}
+
+/// Install the redirect when the parameters ask for the DNS-only resolver.
+fn apply_dns_redirect(p: &UpParams) -> Result<()> {
+    match p.dns_local {
+        Some(port) => nft_apply(&nft_dns_redirect(port)),
+        None => Ok(()),
+    }
+}
+
 /// DNS-aware bypass: add the addresses of an Iranian domain to the dynamic set.
 pub fn bypass_add(ips: &[String]) -> Result<()> {
     let list: Vec<Ipv4Addr> = ips
@@ -434,6 +477,7 @@ pub fn print_all_rulesets(chain: bool, wg: bool, ike: bool) -> Vec<(&'static str
         bypass_uids: vec![1000],
         hev_bin: None,
         keep_direct: vec![],
+        dns_local: (wg || ike).then_some(18185),
         wg: wg.then(|| WgParams {
             private_key: "A".repeat(43) + "=",
             preshared_key: String::new(),
@@ -459,6 +503,7 @@ pub fn print_all_rulesets(chain: bool, wg: bool, ike: bool) -> Vec<(&'static str
         ("main-replace", nft_main_replace(&p)),
         ("killswitch", nft_killswitch(&p)),
         ("block-udp", nft_block_udp(1000)),
+        ("dns-redirect", nft_dns_redirect(18185)),
     ]
 }
 
@@ -732,7 +777,8 @@ pub fn up(p: &UpParams) -> Result<Tun> {
         if p.kill_switch {
             nft_apply(&nft_killswitch(p))?;
         }
-        set_dns(&name, dns)
+        apply_dns_redirect(p)?;
+        set_dns(&name, system_dns(p, dns))
     })();
     match result {
         Ok(resolver) => {
@@ -1005,6 +1051,7 @@ fn teardown_system(name: &str, batch: Option<&str>, rp_all: Option<&str>) {
     nft_drop("inet", NFT_KS);
     nft_drop("inet", NFT_MAIN);
     nft_drop("ip", NFT_RT);
+    nft_drop("ip", NFT_DNS);
     rp_all_restore(rp_all);
     if let Some(b) = batch {
         let _ = ip_batch(b, true);
@@ -1207,6 +1254,7 @@ mod tests {
             keep_direct: vec![],
             wg: None,
             ike: None,
+            dns_local: None,
         }
     }
 
@@ -1228,7 +1276,7 @@ mod tests {
     fn every_ruleset_is_generated_for_ci() {
         for chain in [false, true] {
             let all = print_all_rulesets(chain, false, false);
-            assert_eq!(all.len(), 5);
+            assert_eq!(all.len(), 6);
             assert!(all.iter().all(|(_, r)| r.contains("table ")));
         }
     }
@@ -1954,5 +2002,68 @@ mod tests {
             assert!(!text.is_empty());
         }
         assert!(ike::is_ike_name("sepehrike0") && !ike::is_ike_name("sepehrwg0"));
+    }
+
+    #[test]
+    fn dns_redirect_matches_only_the_virtual_resolver_and_both_transports() {
+        let r = nft_dns_redirect(18185);
+        assert!(r.starts_with("table ip sepehr_dns"), "{r}");
+        assert!(r.contains("type nat hook output priority -100"), "{r}");
+        assert!(
+            r.contains("ip daddr 198.18.0.2 udp dport 53 redirect to :18185"),
+            "{r}"
+        );
+        assert!(
+            r.contains("ip daddr 198.18.0.2 tcp dport 53 redirect to :18185"),
+            "{r}"
+        );
+        // nothing else is touched: no wildcard redirect of every DNS packet (that would loop the
+        // resolver's own upstream queries into itself)
+        assert_eq!(r.matches("redirect").count(), 2, "{r}");
+        assert!(print_all_rulesets(false, true, false)
+            .iter()
+            .any(|(n, _)| *n == "dns-redirect"));
+    }
+
+    #[test]
+    fn the_system_resolver_is_the_virtual_one_only_with_the_local_dns() {
+        let dns: Ipv4Addr = "10.255.255.1".parse().unwrap();
+        let mut p = ws_params("10.255.255.1", &["192.168.0.0/16"]);
+        assert_eq!(
+            system_dns(&p, dns),
+            dns,
+            "unchanged without the local resolver"
+        );
+        p.dns_local = Some(18185);
+        assert_eq!(system_dns(&p, dns), sepehr_core::tunshim::VIRTUAL_DNS);
+        // the tunnel's real resolver stays routed into the tunnel (the resolver's upstream)
+        assert!(tunnel_internal(&p).iter().any(|c| c == "10.255.255.0/24"));
+        assert!(route_batch(&p, true).contains("to 10.255.255.0/24 lookup"));
+        // and it is still never marked for bypass
+        assert!(nft_route(&p, None).contains("ip daddr { 10.255.255.0/24 } accept"));
+    }
+
+    #[test]
+    fn local_dns_validation() {
+        let mut p = ws_params("10.255.255.1", &["192.168.0.0/16"]);
+        p.dns_local = Some(18185);
+        assert!(validate(&p).is_ok());
+        p.dns_local = Some(53);
+        assert!(
+            validate(&p).is_err(),
+            "privileged / system ports are refused"
+        );
+        // a loop: the tunnel resolver IS the redirected address
+        let mut p = ws_params("198.18.0.2", &["192.168.0.0/16"]);
+        p.dns_local = Some(18185);
+        assert!(validate(&p).is_err());
+        // only for kernel tunnels
+        let mut p = params();
+        p.dns_local = Some(18185);
+        assert!(validate(&p).is_err());
+        // IKEv2 too
+        let mut p = up_ike_params();
+        p.dns_local = Some(18185);
+        assert!(validate(&p).is_ok());
     }
 }

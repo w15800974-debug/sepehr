@@ -223,6 +223,52 @@ impl RouteIndex {
         Verdict::Proxy
     }
 
+    /// Smart detection on a DNS answer: which of the returned `ips` must be sent direct.
+    ///
+    /// * the queried name (or any CNAME target in the answer) is a direct name, i.e. in the
+    ///   Iranian domain list or in `split_direct_domains`: **every** returned address is direct. This is
+    ///   what catches an Iranian site behind a foreign CDN (Cloudflare, ...), whose address
+    ///   is not in `iran_cidr`;
+    /// * otherwise, with Iran bypass on, the addresses that fall inside `iran_cidr` are direct,
+    ///   so an Iranian-hosted site on any domain is recognised by where it lives;
+    /// * a blocked name never yields anything.
+    ///
+    /// Loopback / unspecified / multicast / broadcast addresses are never returned.
+    pub fn direct_ips(&self, host: &str, aliases: &[String], ips: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+        let usable: Vec<Ipv4Addr> = ips
+            .iter()
+            .copied()
+            .filter(|ip| {
+                !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast()
+            })
+            .collect();
+        if usable.is_empty() || self.judge_host(host) == Verdict::Block {
+            return vec![];
+        }
+        let direct_name = self.judge_host(host) == Verdict::Direct
+            || aliases
+                .iter()
+                .any(|a| self.judge_host(a) == Verdict::Direct);
+        if direct_name {
+            return usable;
+        }
+        if self.bypass_iran {
+            return usable
+                .into_iter()
+                .filter(|ip| self.iran_cidr.contains(*ip))
+                .collect();
+        }
+        vec![]
+    }
+
+    /// Is a CNAME target of the answer blocked (a tracker hiding behind a first-party name)?
+    pub fn blocked_alias(&self, aliases: &[String]) -> bool {
+        aliases.iter().any(|a| self.judge_host(a) == Verdict::Block)
+    }
+
     pub fn judge_ip(&self, ip: std::net::IpAddr) -> Verdict {
         if let std::net::IpAddr::V4(v4) = ip {
             if self.bypass_iran && self.iran_cidr.contains(v4) {
@@ -301,5 +347,135 @@ mod tests {
         assert!(edge.contains("10.0.0.1".parse().unwrap()));
         assert!(!edge.contains("10.255.255.255".parse().unwrap()));
         assert!(edge.contains("10.255.255.254".parse().unwrap()));
+    }
+
+    fn full_index() -> RouteIndex {
+        RouteIndex::load(true, true)
+    }
+
+    #[test]
+    fn iran_database_is_comprehensive_and_clean() {
+        // the built-in files, not the user's override
+        let d = DomainSet::parse(IRAN_DOMAINS);
+        let c = CidrSet::parse(IRAN_CIDR);
+        assert!(d.len() > 250, "{} domains", d.len());
+        assert!(c.len() > 1500, "{} ranges", c.len());
+        for host in [
+            "digikala.com",
+            "cdn.digikala.com",
+            "snapp.taxi",
+            "app.snapp.cab",
+            "tapsi.cab",
+            "divar.cloud",
+            "torob.com",
+            "sheypoor.com",
+            "zarinpal.com",
+            "mydigipay.com",
+            "asanpardakht.com",
+            "arvancloud.com",
+            "tehrantimes.com",
+            "tasnimnews.com",
+            "sharif.edu",
+            "eitaa.com",
+            "aparat.com",
+            "bmi.ir",
+            "www.sub.mellat.ir",
+            "khamenei.ir",
+            "x.ac.ir",
+            "tebyan.net",
+        ] {
+            assert!(d.matches(host), "{host} must be an Iranian domain");
+        }
+        for host in [
+            "google.com",
+            "github.com",
+            "example.org",
+            "wikipedia.org",
+            "notdigikala.com",
+            "digikala.com.evil.example",
+            "cloudflare.com",
+        ] {
+            assert!(!d.matches(host), "{host} must not be an Iranian domain");
+        }
+        // address ranges: Iranian blocks in, LAN / loopback / the virtual resolver / foreign out
+        for ip in ["2.144.0.1", "2.176.5.5", "5.22.0.1"] {
+            assert!(c.contains(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "10.1.1.1",
+            "192.168.1.1",
+            "127.0.0.1",
+            "198.18.0.2",
+            "100.64.0.1",
+            "224.0.0.1",
+            "1.1.1.1",
+            "8.8.8.8",
+            "104.16.1.1",
+            "140.82.112.3",
+        ] {
+            assert!(!c.contains(ip.parse().unwrap()), "{ip} must not be Iranian");
+        }
+        // the CIDR export for the kernel set is made of valid, non-overlapping blocks
+        let cidrs = c.to_cidrs();
+        assert!(cidrs.len() >= c.len());
+        assert_eq!(CidrSet::parse(&cidrs.join("\n")).to_cidrs(), cidrs);
+    }
+
+    #[test]
+    fn dns_answer_inside_iran_cidr_is_direct_even_for_an_unknown_domain() {
+        let r = full_index();
+        let host = "some-new-shop.example.com";
+        assert_eq!(r.judge_host(host), Verdict::Proxy, "not in the text list");
+        let iran: Ipv4Addr = "5.22.0.1".parse().unwrap();
+        let foreign: Ipv4Addr = "93.184.216.34".parse().unwrap();
+        assert_eq!(r.direct_ips(host, &[], &[iran, foreign]), vec![iran]);
+        assert!(r.direct_ips(host, &[], &[foreign]).is_empty());
+        // Iran bypass off: the address alone decides nothing
+        let off = RouteIndex::load(false, false);
+        assert!(off.direct_ips(host, &[], &[iran]).is_empty());
+    }
+
+    #[test]
+    fn iranian_site_behind_a_foreign_cdn_is_found_by_name() {
+        let r = full_index();
+        // Cloudflare addresses are not Iranian, but the name is
+        let cf: Vec<Ipv4Addr> = vec!["104.21.5.6".parse().unwrap(), "172.67.8.9".parse().unwrap()];
+        assert!(!r.iran_cidr.contains(cf[0]) && !r.iran_cidr.contains(cf[1]));
+        assert_eq!(r.direct_ips("www.digikala.com", &[], &cf), cf);
+        assert_eq!(r.direct_ips("torob.com", &[], &cf), cf);
+        // the same addresses for a foreign name stay in the tunnel
+        assert!(r.direct_ips("example.org", &[], &cf).is_empty());
+        // an alias (CNAME) to an Iranian name counts too
+        assert_eq!(
+            r.direct_ips("shop.example.org", &["edge.arvancloud.com".into()], &cf),
+            cf
+        );
+    }
+
+    #[test]
+    fn user_direct_domains_work_with_iran_bypass_off_and_blocked_names_win() {
+        let mut r = RouteIndex::load(false, true);
+        r.user_direct = DomainSet::parse("my-office.example.net\nads.tracker.test");
+        r.user_block = DomainSet::parse("blocked.example.net");
+        let ip: Ipv4Addr = "203.0.113.7".parse().unwrap();
+        assert_eq!(
+            r.direct_ips("vpn.my-office.example.net", &[], &[ip]),
+            vec![ip]
+        );
+        assert!(
+            r.direct_ips("digikala.com", &[], &[ip]).is_empty(),
+            "Iran bypass is off"
+        );
+        assert!(r.direct_ips("blocked.example.net", &[], &[ip]).is_empty());
+        assert!(r.blocked_alias(&["blocked.example.net".to_string()]));
+        assert!(!r.blocked_alias(&["fine.example.net".to_string()]));
+        // loopback / unspecified / multicast are never injected
+        let junk: Vec<Ipv4Addr> = ["127.0.0.1", "0.0.0.0", "224.0.0.9", "255.255.255.255"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert!(r
+            .direct_ips("vpn.my-office.example.net", &[], &junk)
+            .is_empty());
     }
 }

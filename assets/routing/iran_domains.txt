@@ -1,34 +1,298 @@
-# Iranian domains, used by "Bypass Iranian sites" (1.4.0).
-# Suffix rules: an entry covers the name and every name under it, so the single
-# line "ir" sends every .ir site (and every Iranian service under .ir) direct.
-# The rest are well-known Iranian services on non-.ir domains. Sites hosted
-# inside Iran on any domain are ALSO caught by iran_cidr.txt by address.
+# Iranian domains for "Bypass Iranian sites" (v0.5.7 rewrite).
+#
+# Suffix rules: an entry covers the name and every name under it, so the single line "ir"
+# sends every .ir site (every bank, ministry, university, .ac.ir, .gov.ir, .co.ir ...) direct.
+# The sections below are Iranian services that live on .com/.net/.org/.io/... and Iranian
+# platforms that sit behind a foreign CDN (Cloudflare etc.): their address is NOT in
+# iran_cidr.txt, so they are recognised by NAME and the addresses their DNS answer returns
+# are put into the kernel's @dyn_bypass4 set. Iranian-hosted sites on any other domain are
+# caught the other way round: a DNS answer inside iran_cidr.txt is direct on its own.
+# The last section is derived from the v2fly domain-list-community "category-ir" (MIT).
+# Lines are plain suffix rules; "#" starts a comment. User rules always win (split_*_domains).
+
+# --- Iran TLDs
 ir
 xn--mgba3a4f16a
-# shopping / marketplaces
+
+# --- Shopping, marketplaces, classifieds
 digikala.com
-digistyle.com
+digi-kala.com
 digikalamag.com
+digikalajet.com
+digikalabusiness.com
+digistyle.com
 torob.com
 basalam.com
 sheypoor.com
-emalls.ir
-# video / media
-aparat.com
-filimo.com
-telewebion.com
-namava.ir
-# news / sport
-varzesh3.com
+bamilo.com
+okala.com
+banimode.com
+mobile140.com
+delino.com
+shixon.com
+meghdadit.com
+divar.cloud
+divarcdn.com
+khodro45.com
+karnameh.com
+jobinja.com
+jobinjacdn.com
+fidibo.com
+taaghche.com
+gisoom.com
+podro.com
+dekapost.com
+tipaxco.com
+farsroid.com
+
+# --- Snapp / Tapsi group and ride, food, travel
+snapp.taxi
+snapp.cab
+snapp.doctor
+snapp.express
+snapp.ninja
+snapp.site
+snapp.supply
+snapp.tech
+snapp-box.com
+snappbox.com
+snappcloud.io
+snappfood.dev
+snapproom.com
+snapptrip.com
+cdnsnapptrip.com
+tapsi.cab
+tap30.services
+tap33.me
+flightio.com
+mrbilit.com
+safarmarket.com
+eligasht.com
+jabama.com
+otaghak.com
+jajiga.com
+eghamat24.com
+iranhotelonline.com
+iranair.com
+mahan.aero
+cinematicket.org
+iranconcert.com
+tiwall.com
+
+# --- Banks, payment gateways, fintech, insurance
+zarinpal.com
+zarinp.al
+nextpay.org
+asanpardakht.com
+asanpardakht.net
+behpardakht.com
+parsian-bank.com
+mydigipay.com
+vandar.io
+vandar.app
+agri-bank.com
+ansarbank.com
+blubank.com
+hibank24.com
+sdbhouse.com
+bimeh.com
+bimebazar.com
+azki.com
+bimito.com
+bimeonline.com
+bimehasia.com
+dana-insurance.com
+dayins.com
+mellatinsurance.com
+novininsurance.com
+sinainsurance.com
+
+# --- Stock market, brokers, crypto exchanges, markets
+tsetmc.com
+rahavard365.com
+sahamyab.com
+agah.com
+emofid.com
+mofidonline.com
+tgju.org
+signalpardazgroup.com
+abanbroker.com
+bahmanbroker.com
+bkisecurities.com
+bmibourse.com
+bt-broker.com
+danabroker.com
+etminansahm.com
+hafezbourse.com
+maskanbourse.com
+mellatbroker.com
+novinbourse.com
+oibroker.com
+omidsahm.com
+saderatbourse.com
+sahandbroker.com
+samanbourse.com
+sepahbourse.com
+talarebourse.com
+tadbirgar.com
+nobitex.net
+wallex.live
+exnovin.io
+ramzinex.com
+abantether.com
+tabdeal.org
+bit24.cash
+bitbarg.me
+exir.io
+ompfinex.com
+jibitex.com
+ok-ex.io
+arzex.io
+tetherland.com
+sarmayex.com
+farhad-exchange.com
+
+# --- News agencies, newspapers, sport
 tasnimnews.com
+mehrnews.com
+farsnews.com
+fararu.com
+asriran.com
+eghtesadnews.com
+donya-e-eqtesad.com
+tejaratnews.com
 khabarfoori.com
-ninisite.com
-digiato.com
-# messengers / social
+khabarvarzeshi.com
+ettelaat.com
+iran-newspaper.com
+resalat-news.com
+hawzahnews.com
+ebtekarnews.com
+abrarnews.com
+khorasannews.com
+iranpress.com
+rajanews.com
+shafaqna.com
+parstoday.com
+presstv.com
+tehrantimes.com
+financialtribune.com
+iraneconomist.com
+saat24.com
+7sobh.com
+sobhanehonline.com
+beytoote.com
+namnak.com
+seemorgh.com
+varzesh3.com
+footballi.net
+navad.tv
+
+# --- Video, audio, social, messengers, blogs
+aparat.com
+aparatkids.com
+aparatsport.com
+filimo.com
+filimo.school
+telewebion.com
+telewebion.net
+melotar.com
+melodify.app
+melodify.pw
 eitaa.com
 bale.ai
-# payments / banking gateways
-zarinpal.com
-# infrastructure
+gap.im
+gaplication.com
+igap.net
+virasty.com
+virgool.io
+niniban.com
+ninisite.com
+blogfa.com
+blogsky.com
+mihanblog.com
+parsiblog.com
+rozblog.com
+loxblog.com
+niniweblog.com
+picofile.com
+
+# --- Tech, software, downloads, forums
+digiato.com
+p30download.com
+p30world.com
+downloadha.com
+sarzamindownload.com
+yasdl.com
+softgozar.com
+zhaket.com
+tarafdari.com
+vigiato.net
+cafebazaar.org
+mahex.com
+irfarabi.com
+
+# --- Education, e-learning, exams
+sharif.edu
+srttu.edu
+maktabkhooneh.org
+faradars.org
+quera.org
+toplearn.com
+sanjesh.org
+skyroom.online
+newdars.com
+webinarplus.online
+iranlms.org
+daneshjooyar.com
+
+# --- Health
+doctoreto.com
+paziresh24.com
+darmankade.com
+
+# --- Maps
+neshan.org
+cedarmaps.com
+
+# --- Hosting, domains, ISPs, Iranian clouds and CDNs (Cloudflare-fronted sites are matched by name, not address)
 arvancloud.com
-arvancloud.ir
+arvanstorage.com
+arvanvod.com
+parspack.com
+iranserver.com
+mihanwebhost.com
+hostiran.net
+iranhost.com
+netafraz.com
+pardisco.co
+shatelland.com
+mobinnet.net
+respina.net
+parsonline.com
+parsonline.net
+afranet.com
+pishgaman.net
+datisnetwork.com
+abrha.net
+liara.run
+chabokan.net
+fandogh.cloud
+iranmobile.org
+ipnumberia.com
+mizbanfa.net
+
+# --- Community list (v2fly category-ir: banks, brokers, news, universities, shops on non-.ir names)
+agrieng.org
+arman-ati.com
+bourseiness.com
+janebi.com
+parsine.com
+pazhnetwork.com
+qodsna.com
+saipacorp.com
+sb24.com
+setare.com
+smshooshmand.com
+tebyan.net
+weswap.digital

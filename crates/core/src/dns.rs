@@ -7,7 +7,11 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const TYPE_A: u16 = 1;
+pub const TYPE_CNAME: u16 = 5;
 pub const TYPE_AAAA: u16 = 28;
+/// SVCB / HTTPS service bindings (they can carry address hints that skip the A lookup).
+pub const TYPE_SVCB: u16 = 64;
+pub const TYPE_HTTPS: u16 = 65;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Question {
@@ -77,6 +81,12 @@ pub fn nodata(query: &[u8]) -> Option<Vec<u8>> {
 /// NXDOMAIN (what blocked ad domains get).
 pub fn nxdomain(query: &[u8]) -> Option<Vec<u8>> {
     synth(query, 3)
+}
+
+/// SERVFAIL (the upstream resolver could not be reached): the client retries at once
+/// instead of waiting for its own timeout.
+pub fn servfail(query: &[u8]) -> Option<Vec<u8>> {
+    synth(query, 2)
 }
 
 /// One DNS-over-TCP exchange on an already connected stream.
@@ -172,6 +182,81 @@ fn skip_name(p: &[u8], mut i: usize) -> Option<usize> {
         }
         i += 1 + l;
     }
+}
+
+/// Read a (possibly compressed) domain name at `i`; returns it lower-cased with the offset
+/// just past its first encoding. Compression loops are cut after 16 jumps.
+fn read_name(p: &[u8], mut i: usize) -> Option<(String, usize)> {
+    let mut name = String::new();
+    let mut end: Option<usize> = None;
+    let mut jumps = 0;
+    loop {
+        let l = *p.get(i)? as usize;
+        if l == 0 {
+            return Some((name, end.unwrap_or(i + 1)));
+        }
+        if l & 0xC0 == 0xC0 {
+            let lo = *p.get(i + 1)? as usize;
+            if end.is_none() {
+                end = Some(i + 2);
+            }
+            jumps += 1;
+            if jumps > 16 {
+                return None;
+            }
+            i = ((l & 0x3F) << 8) | lo;
+            continue;
+        }
+        if l & 0xC0 != 0 || i + 1 + l > p.len() || name.len() > 253 {
+            return None;
+        }
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(&String::from_utf8_lossy(&p[i + 1..i + 1 + l]).to_ascii_lowercase());
+        i += 1 + l;
+    }
+}
+
+/// The CNAME targets in the answer section (the alias chain of the queried name), so a site
+/// that hides behind `shop.example.com -> shop.arvancdn.ir` is still recognised.
+pub fn answer_cnames(p: &[u8]) -> Vec<String> {
+    let mut out = vec![];
+    if p.len() < 12 {
+        return out;
+    }
+    let qd = u16::from_be_bytes([p[4], p[5]]) as usize;
+    let an = u16::from_be_bytes([p[6], p[7]]) as usize;
+    let mut i = 12;
+    for _ in 0..qd.min(8) {
+        let Some(n) = skip_name(p, i) else {
+            return out;
+        };
+        i = n + 4;
+    }
+    for _ in 0..an.min(64) {
+        let Some(n) = skip_name(p, i) else {
+            return out;
+        };
+        if n + 10 > p.len() {
+            return out;
+        }
+        let t = u16::from_be_bytes([p[n], p[n + 1]]);
+        let rdlen = u16::from_be_bytes([p[n + 8], p[n + 9]]) as usize;
+        let rd = n + 10;
+        if rd + rdlen > p.len() {
+            return out;
+        }
+        if t == TYPE_CNAME {
+            if let Some((name, _)) = read_name(p, rd) {
+                if !name.is_empty() {
+                    out.push(name);
+                }
+            }
+        }
+        i = rd + rdlen;
+    }
+    out
 }
 
 /// The IPv4 addresses in the answer section of a DNS response.
@@ -273,6 +358,35 @@ mod tests {
         c.put("x.y", TYPE_A, &ans);
         let hit = c.get("x.y", TYPE_A, [0xAB, 0xCD]).unwrap();
         assert_eq!(&hit[0..2], &[0xAB, 0xCD]);
+    }
+
+    #[test]
+    fn servfail_rcode_and_cname_extraction() {
+        let q = build_query(3, "x.example", TYPE_A);
+        assert_eq!(servfail(&q).unwrap()[3] & 0x0F, 2);
+        // x.example CNAME cdn.shop.ir (the target is compressed against the question), then an A
+        let mut r = build_query(4, "x.example", TYPE_A);
+        r[2] = 0x81;
+        r[3] = 0x80;
+        r[7] = 2;
+        let target = [
+            3u8, b'c', b'd', b'n', 4, b's', b'h', b'o', b'p', 2, b'i', b'r', 0,
+        ];
+        r.extend_from_slice(&[0xC0, 0x0C, 0, 5, 0, 1, 0, 0, 0, 60, 0, target.len() as u8]);
+        r.extend_from_slice(&target);
+        r.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 5, 6, 7, 8]);
+        assert_eq!(answer_cnames(&r), vec!["cdn.shop.ir".to_string()]);
+        assert_eq!(answer_ipv4s(&r), vec![Ipv4Addr::new(5, 6, 7, 8)]);
+        assert!(
+            answer_cnames(&r[..30]).is_empty(),
+            "truncated input is safe"
+        );
+        // a compression pointer that points at itself must not loop
+        let mut evil = r.clone();
+        let at = evil.len() - 16 - target.len();
+        evil[at] = 0xC0;
+        evil[at + 1] = at as u8;
+        let _ = answer_cnames(&evil);
     }
 
     #[test]

@@ -209,3 +209,29 @@ GUI/CLI ── run_update ──► check ─► download (ProgressTracker, upda
   in the helper (through `systemd-run`) and in the `pkexec sh -c` fallback. `ikesetup::readiness()` reads the plugin files from
   disk because charon's VICI socket is root-only.
 
+
+## Smart DNS routing on the kernel tunnels (v0.5.7)
+
+```text
+app ──DNS udp/tcp──► 198.18.0.2:53 ─(sepehr_dns: nat output, redirect)─► 127.0.0.1:18185  localdns::LocalResolver
+app ──data─────────► kernel ─► sepehrwg0 / sepehrike0                         │ NXDOMAIN: ads, split_block, CNAME-cloaked trackers
+                                                                              │ NODATA: AAAA, HTTPS/SVCB of direct names
+                                                                              │ else UDP(+TCP on TC) to 10.255.255.x *inside the tunnel*
+                                                                              ▼
+                                      RouteIndex::direct_ips ─► bypass_tx ─► helper BypassAdd ─► nft @dyn_bypass4 (ack before the reply)
+```
+
+* Only Windscribe alone (`no_bridge`, i.e. `kernel && !use_aether`) uses it. `wsmode::local_dns_port(settings, tunnel_dns, via_aether)`
+  decides, both for the helper parameters (`UpParams.dns_local`) and for `session::finish_establish`, so they cannot disagree.
+  Hev modes keep the shim (`tunshim`), which now uses the same `direct_ips` rule.
+* The helper (`tun::nft_dns_redirect`, table `ip sepehr_dns`, dropped by `teardown_system`) matches **only** `198.18.0.2`, port 53,
+  UDP and TCP. The resolver talks to the tunnel's real resolver (never `198.18.0.2`: `validate` and `local_dns_port` refuse it), whose
+  range stays routed into the tunnel (`tunnel_internal`) and out of every bypass set, and the existing DNS guard rejects any other port-53
+  traffic leaving a non-tunnel interface: no loop, no leak for a non-direct name.
+* `RouteIndex::direct_ips(host, cnames, ips)`: a direct *name* (Iranian list or `split_direct_domains`, also through a CNAME) donates all
+  its addresses (Iranian site behind Cloudflare); any other name donates only the addresses inside `iran_cidr` (Iranian-hosted site on a
+  foreign-looking domain). Blocked names never donate.
+* `session::bypass_tx_wanted`: the dynamic set exists when `bypass_iran` **or** `split_direct_domains` is non-empty.
+* `assets/routing/iran_domains.txt` / `iran_cidr.txt` were rebuilt (see the file headers for the sources); `routes.rs` tests pin what they must contain.
+* Not covered: Aether + Windscribe on Kernel WireGuard still hands the system resolver to Windscribe (the hot switch Aether -> Aether + Windscribe
+  would also need to start/stop the resolver live).

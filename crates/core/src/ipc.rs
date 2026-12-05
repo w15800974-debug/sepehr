@@ -38,6 +38,12 @@ pub struct UpParams {
     /// Windscribe IKEv2 (strongSwan + an XFRM interface) instead of WireGuard / hev (v0.5.0).
     #[serde(default)]
     pub ike: Option<IkeParams>,
+    /// v0.5.7: loopback port of the session's DNS-only resolver ([`crate::localdns`]). Kernel
+    /// tunnels only: the helper points the system at the virtual resolver `198.18.0.2` and
+    /// `redirect`s its port 53 to this port, so DNS names can be filtered and direct names can
+    /// feed `@dyn_bypass4` while the data path stays in the kernel.
+    #[serde(default)]
+    pub dns_local: Option<u16>,
 }
 
 /// IKEv2 (EAP-MSCHAPv2) parameters for `sepehrike0`. The password travels over the local

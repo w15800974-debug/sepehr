@@ -19,6 +19,7 @@ pub mod engine;
 pub mod ikesetup;
 pub mod ipc;
 pub mod lan;
+pub mod localdns;
 pub mod log;
 pub mod memory;
 pub mod netwatch;
@@ -71,6 +72,9 @@ pub const STAGE1_PORT: u16 = 1819;
 pub const BRIDGE_PORT: u16 = 18180;
 /// Local SOCKS5 endpoint hev-socks5-tunnel talks to in TUN mode.
 pub const SHIM_PORT: u16 = 18181;
+/// Loopback port of the DNS-only resolver of the kernel tunnels (`sepehrwg0` / `sepehrike0`).
+/// The helper redirects the virtual resolver `198.18.0.2:53` to it (v0.5.7).
+pub const LOCAL_DNS_PORT: u16 = 18185;
 /// Name of the TUN interface.
 pub const TUN_NAME: &str = "sepehr0";
 /// MTU of the TUN interface.

@@ -12,6 +12,7 @@ use crate::bridge::{self, BridgeConfig, BridgeHandle, Stats};
 use crate::config::{Mode, Routing, Settings};
 use crate::engine::{self, Engine, EngineSpec, Failure};
 use crate::ipc::{self, Request};
+use crate::localdns::{self, LocalResolver};
 use crate::memory::{self, Memory};
 use crate::plan::{self, Context, Dpi, Knowledge, Quality, Tactic};
 use crate::psiphon::{self, Psiphon, PsiphonSpec};
@@ -21,8 +22,8 @@ use crate::uplink::{self, Uplink};
 use crate::wgudp::{Relay, Upstream};
 use crate::wsmode::{self, WsLive};
 use crate::{
-    log, netwatch, paths, probe_period, procguard, regions, sysproxy, FWMARK, SHIM_PORT,
-    STAGE1_PORT, TUN_MTU, TUN_NAME,
+    log, netwatch, paths, probe_period, procguard, regions, sysproxy, FWMARK, LOCAL_DNS_PORT,
+    SHIM_PORT, STAGE1_PORT, TUN_MTU, TUN_NAME,
 };
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
@@ -1195,9 +1196,19 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
     // build the rest; on any failure tear down what exists
     let kernel = ws.as_ref().map(|w| w.kernel).unwrap_or(false);
     let ws_userspace = use_ws && !kernel;
+    // the helper redirects the virtual resolver to our DNS-only resolver exactly when
+    // `wsmode::local_dns_port` says so (the same call builds its parameters)
+    let local_dns = match &ws {
+        Some(w) if w.kernel => {
+            let dns = wsmode::dns_for(settings, &w.cfg.dns);
+            wsmode::local_dns_port(settings, &dns, use_aether).and_then(|_| dns.parse().ok())
+        }
+        _ => None,
+    };
     let plan = Plan {
         kernel,
         use_aether,
+        local_dns,
         // Windscribe alone has no marked process: the userspace engine's UDP socket to the
         // node must never be routed into the TUN
         keep_direct: match (&ws, use_aether) {
@@ -1250,6 +1261,9 @@ struct Plan {
     kernel: bool,
     use_aether: bool,
     keep_direct: Vec<String>,
+    /// Windscribe alone on a kernel tunnel: the DNS-only resolver must run, and this is the
+    /// resolver inside the tunnel it forwards to (v0.5.7).
+    local_dns: Option<Ipv4Addr>,
 }
 
 type Built = (
@@ -1340,13 +1354,7 @@ async fn finish_establish(
         // v0.1.0 skipped it for Aether-only, so DNS went to an unreachable
         // address and the whole system lost name resolution.
         let upstream = shim_udp_upstream(chain, egress_addr);
-        let bypass_tx = if settings.bypass_iran {
-            let (btx, brx) = tokio::sync::mpsc::unbounded_channel::<BypassMsg>();
-            tokio::spawn(bypass_pump(brx));
-            Some(btx)
-        } else {
-            None
-        };
+        let bypass_tx = make_bypass_tx(settings);
         let resolvers: Vec<SocketAddr> = settings
             .dns_servers
             .iter()
@@ -1377,8 +1385,33 @@ async fn finish_establish(
         shim = Some(s);
     }
 
-    // adaptive uplink controller
     let (stop_uplink, srx) = watch::channel(false);
+
+    // v0.5.7: Windscribe alone on the kernel tunnel keeps its data path in the kernel, but its DNS
+    // goes through a very light local resolver (ads / blocked names, dynamic direct set)
+    if let (true, Some(upstream)) = (no_bridge, plan.local_dns) {
+        procguard::reclaim_port(LOCAL_DNS_PORT, &["sepehr", "sepehr-desktop"]);
+        let resolver = LocalResolver::new(
+            routes.clone(),
+            SocketAddr::from((upstream, 53)),
+            make_bypass_tx(settings),
+        );
+        localdns::serve(
+            resolver,
+            SocketAddr::from(([127, 0, 0, 1], LOCAL_DNS_PORT)),
+            srx.clone(),
+        )
+        .await
+        .map_err(|e| {
+            anyhow!("cannot open the local DNS resolver on 127.0.0.1:{LOCAL_DNS_PORT}: {e}")
+        })?;
+        log::info(
+            TAG,
+            &format!("kernel tunnel: DNS-only resolver on 127.0.0.1:{LOCAL_DNS_PORT} -> {upstream} (data stays in the kernel)"),
+        );
+    }
+
+    // adaptive uplink controller
     if !no_bridge {
         let eg = egress.clone();
         let up = uplink_h.clone();
@@ -1465,6 +1498,7 @@ async fn finish_establish(
             keep_direct: plan.keep_direct.clone(),
             wg: None,
             ike: None,
+            dns_local: None,
         };
         if !kernel {
             let h = helper
@@ -1532,6 +1566,24 @@ pub fn shim_udp_upstream(chain: bool, stage1: SocketAddr) -> Option<SocketAddr> 
 }
 
 // ------------------------------------------------- DNS-aware bypass pump --
+
+/// Does this session need the dynamic direct set (`@dyn_bypass4`)? The Iranian bypass needs it
+/// for Iranian names behind a CDN, and so does a user's own `split_direct_domains` list **even
+/// when the Iranian bypass is off** (v0.5.7: it used to depend on `bypass_iran` alone).
+pub fn bypass_tx_wanted(settings: &Settings) -> bool {
+    settings.bypass_iran || !settings.split_direct_domains.is_empty()
+}
+
+/// The channel (and its pump task) that injects direct addresses into the kernel set, or `None`
+/// when nothing in the settings can produce a direct address.
+pub fn make_bypass_tx(settings: &Settings) -> Option<mpsc::UnboundedSender<BypassMsg>> {
+    if !bypass_tx_wanted(settings) {
+        return None;
+    }
+    let (btx, brx) = mpsc::unbounded_channel::<BypassMsg>();
+    tokio::spawn(bypass_pump(brx));
+    Some(btx)
+}
 
 /// Forwards the addresses of Iranian domains (seen by the shim) to the helper's
 /// nftables set. Uses its own helper connection; addresses are re-sent only
@@ -2209,5 +2261,30 @@ mod tests {
             restart: true,
         };
         assert!(hard.restart);
+    }
+
+    fn settings(iran: bool, direct: &[&str]) -> Settings {
+        Settings {
+            bypass_iran: iran,
+            split_direct_domains: direct.iter().map(|d| d.to_string()).collect(),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn bypass_tx_is_wanted_by_iran_bypass_or_by_own_direct_domains() {
+        assert!(bypass_tx_wanted(&settings(true, &[])));
+        assert!(bypass_tx_wanted(&settings(true, &["a.example.net"])));
+        // v0.5.7: Iran bypass OFF but the user's own direct domains present -> still on
+        assert!(bypass_tx_wanted(&settings(false, &["office.example.net"])));
+        // nothing to send direct -> no channel
+        assert!(!bypass_tx_wanted(&settings(false, &[])));
+    }
+
+    #[tokio::test]
+    async fn bypass_channel_exists_exactly_when_wanted() {
+        assert!(make_bypass_tx(&settings(true, &[])).is_some());
+        assert!(make_bypass_tx(&settings(false, &["office.example.net"])).is_some());
+        assert!(make_bypass_tx(&settings(false, &[])).is_none());
     }
 }

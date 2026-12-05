@@ -216,6 +216,25 @@ pub fn bypass_list(settings: &Settings) -> Vec<String> {
     bypass
 }
 
+/// Does this session need the DNS-only resolver on a kernel tunnel? Whenever a rule can act on a
+/// DNS *name*: Iranian bypass, ad blocking, or the user's own direct / block domains.
+pub fn local_dns_wanted(settings: &Settings) -> bool {
+    settings.bypass_iran
+        || settings.block_ads
+        || !settings.split_direct_domains.is_empty()
+        || !settings.split_block_domains.is_empty()
+}
+
+/// The loopback port of the DNS-only resolver for a kernel tunnel without a bridge (Windscribe
+/// alone, `via_aether == false`), or `None` when it is not needed or cannot work: the tunnel's own
+/// resolver must differ from the virtual address the helper redirects (that would be a loop).
+/// `session` and the helper parameters both call this, so they always agree.
+pub fn local_dns_port(settings: &Settings, tunnel_dns: &str, via_aether: bool) -> Option<u16> {
+    let dns: Ipv4Addr = tunnel_dns.parse().ok()?;
+    (!via_aether && local_dns_wanted(settings) && dns != crate::tunshim::VIRTUAL_DNS)
+        .then_some(crate::LOCAL_DNS_PORT)
+}
+
 /// Parameters for the helper's Kernel WireGuard backend. `endpoint` is the node itself
 /// (direct) or the local relay (through Aether).
 pub fn kernel_params(
@@ -236,6 +255,7 @@ pub fn kernel_params(
         bypass_uids: settings.split_bypass_uids.clone(),
         hev_bin: None,
         keep_direct: vec![],
+        dns_local: local_dns_port(settings, &dns_for(settings, &cfg.dns), via_aether),
         wg: Some(WgParams {
             private_key: cfg.private_key.clone(),
             preshared_key: cfg.preshared_key.clone(),
@@ -263,6 +283,7 @@ pub fn ike_params(settings: &Settings, cfg: &IkeConfig) -> UpParams {
         bypass_uids: settings.split_bypass_uids.clone(),
         hev_bin: None,
         keep_direct: vec![],
+        dns_local: local_dns_port(settings, &dns_for(settings, &cfg.dns), false),
         wg: None,
         ike: Some(ipc::IkeParams {
             server: cfg.server.to_string(),
@@ -1123,5 +1144,98 @@ mod tests {
         std::fs::write(st.join("tx_bytes"), "20\n").unwrap();
         assert_eq!(iface_bytes_of(&dir, IKE_IFACE), Some((10, 20)));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn local_dns_resolver_only_where_there_is_no_bridge_and_a_name_rule_exists() {
+        let all = Settings::default();
+        let off = Settings {
+            bypass_iran: false,
+            block_ads: false,
+            split_direct_domains: vec![],
+            split_block_domains: vec![],
+            ..Settings::default()
+        };
+        let port = crate::LOCAL_DNS_PORT;
+        // Windscribe alone (no Aether): wanted with any name rule
+        assert_eq!(
+            local_dns_port(
+                &Settings {
+                    bypass_iran: true,
+                    ..off.clone()
+                },
+                "10.255.255.1",
+                false
+            ),
+            Some(port)
+        );
+        assert_eq!(
+            local_dns_port(
+                &Settings {
+                    block_ads: true,
+                    ..off.clone()
+                },
+                "10.255.255.1",
+                false
+            ),
+            Some(port)
+        );
+        assert_eq!(
+            local_dns_port(
+                &Settings {
+                    split_direct_domains: vec!["a.example.net".into()],
+                    ..off.clone()
+                },
+                "10.255.255.1",
+                false
+            ),
+            Some(port)
+        );
+        assert_eq!(
+            local_dns_port(
+                &Settings {
+                    split_block_domains: vec!["a.example.net".into()],
+                    ..off.clone()
+                },
+                "10.255.255.1",
+                false
+            ),
+            Some(port)
+        );
+        // no name rule at all: the system keeps the tunnel's resolver
+        assert_eq!(local_dns_port(&off, "10.255.255.1", false), None);
+        // through Aether the bridge/shim path owns DNS handling
+        assert_eq!(local_dns_port(&all, "10.255.255.1", true), None);
+        // a resolver equal to the virtual address would loop; garbage is refused
+        assert_eq!(local_dns_port(&all, "198.18.0.2", false), None);
+        assert_eq!(local_dns_port(&all, "not-an-ip", false), None);
+    }
+
+    #[test]
+    fn kernel_and_ike_parameters_carry_the_local_dns_port() {
+        let s = Settings::default();
+        let c = WgConfig {
+            private_key: "k".into(),
+            preshared_key: String::new(),
+            peer_public_key: "p".into(),
+            address: "100.64.0.2/32".into(),
+            dns: "10.255.255.1".into(),
+            endpoint_ip: "185.1.2.3".parse().unwrap(),
+            port: 443,
+            allowed_ips: "0.0.0.0/0".into(),
+            host: "h".into(),
+        };
+        let direct = kernel_params(&s, &c, c.endpoint(), false);
+        assert_eq!(direct.dns_local, Some(crate::LOCAL_DNS_PORT));
+        let relay: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        assert_eq!(kernel_params(&s, &c, relay, true).dns_local, None);
+        let ike = IkeConfig {
+            server: "185.1.2.3".parse().unwrap(),
+            remote_id: "us.example.com".into(),
+            username: "u".into(),
+            password: "p".into(),
+            dns: "10.255.255.2".into(),
+        };
+        assert_eq!(ike_params(&s, &ike).dns_local, Some(crate::LOCAL_DNS_PORT));
     }
 }

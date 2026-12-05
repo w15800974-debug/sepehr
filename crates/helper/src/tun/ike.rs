@@ -697,7 +697,8 @@ pub fn up_ike(p: &UpParams, k: &IkeParams, rp_all: Option<String>, dns: Ipv4Addr
         if p.kill_switch {
             nft_apply(&nft_killswitch(p))?;
         }
-        set_dns(&name, dns)
+        apply_dns_redirect(p)?;
+        set_dns(&name, system_dns(p, dns))
     })();
     match result {
         Ok(resolver) => {

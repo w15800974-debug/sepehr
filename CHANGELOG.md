@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.5.7 — smart routing and Iranian bypass in Kernel TUN (DNS-only resolver, comprehensive Iran database)
+
+### Fixed/Added — DNS-only resolver for `sepehrwg0` and `sepehrike0` (`crates/core/src/localdns.rs`, `crates/helper/src/tun.rs`)
+With **Windscribe alone + TUN** (WireGuard or IKEv2, no bridge) the system resolver used to talk straight to Windscribe's server, so
+`block_ads`, `split_block_domains`, `split_direct_domains` and the Iranian bypass of *names* did nothing in Kernel TUN. Now:
+* the data path is unchanged: application -> kernel -> `sepehrwg0` / `sepehrike0`, no userspace proxy;
+* DNS goes through a very light resolver on `127.0.0.1:18185` (UDP + TCP). The helper gives the system the virtual resolver `198.18.0.2` and a
+  new nft table `ip sepehr_dns` (`nat output`, `redirect`) steers **only** that address, port 53, to the resolver;
+* ads and `split_block_domains` (and trackers hiding behind a blocked CNAME) are answered **NXDOMAIN** immediately; AAAA and the HTTPS/SVCB
+  records of direct names get NODATA (no IPv6 in the tunnel, and address hints would skip the injected A answer);
+* every other query is forwarded to the tunnel's own resolver **through the tunnel** (UDP, TCP when truncated, SERVFAIL when it is unreachable),
+  so a non-direct name never leaves outside the tunnel and the existing DNS guard stays in force. A resolver equal to `198.18.0.2` is refused
+  (loop); the redirect never matches the resolver's own upstream traffic;
+* the addresses of direct names are put into `@dyn_bypass4` **before** the reply reaches the application (acknowledged through the pump).
+New `UpParams.dns_local` (serde default, old clients keep working), `wsmode::local_dns_port`, CI ruleset `dns-redirect` (`nft -c`).
+
+### Added — smart detection on DNS answers (`routes.rs`, `tunshim.rs`)
+`RouteIndex::direct_ips(name, cnames, ips)`: (1) a name in the Iranian list or `split_direct_domains` - or whose CNAME chain reaches one - sends
+**all** its addresses direct, which is how an Iranian site behind Cloudflare/another foreign CDN is found; (2) any other name whose returned
+address lies inside `iran_cidr` is direct on its own (Iranian-hosted site on any domain). The hev shim uses the same rule. New
+`dns::answer_cnames` / `dns::servfail`.
+
+### Changed — Iran database (`assets/routing/`)
+* `iran_domains.txt`: ~23 -> ~300 suffix rules (`.ir` and the IDN `.ایران` by TLD, plus Iranian services on .com/.net/.org/.io: Digikala, Snapp,
+  Tapsi, Divar, Torob, Sheypoor, payment gateways, banks, brokers and exchanges, insurance, news agencies, universities, messengers,
+  Arvan and other Iranian clouds/ISPs...), merged with the v2fly `category-ir` list (MIT).
+* `iran_cidr.txt`: 1335 -> 1762 collapsed IPv4 blocks (ipverse RIR delegations + ipdeny + the old seed); private, CGNAT, `198.18/15` and multicast
+  ranges are excluded on purpose.
+
+### Fixed — `bypass_tx` condition (`session.rs`)
+The dynamic injection channel was created only when `bypass_iran` was on. It now exists whenever `bypass_iran` **or** `split_direct_domains` is
+non-empty (`bypass_tx_wanted` / `make_bypass_tx`), so a user who turned the Iranian bypass off but listed their own direct domains gets them direct.
+
+### Known limit
+Aether + Windscribe on Kernel WireGuard still lets the system resolver talk to Windscribe directly (the data path has no shim there).
+
 ## 0.5.6 — 2026-12-13 (live updater with no second password prompt, one-click IKEv2 prerequisites)
 
 ### Added — live update progress (`crates/core/src/updater.rs`, `apps/desktop`)

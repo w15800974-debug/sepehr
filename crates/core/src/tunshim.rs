@@ -36,6 +36,18 @@ pub const VIRTUAL_DNS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
 /// set has them (so the app's first packet already takes the direct route).
 pub type BypassMsg = (Vec<Ipv4Addr>, oneshot::Sender<()>);
 
+/// Hand addresses to the pump that feeds the kernel's `@dyn_bypass4` set and wait (at most
+/// 400 ms) until they are in, so the application's first packet already goes direct.
+pub async fn inject_direct(tx: &UnboundedSender<BypassMsg>, ips: Vec<Ipv4Addr>) {
+    if ips.is_empty() {
+        return;
+    }
+    let (ack_tx, ack_rx) = oneshot::channel();
+    if tx.send((ips, ack_tx)).is_ok() {
+        let _ = tokio::time::timeout(Duration::from_millis(400), ack_rx).await;
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ShimStats {
     pub dns_answered: AtomicU64,
@@ -120,22 +132,20 @@ impl Shim {
         *self.udp_upstream.write().unwrap_or_else(|e| e.into_inner()) = up;
     }
 
-    /// DNS-aware bypass: remember where a "direct" domain lives.
+    /// DNS-aware bypass: remember where a "direct" domain lives. Smart detection
+    /// ([`RouteIndex::direct_ips`]): a direct *name* (also behind a CDN or a CNAME) donates all its
+    /// addresses, any other name only the addresses that fall inside the Iranian ranges.
     async fn note_direct(&self, name: &str, qtype: u16, answer: &[u8]) {
         let Some(tx) = &self.bypass_tx else { return };
-        if qtype != dns::TYPE_A || self.routes.judge_host(name) != Verdict::Direct {
+        if qtype != dns::TYPE_A {
             return;
         }
-        let ips: Vec<Ipv4Addr> = dns::answer_ipv4s(answer)
-            .into_iter()
-            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
-            .collect();
-        if !ips.is_empty() {
-            let (ack_tx, ack_rx) = oneshot::channel();
-            if tx.send((ips, ack_tx)).is_ok() {
-                let _ = tokio::time::timeout(Duration::from_millis(400), ack_rx).await;
-            }
-        }
+        let ips = self.routes.direct_ips(
+            name,
+            &dns::answer_cnames(answer),
+            &dns::answer_ipv4s(answer),
+        );
+        inject_direct(tx, ips).await;
     }
 
     fn egress_addr(&self) -> SocketAddr {
