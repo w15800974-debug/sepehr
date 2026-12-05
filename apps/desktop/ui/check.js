@@ -81,10 +81,11 @@ if (!/ike\.can_install/.test(js) || !/ike\.manager/.test(js)) fail("the IKEv2 bo
 
 
 // v0.6.0: AI Mode, the three lanes and the honest Windscribe protocol in the live status line
-for (const id of ["ai-card", "ai-home", "ai-state", "ai-note", "ai-note-t", "ai-go-ws", "ai-go-psi", "lane-stats", "smart-card", "smart-toggles", "smart-note", "lanes-box"]) if (!ids.has(id)) fail("index.html lacks #" + id);
-for (const k of ["ai_title", "ai_desc", "ai_state_on", "smart_single", "smart_title", "smart_hint", "cat_ai", "cat_iran", "cat_daily", "lane_direct", "lane_aether", "lane_clean", "lane_title", "lane_bad", "lane_stats"]) if (!fa.includes(k)) fail("missing i18n key " + k);
-for (const k of ["ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains", "split_direct_domains"]) if (!js.includes('"' + k + '"')) fail("app.js must use the setting " + k);
-if (!/SNAP_KEYS = \[[^\]]*"ai_mode"[^\]]*"route_clean_domains"/.test(js)) fail("the lane settings must be part of the reconnect snapshot");
+for (const id of ["ai-card", "ai-home", "ai-state", "ai-note", "ai-note-t", "ai-go-ws", "ai-go-psi", "lane-stats", "smart-card", "smart-toggles", "smart-note", "lanes-box", "row-ws-clean-path", "ws-clean-path"]) if (!ids.has(id)) fail("index.html lacks #" + id);
+for (const k of ["ai_title", "ai_desc", "ai_state_on", "smart_single", "smart_title", "smart_hint", "cat_ai", "cat_iran", "cat_daily", "lane_direct", "lane_aether", "lane_clean", "lane_title", "lane_bad", "lane_stats", "ws_clean_path", "ws_clean_path_d", "ws_clean_direct", "ws_clean_aether"]) if (!fa.includes(k)) fail("missing i18n key " + k);
+for (const k of ["ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains", "split_direct_domains", "windscribe_direct_clean"]) if (!js.includes('"' + k + '"')) fail("app.js must use the setting " + k);
+if (!/SNAP_KEYS = \[[^\]]*"ai_mode"[^\]]*"route_clean_domains"[^\]]*"windscribe_direct_clean"/.test(js)) fail("the lane settings must be part of the reconnect snapshot");
+if (!js.includes("Direct Windscribe was unreachable")) fail("msgFa lacks a translation for direct Windscribe fallback");
 // the home AI toggle comes before the stats and the settings card sits above the main toggles
 if (html.indexOf('id="ai-home"') < 0 || html.indexOf('id="ai-home"') > html.indexOf('id="view-regions"')) fail("the AI Mode switch belongs on the home page");
 if (html.indexOf('id="smart-card"') > html.indexOf('id="toggles"')) fail("the smart routing card belongs above the main toggles");

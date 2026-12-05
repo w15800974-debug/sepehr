@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.1 — TUN bypass masquerade fix and direct Windscribe for Clean-IP / AI Mode
+
+### Fixed — Iranian sites and direct destinations in TUN mode (`crates/helper/src/tun.rs`, `crates/core/src/tunshim.rs`, `crates/core/src/session.rs`)
+* **Postrouting SNAT (`masquerade`) for `BYPASS_MARK` (`0xfe`)**: because `ip rule` priority `PRIO_TUN` (`120`) sends unmarked `connect()` lookups to table `7777`, bypassed sockets start with the TUN's virtual source IP (`198.18.0.1`, `100.64.x.x`, or the IKEv2 VIP) before `nft_route` (`route_out`) marks them `0xfe` and re-routes them to `main`. Added `chain postrouting` (`type nat hook postrouting priority srcnat; policy accept; meta mark 0xfe oifname != "lo" masquerade`) inside `table ip sepehr_rt` so all bypassed traffic across `sepehr0`, `sepehrwg0` and `sepehrike0` takes the physical interface's real IP on egress and is cleaned up completely on disconnect or crash recovery.
+* **Strict `rp_filter` handling**: `rp_all_relax` now also detects interfaces with `rp_filter=1` when `all/rp_filter` is `0`, loosening `all/rp_filter` to `2` for the session and restoring the previous value on teardown so masqueraded return packets are never dropped.
+* **TUN DNS direct-bypass safety (`tunshim.rs`, `session.rs`)**: `tunshim` now returns `NODATA` for `HTTPS`/`SVCB` queries of `Direct` domains (matching `localdns`) so address hints cannot bypass `@dyn_bypass4` before the `A` record is injected, blocks CNAME-cloaked tracker aliases, and `bypass_pump` only records IPs as seen after `BypassAdd` succeeds.
+
+### Added — direct Windscribe option for Clean-IP / AI Mode (`config.rs`, `wsmode.rs`, `session.rs`, `cli`, `apps/desktop/ui`)
+* New `Settings.windscribe_direct_clean` (`serde(default)`, default `true`). When in `Mode::AetherWindscribe` with three-lane routing active (`SmartState::ThreeLane`, e.g. AI Mode or Clean-IP rules), Windscribe connects **directly** by default (no double tunnel through Aether, lower latency for AI/Clean-IP traffic, while Aether still runs alongside for everyday traffic). Set to `false` ("Through Aether") in Settings → Smart routing (or CLI `--ws-clean-path aether`) on networks that block direct WireGuard.
+* **TUN + Proxy compatibility**: `wsmode::kernel_allowed` and `wsproto` keep the userspace WireGuard engine behind the local bridge whenever three-lane routing is active in `Mode::AetherWindscribe` (even when Windscribe connects directly), and `plan.keep_direct` includes `endpoint_ip/32` so WireGuard UDP packets never loop into `sepehr0`. Includes automatic fallback to Aether with a clear one-shot notice if direct Windscribe cannot connect due to network filtering.
+* Bilingual UI selector (fa RTL / en LTR) in Settings → Smart routing (`#ws-clean-path`) and reconnect-banner tracking.
+
 ## 0.6.0 — smart three-lane routing (Direct / Aether / Clean-IP) and one-click AI Mode
 
 The main milestone of the 0.5.x series: every destination now leaves through exactly one of **three lanes**, in both System-proxy and

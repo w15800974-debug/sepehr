@@ -114,6 +114,10 @@ pub struct Settings {
     /// (The Direct lane's own list is `split_direct_domains`, unchanged since v0.5.x.)
     pub route_aether_domains: Vec<String>,
     pub route_clean_domains: Vec<String>,
+    /// v0.6.1: in `aether_windscribe` with three-lane routing (AI Mode / Clean-IP rules), connect
+    /// Windscribe directly (`true`, default: lower ping and no double tunnel while Aether runs
+    /// alongside) instead of tunnelling Windscribe through Aether (`false`).
+    pub windscribe_direct_clean: bool,
 }
 
 impl Default for Settings {
@@ -152,6 +156,7 @@ impl Default for Settings {
             route_aether_defaults: false,
             route_aether_domains: vec![],
             route_clean_domains: vec![],
+            windscribe_direct_clean: true,
         }
     }
 }
@@ -573,5 +578,32 @@ mod tests {
         assert_eq!(again.windscribe_location, 12);
         std::env::remove_var("SEPEHR_DATA_DIR");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --------------------------------------------- v0.6.1: direct Windscribe --
+
+    #[test]
+    fn v061_windscribe_direct_clean_defaults_to_true_and_stays_backwards_compatible() {
+        let def = Settings::default();
+        assert!(def.windscribe_direct_clean);
+
+        // v0.5.7 / v0.6.0 files without `windscribe_direct_clean` deserialize with the new default
+        let old: Settings = serde_json::from_str(V057_SETTINGS).unwrap();
+        assert!(old.windscribe_direct_clean);
+
+        let v060: Settings =
+            serde_json::from_str(r#"{"mode":"aether_windscribe","ai_mode":true}"#).unwrap();
+        assert!(v060.windscribe_direct_clean);
+
+        let custom = Settings {
+            mode: Mode::AetherWindscribe,
+            ai_mode: true,
+            windscribe_direct_clean: false,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&custom).unwrap();
+        assert!(json.contains("\"windscribe_direct_clean\":false"));
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert!(!back.windscribe_direct_clean);
     }
 }

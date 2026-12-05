@@ -193,13 +193,17 @@ impl Shim {
     /// Answer one DNS query (never blocks longer than ~8 s).
     pub async fn answer_dns(&self, query: &[u8]) -> Option<Vec<u8>> {
         let q = dns::parse_question(query)?;
-        if q.qtype == dns::TYPE_AAAA && self.drop_aaaa {
-            self.stats.aaaa_suppressed.fetch_add(1, Ordering::Relaxed);
-            return dns::nodata(query);
-        }
-        if self.routes.judge_host(&q.name) == Verdict::Block {
+        let verdict = self.routes.judge_host(&q.name);
+        if verdict == Verdict::Block {
             self.stats.ads_blocked.fetch_add(1, Ordering::Relaxed);
             return dns::nxdomain(query);
+        }
+        if (q.qtype == dns::TYPE_AAAA && self.drop_aaaa)
+            || (verdict == Verdict::Direct
+                && (q.qtype == dns::TYPE_HTTPS || q.qtype == dns::TYPE_SVCB))
+        {
+            self.stats.aaaa_suppressed.fetch_add(1, Ordering::Relaxed);
+            return dns::nodata(query);
         }
         if let Some(hit) = self.cache.get(&q.name, q.qtype, [query[0], query[1]]) {
             self.learn_lanes(&q.name, q.qtype, &hit);
@@ -230,6 +234,10 @@ impl Shim {
                 None
             };
             if let Some(ans) = attempt.await {
+                if self.routes.blocked_alias(&dns::answer_cnames(&ans)) {
+                    self.stats.ads_blocked.fetch_add(1, Ordering::Relaxed);
+                    return dns::nxdomain(query);
+                }
                 self.cache.put(&q.name, q.qtype, &ans);
                 self.learn_lanes(&q.name, q.qtype, &ans);
                 self.note_direct(&q.name, q.qtype, &ans).await;
@@ -701,5 +709,20 @@ mod tests {
             .unwrap();
         assert_eq!(&ans[0..2], &[0, 3]);
         assert_eq!(q.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn https_and_svcb_for_direct_domains_return_nodata_without_network() {
+        let egress = Arc::new(RwLock::new("127.0.0.1:9".parse().unwrap()));
+        let s = Shim::new(egress, Arc::new(RouteIndex::load(true, true)), true);
+        for qtype in [crate::dns::TYPE_HTTPS, crate::dns::TYPE_SVCB] {
+            let ans = s
+                .answer_dns(&build_query(11, "digikala.ir", qtype))
+                .await
+                .unwrap();
+            assert_eq!(ans[3] & 0x0F, 0);
+            assert_eq!(&ans[6..8], &[0, 0]);
+        }
+        assert_eq!(s.stats.aaaa_suppressed.load(Ordering::Relaxed), 2);
     }
 }

@@ -96,6 +96,10 @@ window.I18N = {
     lane_direct_d: "سایت‌های ایرانی و دامنه‌های دلخواه شما، بدون فیلترشکن", lane_aether_d: "سریع و نامحدود؛ مناسب ترافیک سنگین", lane_clean_d: "ویندسکرایب/سایفون؛ برای سایت‌های حساس به آی‌پی",
     lane_title: "دامنه‌های سفارشی هر مسیر", lane_ph: "example.com", lane_bad: "یک دامنهٔ معتبر وارد کنید (مثل example.com)", lane_full: "در هر مسیر حداکثر ۱۰۰۰ دامنه ممکن است",
     lane_stats: "اتصال‌ها: مستقیم {d} · اتر {a} · آی‌پی تمیز {c}",
+    ws_clean_path: "اتصال ویندسکرایب در آی‌پی تمیز",
+    ws_clean_path_d: "در حالت «اتر + ویندسکرایب» وقتی حالت هوش مصنوعی یا مسیر آی‌پی تمیز فعال است: «ویندسکرایب مستقیم» بدون عبور از اتر (سریع‌تر و پینگ کمتر، اتر کنارش کار می‌کند)؛ اگر شبکه اتصال مستقیم را بسته، «از داخل اتر» را بزنید.",
+    ws_clean_direct: "ویندسکرایب مستقیم",
+    ws_clean_aether: "از داخل اتر (اتر + ویندسکرایب)",
   },
   en: {
     app: "Sepehr", tab_home: "Home", tab_regions: "Regions", tab_settings: "Settings", tab_diag: "Diagnostics",
@@ -193,6 +197,10 @@ window.I18N = {
     lane_direct_d: "Iranian sites and your own domains, without the tunnel", lane_aether_d: "Fast and unlimited; for heavy traffic", lane_clean_d: "Windscribe/Psiphon; for IP-sensitive sites",
     lane_title: "Custom domains per lane", lane_ph: "example.com", lane_bad: "Enter a valid domain (like example.com)", lane_full: "At most 1000 domains per lane",
     lane_stats: "Connections: direct {d} · Aether {a} · Clean IP {c}",
+    ws_clean_path: "Windscribe path in Clean-IP / AI mode",
+    ws_clean_path_d: "In “Aether + Windscribe” with AI Mode or Clean-IP rules: “Direct Windscribe” connects without tunnelling through Aether (faster, lower ping; Aether runs alongside); pick “Through Aether” if your ISP blocks direct Windscribe.",
+    ws_clean_direct: "Direct Windscribe",
+    ws_clean_aether: "Through Aether (Aether + Windscribe)",
   },
 };
 

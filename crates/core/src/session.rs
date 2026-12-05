@@ -676,10 +676,26 @@ async fn restore_hev_tun(live: &mut Live) -> Result<()> {
         .map_err(|e| anyhow!("could not restore the TUN: {e}"))
 }
 
+/// Addresses that must never enter `sepehr0` (v0.6.1): when the userspace WireGuard engine
+/// connects directly (not through Aether's `fwmark`-protected socket), its endpoint IP must be
+/// kept direct so its own UDP packets do not loop back into `sepehr0`.
+pub fn keep_direct_for_ws(
+    endpoint_ip: Ipv4Addr,
+    ws_userspace: bool,
+    ws_via_aether: bool,
+) -> Vec<String> {
+    if ws_userspace && !ws_via_aether {
+        vec![format!("{endpoint_ip}/32")]
+    } else {
+        vec![]
+    }
+}
+
 /// Aether-only -> Aether + Windscribe, live. Aether (stage 1) is never touched. In TUN
-/// mode Kernel WireGuard (`sepehrwg0`) replaces the hev TUN (WireGuard UDP rides Aether's
-/// SOCKS5 UDP ASSOCIATE, MTU 1280); otherwise (proxy mode, or no kernel module) the
-/// userspace engine becomes the bridge's egress. Any failure rolls back to Aether-only.
+/// mode, when smart three-lane routing is off, Kernel WireGuard (`sepehrwg0`) replaces the hev TUN
+/// (WireGuard UDP rides Aether's SOCKS5 UDP ASSOCIATE, MTU 1280); otherwise (proxy mode, three-lane
+/// routing, or no kernel module) the userspace engine becomes the bridge's egress. Any failure
+/// rolls back to Aether-only.
 async fn hot_add_windscribe(
     settings: &mut Settings,
     live: &mut Live,
@@ -687,6 +703,7 @@ async fn hot_add_windscribe(
 ) -> Result<(), SwitchFail> {
     let stage1 = live.stage1;
     let bridge_addr = live.bridges[0].addr;
+    let mut want_via_aether = wsmode::windscribe_via_aether(settings, Mode::AetherWindscribe);
     let cfg = wsmode::fetch_config(settings, Some(stage1)).await?;
     if live.tun && wsmode::kernel_possible() && wsmode::kernel_allowed(settings, true) {
         let relay = Relay::start(Upstream::Socks5(stage1), cfg.endpoint_ip, cfg.port).await?;
@@ -751,7 +768,57 @@ async fn hot_add_windscribe(
         }
     }
     // userspace engine as stage 2 behind the bridge
-    let (user, relay, port) = wsmode::start_userspace(settings, &cfg, Some(stage1)).await?;
+    let mut tun_reloaded = false;
+    if live.tun && !want_via_aether {
+        if let (Some(params), Some(h)) = (live.tun_params.as_mut(), live.helper.as_mut()) {
+            params.keep_direct = vec![format!("{}/32", cfg.endpoint_ip)];
+            params.chain = true;
+            h.call(&Request::Up(params.clone()))
+                .await
+                .map_err(|e| anyhow!("TUN setup failed for direct Windscribe: {e}"))?;
+            tun_reloaded = true;
+        }
+    }
+    let mut fallback_notice: Option<String> = None;
+    let started = match wsmode::start_userspace(settings, &cfg, want_via_aether.then_some(stage1))
+        .await
+    {
+        Ok(v) => Ok(v),
+        Err(e) if !want_via_aether && wsmode::should_fallback_to_aether(&e) => {
+            log::warn(
+                TAG,
+                &format!(
+                    "direct Windscribe failed ({e:#}); falling back to Windscribe through Aether"
+                ),
+            );
+            want_via_aether = true;
+            if tun_reloaded {
+                if let (Some(params), Some(h)) = (live.tun_params.as_mut(), live.helper.as_mut()) {
+                    params.keep_direct.clear();
+                    params.chain = true;
+                    let _ = h.call(&Request::Up(params.clone())).await;
+                }
+            }
+            fallback_notice =
+                Some("Direct Windscribe was unreachable; connected through Aether instead".into());
+            wsmode::start_userspace(settings, &cfg, Some(stage1)).await
+        }
+        Err(e) => Err(e),
+    };
+    let (user, relay, port) = match started {
+        Ok(v) => v,
+        Err(e) => {
+            let mut restart = false;
+            if tun_reloaded {
+                if let Some(params) = live.tun_params.as_mut() {
+                    params.keep_direct.clear();
+                    params.chain = false;
+                }
+                restart = restore_hev_tun(live).await.is_err();
+            }
+            return Err(SwitchFail { err: e, restart });
+        }
+    };
     let new_eg = user.socks;
     let old_eg = *live.egress.read().unwrap_or_else(|e| e.into_inner());
     *live.egress.write().unwrap_or_else(|e| e.into_inner()) = new_eg;
@@ -763,13 +830,24 @@ async fn hot_add_windscribe(
             if let Some(r) = relay {
                 r.stop();
             }
-            return Err(anyhow!("Windscribe did not pass the connection gate: {e:#}").into());
+            let mut restart = false;
+            if tun_reloaded {
+                if let Some(params) = live.tun_params.as_mut() {
+                    params.keep_direct.clear();
+                    params.chain = false;
+                }
+                restart = restore_hev_tun(live).await.is_err();
+            }
+            return Err(SwitchFail {
+                err: anyhow!("Windscribe did not pass the connection gate: {e:#}"),
+                restart,
+            });
         }
     };
     if let Some(sh) = &live.shim {
         sh.set_udp_upstream(shim_udp_upstream(true, stage1)); // no UDP inside the userspace tunnel
     }
-    if live.tun {
+    if live.tun && !tun_reloaded {
         if let Some(h) = live.helper.as_mut() {
             if let Err(e) = h.call(&Request::SetChain { chain: true }).await {
                 *live.egress.write().unwrap_or_else(|e| e.into_inner()) = old_eg;
@@ -792,10 +870,13 @@ async fn hot_add_windscribe(
         port,
         location: cfg.host.clone(),
         ike: false,
-        notice: None,
+        notice: fallback_notice.clone(),
     };
     settings.mode = Mode::AetherWindscribe;
     publish_ws(tx, Some(&ws));
+    if let Some(n) = fallback_notice {
+        notice(tx, n);
+    }
     publish(tx, |s| {
         s.mode = Mode::AetherWindscribe;
         s.exit_ip = info.ip.clone();
@@ -805,7 +886,11 @@ async fn hot_add_windscribe(
     live.ws = Some(ws);
     log::info(
         TAG,
-        "hot-switch: Windscribe (userspace) added, Aether untouched",
+        if want_via_aether {
+            "hot-switch: Windscribe (userspace via Aether) added, Aether untouched"
+        } else {
+            "hot-switch: Windscribe (direct userspace) added, Aether untouched"
+        },
     );
     Ok(())
 }
@@ -832,7 +917,22 @@ async fn hot_remove_windscribe(
             sh.set_udp_upstream(shim_udp_upstream(false, live.stage1));
         }
         if live.tun {
-            if let Some(h) = live.helper.as_mut() {
+            let had_keep_direct = live
+                .tun_params
+                .as_ref()
+                .is_some_and(|p| !p.keep_direct.is_empty());
+            if had_keep_direct {
+                if let Some(params) = live.tun_params.as_mut() {
+                    params.keep_direct.clear();
+                    params.chain = false;
+                }
+                if let Err(e) = restore_hev_tun(live).await {
+                    return Err(SwitchFail {
+                        err: e,
+                        restart: true,
+                    });
+                }
+            } else if let Some(h) = live.helper.as_mut() {
                 if let Err(e) = h.call(&Request::SetChain { chain: false }).await {
                     log::warn(TAG, &format!("helper could not lift the QUIC rule: {e}"));
                 }
@@ -1192,13 +1292,56 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
         });
         psi = Some(p);
     }
+    let mut ws_via_aether = wsmode::windscribe_via_aether(settings, mode);
     if use_ws {
+        let proto_label = if mode == Mode::AetherWindscribe {
+            "wireguard"
+        } else {
+            settings.windscribe_protocol.as_str()
+        };
         say(
             tx,
             Phase::Connecting,
-            &windscribe_connect_text(&settings.windscribe_protocol, use_aether),
+            &windscribe_connect_text(proto_label, ws_via_aether),
         );
-        match wsmode::connect(settings, use_aether.then_some(stage1), helper.as_mut(), tun).await {
+        let res = match wsmode::connect(
+            settings,
+            ws_via_aether.then_some(stage1),
+            helper.as_mut(),
+            tun,
+        )
+        .await
+        {
+            Ok(w) => Ok(w),
+            Err(e) if use_aether && !ws_via_aether && wsmode::should_fallback_to_aether(&e) => {
+                log::warn(
+                    TAG,
+                    &format!(
+                        "direct Windscribe failed ({e:#}); falling back to Windscribe through Aether"
+                    ),
+                );
+                ws_via_aether = true;
+                say(
+                    tx,
+                    Phase::Connecting,
+                    &windscribe_connect_text(proto_label, true),
+                );
+                wsmode::connect(settings, Some(stage1), helper.as_mut(), tun)
+                    .await
+                    .map(|mut w| {
+                        let msg =
+                            "Direct Windscribe was unreachable; connected through Aether instead"
+                                .to_string();
+                        w.notice = Some(match w.notice.take() {
+                            Some(prev) => format!("{prev}; {msg}"),
+                            None => msg,
+                        });
+                        w
+                    })
+            }
+            Err(e) => Err(e),
+        };
+        match res {
             Ok(w) => {
                 if let Some(a) = w.egress() {
                     egress_addr = a;
@@ -1226,7 +1369,7 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
     let local_dns = match &ws {
         Some(w) if w.kernel => {
             let dns = wsmode::dns_for(settings, &w.cfg.dns);
-            wsmode::local_dns_port(settings, &dns, use_aether).and_then(|_| dns.parse().ok())
+            wsmode::local_dns_port(settings, &dns, ws_via_aether).and_then(|_| dns.parse().ok())
         }
         _ => None,
     };
@@ -1239,12 +1382,12 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
         use_aether,
         local_dns,
         aether_lane: aether_lane.clone(),
-        // Windscribe alone has no marked process: the userspace engine's UDP socket to the
-        // node must never be routed into the TUN
-        keep_direct: match (&ws, use_aether) {
-            (Some(w), false) if ws_userspace => vec![format!("{}/32", w.cfg.endpoint_ip)],
-            _ => vec![],
-        },
+        // When the userspace engine connects directly (without Aether), its UDP socket to the
+        // node has no fwmark and must never be routed into `sepehr0`.
+        keep_direct: ws
+            .as_ref()
+            .map(|w| keep_direct_for_ws(w.cfg.endpoint_ip, ws_userspace, ws_via_aether))
+            .unwrap_or_default(),
     };
     let res = finish_establish(
         settings,
@@ -1629,19 +1772,13 @@ async fn bypass_pump(mut rx: tokio::sync::mpsc::UnboundedReceiver<BypassMsg>) {
         if seen.len() > 20_000 {
             seen.clear();
         }
-        let fresh: Vec<String> = ips
+        let fresh: Vec<Ipv4Addr> = ips
             .into_iter()
             .filter(|ip| {
-                let stale = seen
-                    .get(ip)
+                seen.get(ip)
                     .map(|t| now.duration_since(*t) > Duration::from_secs(600))
-                    .unwrap_or(true);
-                if stale {
-                    seen.insert(*ip, now);
-                }
-                stale
+                    .unwrap_or(true)
             })
-            .map(|ip| ip.to_string())
             .collect();
         if !fresh.is_empty() {
             if client.is_none() {
@@ -1650,7 +1787,12 @@ async fn bypass_pump(mut rx: tokio::sync::mpsc::UnboundedReceiver<BypassMsg>) {
                     .ok();
             }
             if let Some(c) = client.as_mut() {
-                if c.call(&Request::BypassAdd { ips: fresh }).await.is_err() {
+                let list: Vec<String> = fresh.iter().map(|ip| ip.to_string()).collect();
+                if c.call(&Request::BypassAdd { ips: list }).await.is_ok() {
+                    for ip in fresh {
+                        seen.insert(ip, now);
+                    }
+                } else {
                     client = None;
                 }
             }
@@ -2319,5 +2461,14 @@ mod tests {
         assert!(make_bypass_tx(&settings(true, &[])).is_some());
         assert!(make_bypass_tx(&settings(false, &["office.example.net"])).is_some());
         assert!(make_bypass_tx(&settings(false, &[])).is_none());
+    }
+
+    #[test]
+    fn v061_keep_direct_adds_endpoint_ip_when_userspace_windscribe_is_direct() {
+        let ip = Ipv4Addr::new(185, 1, 2, 3);
+        assert_eq!(keep_direct_for_ws(ip, true, false), vec!["185.1.2.3/32"]);
+        assert!(keep_direct_for_ws(ip, true, true).is_empty());
+        assert!(keep_direct_for_ws(ip, false, false).is_empty());
+        assert!(keep_direct_for_ws(ip, false, true).is_empty());
     }
 }

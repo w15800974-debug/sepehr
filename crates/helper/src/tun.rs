@@ -354,7 +354,13 @@ pub fn nft_route(p: &UpParams, gid: Option<u32>) -> String {
             "    meta mark != 0x{m:x} meta skgid {g} meta mark set 0x{BYPASS_MARK:x}\n"
         ));
     }
-    s.push_str("  }\n}\n");
+    s.push_str("  }\n");
+    // Bypassed packets were initially routed to the TUN before `route_out` marked them 0xfe, so
+    // their source IP is still the TUN's virtual address (198.18.0.1 / 100.64.x.x / VIP). Masquerade
+    // them on egress so the physical interface's real IP is used and return traffic can come back.
+    s.push_str(&format!(
+        "  chain postrouting {{\n    type nat hook postrouting priority srcnat; policy accept;\n    meta mark 0x{BYPASS_MARK:x} oifname != \"lo\" masquerade\n  }}\n}}\n"
+    ));
     s
 }
 
@@ -686,13 +692,29 @@ fn rp_iface_path(name: &str) -> String {
     format!("/proc/sys/net/ipv4/conf/{name}/rp_filter")
 }
 
+fn rp_needs_relax(all: &str, any_iface_strict: bool) -> bool {
+    all != "2" && (all == "1" || any_iface_strict)
+}
+
+fn rp_iface_strict() -> bool {
+    let Ok(rd) = fs::read_dir("/proc/sys/net/ipv4/conf") else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        fs::read_to_string(e.path().join("rp_filter"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false)
+    })
+}
+
 /// Ubuntu/Debian ship `rp_filter=1` (strict). The effective value is
 /// `max(all, <iface>)`, so strict mode would silently drop policy-routed
-/// packets on the TUN. Loosen `all` to 2 if it is 1 and return the old value
+/// packets on the TUN and masqueraded return packets on the physical NIC.
+/// Loosen `all` to 2 if `all` (or any interface) is 1 and return the old value
 /// so teardown can put it back.
 fn rp_all_relax() -> Option<String> {
     let cur = fs::read_to_string(RP_ALL).ok()?.trim().to_string();
-    if cur == "1" && fs::write(RP_ALL, "2").is_ok() {
+    if rp_needs_relax(&cur, rp_iface_strict()) && fs::write(RP_ALL, "2").is_ok() {
         return Some(cur);
     }
     None
@@ -1043,15 +1065,21 @@ fn up_wg(p: &UpParams, w: &WgParams, rp_all: Option<String>, dns: Ipv4Addr) -> R
     }
 }
 
+const TEARDOWN_TABLES: [(&str, &str); 4] = [
+    ("inet", NFT_KS),
+    ("inet", NFT_MAIN),
+    ("ip", NFT_RT),
+    ("ip", NFT_DNS),
+];
+
 fn teardown_system(name: &str, batch: Option<&str>, rp_all: Option<&str>) {
     if ike::is_ike_name(name) {
         ike::terminate();
         ike::cleanup();
     }
-    nft_drop("inet", NFT_KS);
-    nft_drop("inet", NFT_MAIN);
-    nft_drop("ip", NFT_RT);
-    nft_drop("ip", NFT_DNS);
+    for (family, table) in TEARDOWN_TABLES {
+        nft_drop(family, table);
+    }
     rp_all_restore(rp_all);
     if let Some(b) = batch {
         let _ = ip_batch(b, true);
@@ -1191,6 +1219,7 @@ pub fn cleanup_stale() {
         let _ = fs::remove_file(&state);
     }
     wg_remove_leftovers();
+    nft_drop("ip", NFT_RT);
     nft_drop("inet", NFT_UDP);
 }
 
@@ -2065,5 +2094,49 @@ mod tests {
         let mut p = up_ike_params();
         p.dns_local = Some(18185);
         assert!(validate(&p).is_ok());
+    }
+
+    // ----------------------------------------------------------- v0.6.1 --
+
+    #[test]
+    fn bypass_packets_are_masqueraded_on_egress_for_every_tunnel_and_cleaned_up() {
+        let mut wg_p = ws_params("10.255.255.1", &["192.168.0.0/16"]);
+        wg_p.dns_local = Some(18185);
+        let mut ike_p = up_ike_params();
+        ike_p.dns_local = Some(18185);
+        for p in [params(), wg_p, ike_p] {
+            let rt = nft_route(&p, Some(990));
+            assert!(rt.starts_with("table ip sepehr_rt"), "{rt}");
+            assert!(
+                rt.contains("type nat hook postrouting priority srcnat; policy accept;"),
+                "{rt}"
+            );
+            assert!(
+                rt.contains("meta mark 0xfe oifname != \"lo\" masquerade"),
+                "{rt}"
+            );
+        }
+        for (wg, ike) in [(false, false), (true, false), (false, true)] {
+            for chain in [false, true] {
+                let all = print_all_rulesets(chain, wg, ike);
+                let rt = &all.iter().find(|(n, _)| *n == "route").unwrap().1;
+                assert!(
+                    rt.contains("meta mark 0xfe oifname != \"lo\" masquerade"),
+                    "missing masquerade for wg={wg} ike={ike} chain={chain}"
+                );
+            }
+        }
+        // teardown_system drops `table ip sepehr_rt`, which holds both `route_out` and `postrouting`
+        assert!(TEARDOWN_TABLES.contains(&("ip", NFT_RT)));
+    }
+
+    #[test]
+    fn rp_filter_relax_handles_strict_all_or_strict_interface() {
+        assert!(rp_needs_relax("1", false));
+        assert!(rp_needs_relax("1", true));
+        assert!(rp_needs_relax("0", true));
+        assert!(!rp_needs_relax("0", false));
+        assert!(!rp_needs_relax("2", false));
+        assert!(!rp_needs_relax("2", true));
     }
 }

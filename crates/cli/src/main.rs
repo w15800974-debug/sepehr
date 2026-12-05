@@ -44,6 +44,9 @@ CONNECT OPTIONS:
                                Windscribe protocol (v0.5.0). auto probes the network and picks;
                                IKEv2 needs --tun, Windscribe alone and strongSwan (swanctl)
   --ws-auto-switch on|off      move to the next saved account when the data runs out (default on)
+  --ws-clean-path direct|aether
+                               in aether-windscribe with AI Mode / Clean-IP rules: direct (default,
+                               faster) or aether (tunnel Windscribe through Aether)
   --region CC                  Psiphon exit country (e.g. DE); omit or 'auto' = automatic
   --tun                        full-system TUN through sepehr-helper (needs install/Polkit)
   --proxy                      system proxy mode, no root                          [default]
@@ -260,6 +263,14 @@ fn parse_connect(args: &[String]) -> Result<(Settings, bool, bool)> {
                     "off" | "no" | "false" | "0" => false,
                     _ => bail!("--ws-auto-switch takes on or off"),
                 }
+            }
+            "--ws-clean-path" => {
+                s.windscribe_direct_clean =
+                    match val(&mut i, "--ws-clean-path")?.to_lowercase().as_str() {
+                        "direct" => true,
+                        "aether" => false,
+                        _ => bail!("--ws-clean-path must be direct or aether"),
+                    }
             }
             "--region" => {
                 let r = val(&mut i, "--region")?;
@@ -1143,5 +1154,14 @@ mod tests {
     fn human_units() {
         assert_eq!(human(512.0), "512.0 B/s");
         assert_eq!(human(2048.0), "2.0 KB/s");
+    }
+
+    #[test]
+    fn v061_ws_clean_path_parses() {
+        let (d, _, _) = parse_connect(&a(&["--ws-clean-path", "direct"])).unwrap();
+        assert!(d.windscribe_direct_clean);
+        let (c, _, _) = parse_connect(&a(&["--ws-clean-path", "aether"])).unwrap();
+        assert!(!c.windscribe_direct_clean);
+        assert!(parse_connect(&a(&["--ws-clean-path", "bogus"])).is_err());
     }
 }

@@ -575,13 +575,57 @@ pub async fn start_kernel(
     }
 }
 
-/// May Kernel WireGuard carry this session (v0.6.0)? Not when the three lanes are wanted next to
-/// Aether: the kernel interface would send **everything** to Windscribe and no bridge would sit on the
-/// data path, so neither the Aether lane nor the Clean-IP split could work in TUN. Then the
-/// userspace engine (behind the bridge, with the hev TUN) is used, exactly like the proxy mode.
+/// In `Mode::AetherWindscribe`, should Windscribe itself tunnel through Aether (v0.6.1)?
+///
+/// * Without three-lane routing (`SmartState::Off`): `true` (classic Aether → Windscribe chain).
+/// * With three-lane routing (`SmartState::ThreeLane`, e.g. AI Mode): `!settings.windscribe_direct_clean` —
+///   by default (`true`) Windscribe connects directly for lower latency on Clean-IP / AI traffic
+///   while Aether runs alongside for everyday traffic; set `false` when the ISP blocks direct
+///   WireGuard.
+pub fn windscribe_via_aether(settings: &Settings, mode: Mode) -> bool {
+    match mode {
+        Mode::AetherWindscribe => {
+            if crate::routes::smart_state(settings, mode) == crate::routes::SmartState::ThreeLane {
+                !settings.windscribe_direct_clean
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Should a failed direct Windscribe connect in `Aether + Windscribe` retry through Aether?
+/// True for network/DPI/port failures; false for account/credential/quota errors that Aether
+/// cannot fix.
+pub fn should_fallback_to_aether(err: &anyhow::Error) -> bool {
+    use crate::windscribe::WsError;
+    if crate::wsaccounts::is_account_limit(err) {
+        return false;
+    }
+    !matches!(
+        err.downcast_ref::<WsError>(),
+        Some(
+            WsError::BadCredentials
+                | WsError::Need2fa
+                | WsError::Bad2fa
+                | WsError::Disabled(_)
+                | WsError::SessionInvalid
+                | WsError::NotLoggedIn
+                | WsError::QuotaExceeded
+                | WsError::KeyLimit
+        )
+    )
+}
+
+/// May Kernel WireGuard carry this session (v0.6.0 / v0.6.1)? Not when the three lanes are wanted
+/// next to Aether (whether Windscribe itself rides Aether or connects directly): the kernel
+/// interface would send **everything** to Windscribe and no bridge would sit on the data path, so
+/// neither the Aether lane nor the Clean-IP split could work in TUN. Then the userspace engine
+/// (behind the bridge, with the hev TUN) is used, exactly like the proxy mode.
 /// Without any smart option (every v0.5.x setup) nothing changes.
 pub fn kernel_allowed(settings: &Settings, via_aether: bool) -> bool {
-    !(via_aether
+    !((via_aether || settings.mode == Mode::AetherWindscribe)
         && crate::routes::smart_state(settings, Mode::AetherWindscribe)
             == crate::routes::SmartState::ThreeLane)
 }
@@ -719,9 +763,10 @@ pub async fn connect(
 ) -> Result<WsLive> {
     let mut helper = helper;
     let pref = Protocol::parse(&settings.windscribe_protocol);
+    let kernel_ok = kernel_allowed(settings, aether.is_some());
     let ctx = wsproto::Context {
         tun: tun && helper.is_some(),
-        use_aether: aether.is_some(),
+        use_aether: aether.is_some() || !kernel_ok,
         strongswan: wsproto::strongswan_installed(),
     };
     let resolved = wsproto::resolve(pref, &ctx);
@@ -1286,5 +1331,57 @@ mod tests {
             // Windscribe alone has one engine only: the kernel path stays (no lane to split)
             assert!(kernel_allowed(&s, false), "{s:?}");
         }
+    }
+
+    #[test]
+    fn v061_direct_windscribe_in_three_lane_keeps_userspace_and_skips_aether_hop() {
+        // Without smart options, Aether + Windscribe still chains through Aether (v0.5.x compatibility)
+        let plain = Settings {
+            mode: Mode::AetherWindscribe,
+            ..Default::default()
+        };
+        assert!(windscribe_via_aether(&plain, Mode::AetherWindscribe));
+        assert!(kernel_allowed(&plain, true));
+
+        // With AI Mode / Clean-IP rules, default (`windscribe_direct_clean: true`) connects directly
+        let direct = Settings {
+            mode: Mode::AetherWindscribe,
+            ai_mode: true,
+            ..Default::default()
+        };
+        assert!(direct.windscribe_direct_clean);
+        assert!(!windscribe_via_aether(&direct, Mode::AetherWindscribe));
+        // Even with aether = None, kernel_allowed must be false so userspace WireGuard runs behind the bridge
+        assert!(!kernel_allowed(&direct, false));
+
+        // Opting into "Through Aether" routes Windscribe through Aether again
+        let chained = Settings {
+            windscribe_direct_clean: false,
+            ..direct
+        };
+        assert!(windscribe_via_aether(&chained, Mode::AetherWindscribe));
+        assert!(!kernel_allowed(&chained, true));
+
+        // Windscribe alone is always direct and keeps Kernel WireGuard
+        let solo = Settings {
+            mode: Mode::Windscribe,
+            ai_mode: true,
+            ..Default::default()
+        };
+        assert!(!windscribe_via_aether(&solo, Mode::Windscribe));
+        assert!(kernel_allowed(&solo, false));
+    }
+
+    #[test]
+    fn v061_fallback_to_aether_skips_account_and_quota_errors() {
+        use crate::windscribe::WsError;
+        assert!(should_fallback_to_aether(&anyhow!(
+            "Windscribe did not answer on any WireGuard port"
+        )));
+        assert!(!should_fallback_to_aether(&anyhow!(WsError::QuotaExceeded)));
+        assert!(!should_fallback_to_aether(&anyhow!(
+            WsError::BadCredentials
+        )));
+        assert!(!should_fallback_to_aether(&anyhow!(WsError::NotLoggedIn)));
     }
 }

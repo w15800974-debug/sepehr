@@ -98,6 +98,7 @@
     [/^network changed$/, "شبکه تغییر کرد؛ اتصال مجدد…"],
     [/^woke from sleep$/, "سیستم از خواب بیدار شد؛ اتصال مجدد…"],
     [/^stage 2: Windscribe/, "مرحله ۲: ویندسکرایب (WireGuard از مسیر اتر)…"],
+    [/Direct Windscribe was unreachable; connected through Aether instead/i, "اتصال مستقیم ویندسکرایب به دلیل محدودیت شبکه ممکن نشد؛ از داخل اتر متصل شدیم (قابل تغییر در تنظیمات)."],
     // v0.6.0: the core names the protocol it really connects with (WireGuard / IKEv2 / Auto); never claim WireGuard for the others
     [/^connecting to Windscribe \((WireGuard|IKEv2|Auto)\)/i, (m) => "در حال اتصال به ویندسکرایب (" + wsProtoFa(m[1]) + ")…"],
     [/^connecting to Windscribe/, "در حال اتصال به ویندسکرایب…"],
@@ -504,6 +505,8 @@
     const show = !!(last && last.phase === "connected" && last.smart === "three");
     ls.hidden = !show;
     if (show) ls.textContent = t("lane_stats").replace("{d}", last.lane_direct || 0).replace("{a}", last.lane_aether || 0).replace("{c}", last.lane_clean || 0);
+    const wcp = $("ws-clean-path");
+    if (wcp) wcp.value = S.windscribe_direct_clean === false ? "aether" : "direct";
   }
 
   // --------------------------------------------------------------- updater --
@@ -695,7 +698,7 @@
     title.textContent = t(title.dataset.i18n);
     $("region-hint").textContent = w ? t("ws_loc_hint") : S.mode === "chain" ? t("region_hint_chain") : t("region_hint_aether");
   }
-  const SNAP_KEYS = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "lan_share", "race", "fragment", "ech", "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "windscribe_location", "windscribe_port", "windscribe_dns", "windscribe_protocol", "dns_servers", "ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains"];
+  const SNAP_KEYS = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "lan_share", "race", "fragment", "ech", "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "windscribe_location", "windscribe_port", "windscribe_dns", "windscribe_protocol", "dns_servers", "ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains", "windscribe_direct_clean"];
   function snapshot() {
     return JSON.stringify(SNAP_KEYS.map((k) => S[k]));
   }
@@ -1426,6 +1429,7 @@
     });
     $("banner-btn").addEventListener("click", doConnect);
     $("ai-home").addEventListener("change", () => setAi($("ai-home").checked));
+    $("ws-clean-path").addEventListener("change", () => { S.windscribe_direct_clean = $("ws-clean-path").value !== "aether"; persist(); });
     // the hint's shortcuts do exactly what a click on the mode switch does (live switch when connected)
     $("ai-go-ws").addEventListener("click", () => document.querySelector('#seg-mode button[data-v="aether_windscribe"]').click());
     $("ai-go-psi").addEventListener("click", () => document.querySelector('#seg-mode button[data-v="chain"]').click());
