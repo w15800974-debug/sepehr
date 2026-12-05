@@ -91,6 +91,8 @@ pub enum WsError {
     SessionInvalid,
     /// A CAPTCHA of a kind this client cannot show (or a block page in front of the API).
     Captcha,
+    /// v0.5.5: the official hash login (hash as user name and password) wants a CAPTCHA first.
+    HashCaptcha,
     /// 708 — the CAPTCHA answer was wrong.
     CaptchaWrong,
     /// 1313 — all WireGuard key slots of the account are used.
@@ -116,6 +118,10 @@ impl std::fmt::Display for WsError {
             WsError::Captcha => write!(
                 f,
                 "Windscribe: login needs a CAPTCHA of an unsupported kind"
+            ),
+            WsError::HashCaptcha => write!(
+                f,
+                "Windscribe: this hash needs a CAPTCHA to log in (official hash login); log in once with the user name and password in the GUI, or try again later"
             ),
             WsError::CaptchaWrong => write!(f, "Windscribe: the CAPTCHA answer was wrong (708)"),
             WsError::KeyLimit => write!(f, "Windscribe: WireGuard key limit reached (1313)"),
@@ -1264,7 +1270,7 @@ impl Api {
             ..Default::default()
         };
         st.save().map_err(|e| WsError::Network(e.to_string()))?;
-        log::info(TAG, &format!("logged in as {}", st.username));
+        log::info(TAG, &format!("logged in as {}", display_name(&st.username)));
         Ok(LoginStep::Done(Box::new(st)))
     }
 
@@ -1570,6 +1576,37 @@ pub fn normalize_account_hash(input: &str) -> String {
     s.to_string()
 }
 
+/// The official account hash of windscribe.com/signup in the form the apps send it: `0x` followed by
+/// 32 lower-case hex digits (a truncated SHA-256). `None` for anything else (such as a session hash).
+pub fn official_hash(h: &str) -> Option<String> {
+    let h = h.trim();
+    let hex = h
+        .strip_prefix("0x")
+        .or_else(|| h.strip_prefix("0X"))
+        .unwrap_or(h);
+    (hex.len() == 32 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| format!("0x{}", hex.to_ascii_lowercase()))
+}
+
+/// After `GET /Session` failed with `e` for `hash`: the official hash to log in with, if this was
+/// the 701 an official hash gets there. Any other error (network, rate limit, ...) stays an error.
+fn official_fallback(e: &WsError, hash: &str) -> Option<String> {
+    if *e == WsError::SessionInvalid {
+        official_hash(hash)
+    } else {
+        None
+    }
+}
+
+/// A user name that is safe to show and log: an official hash (which is the user name of such an
+/// account) is replaced by `hash …abcd`.
+fn display_name(username: &str) -> String {
+    match official_hash(username) {
+        Some(h) => format!("hash …{}", &h[h.len() - 4..]),
+        None => username.to_string(),
+    }
+}
+
 /// What a freshly created account looks like to the user (shown once, in the GUI).
 #[derive(Clone, PartialEq, Eq)]
 pub struct NewAccount {
@@ -1645,22 +1682,68 @@ pub fn signup_refusal(e: &WsError) -> Option<&'static str> {
 }
 
 impl Api {
-    /// Log in with an account hash. Only the hash is stored (it is the session). The account
-    /// becomes the active one.
+    /// Log in with an account hash. Only the session hash is stored. The account becomes the active
+    /// one. Two kinds of hash are accepted (v0.5.5):
+    /// 1. Sepehr's own `session_auth_hash` (what the official clients keep and send as the Bearer
+    ///    token): `GET /Session` takes it as it is.
+    /// 2. The official 32-character account hash of windscribe.com/signup (`0x` + 32 hex digits):
+    ///    `GET /Session` answers 701 to it, so it goes through the official hashed login like
+    ///    Windscribe's own apps do it: the hash is both the user name and the password of the
+    ///    normal `AuthToken/login` + `POST /Session` flow. A CAPTCHA or a 2FA request comes back as
+    ///    a clear error.
     pub async fn login_hash(&self, hash: &str) -> std::result::Result<Stored, WsError> {
+        match self.login_hash_begin(hash).await? {
+            LoginStep::Done(st) => Ok(*st),
+            LoginStep::Captcha { .. } => Err(WsError::HashCaptcha),
+        }
+    }
+
+    /// Like [`Api::login_hash`], but an official-hash login that wants a CAPTCHA returns the CAPTCHA
+    /// to solve ([`Api::login_solve`] with the hash from [`official_hash`] as user name and password).
+    pub async fn login_hash_begin(&self, hash: &str) -> std::result::Result<LoginStep, WsError> {
         let hash = normalize_account_hash(hash);
         let hash = hash.as_str();
         if !valid_account_hash(hash) {
             return Err(WsError::SessionInvalid);
         }
-        let v = self.call(Method::Get, "Session", &[], Some(hash)).await?;
-        let (_, info) = parse_session(&v)?;
+        match self.call(Method::Get, "Session", &[], Some(hash)).await {
+            Ok(v) => Ok(LoginStep::Done(Box::new(Self::finish_hash_login(
+                hash, &v,
+            )?))),
+            Err(e) => match official_fallback(&e, hash) {
+                Some(official) => {
+                    log::info(
+                        TAG,
+                        "hashed login: not a session hash, using the official hash login",
+                    );
+                    match self.login_begin(&official, &official, "").await? {
+                        LoginStep::Done(st) => {
+                            Ok(LoginStep::Done(Box::new(Self::mark_hashed_login(*st)?)))
+                        }
+                        captcha => Ok(captcha),
+                    }
+                }
+                None => Err(e),
+            },
+        }
+    }
+
+    /// The stored session of a hash that `GET /Session` took directly.
+    fn finish_hash_login(hash: &str, v: &Value) -> std::result::Result<Stored, WsError> {
+        let (_, info) = parse_session(v)?;
         let st = Stored {
             auth_hash: hash.to_string(),
             username: info.username.clone(),
             info,
             ..Default::default()
         };
+        Self::mark_hashed_login(st)
+    }
+
+    /// Flag the account as a hashed one and save it (the user name of an official-hash account is
+    /// the hash itself: it is masked so it is not shown or logged).
+    fn mark_hashed_login(mut st: Stored) -> std::result::Result<Stored, WsError> {
+        st.username = display_name(&st.username);
         crate::wsaccounts::mark_hashed(&st.auth_hash);
         st.save().map_err(|e| WsError::Network(e.to_string()))?;
         log::info(TAG, &format!("hashed login: {}", st.username));
@@ -2712,6 +2795,62 @@ mod tests {
         assert!(random_text(10, false)
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn official_hash_is_0x_plus_32_hex() {
+        let hex = "0123456789abcdef0123456789ABCDEF";
+        let want = "0x0123456789abcdef0123456789abcdef";
+        assert_eq!(official_hash(hex).as_deref(), Some(want));
+        assert_eq!(official_hash(&format!("0x{hex}")).as_deref(), Some(want));
+        assert_eq!(official_hash(&format!("  {want}\n")).as_deref(), Some(want));
+        // a session hash, a wrong length and non-hex text are not official hashes
+        assert_eq!(official_hash("0123456789abcdef0123456789abcde"), None);
+        assert_eq!(official_hash("0123456789abcdef0123456789abcdef0"), None);
+        assert_eq!(official_hash("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), None);
+        assert_eq!(
+            official_hash("Xy9-session_Hash.value~with+token/chars="),
+            None
+        );
+    }
+
+    #[test]
+    fn dual_hash_login_decides_by_the_session_answer() {
+        let official = "0x0123456789abcdef0123456789abcdef";
+        let bare = "0123456789abcdef0123456789abcdef";
+        // 701 on an official hash: take the official hashed login (with the 0x form)
+        assert_eq!(
+            official_fallback(&WsError::SessionInvalid, official).as_deref(),
+            Some(official)
+        );
+        assert_eq!(
+            official_fallback(&WsError::SessionInvalid, bare).as_deref(),
+            Some(official)
+        );
+        // 701 on Sepehr's own session hash: a real invalid session, no second flow
+        assert_eq!(
+            official_fallback(
+                &WsError::SessionInvalid,
+                "Zk3dQ8vN1pLw0aXcR7tYbM5uHe2JgFoS9iKq"
+            ),
+            None
+        );
+        // any other answer is final
+        for e in [
+            WsError::Network("x".into()),
+            WsError::RateLimited,
+            WsError::Captcha,
+            WsError::Disabled("banned".into()),
+            WsError::Api(500, "x".into()),
+        ] {
+            assert_eq!(official_fallback(&e, official), None);
+        }
+        // the hash is also what the account is called: never shown or logged whole
+        let shown = display_name(official);
+        assert_eq!(shown, "hash …cdef");
+        assert!(!shown.contains("0123456789"));
+        assert_eq!(display_name("sepehruser"), "sepehruser");
+        assert!(WsError::HashCaptcha.to_string().contains("CAPTCHA"));
     }
 
     #[test]

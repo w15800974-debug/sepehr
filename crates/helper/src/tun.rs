@@ -1019,6 +1019,16 @@ fn teardown_system(name: &str, batch: Option<&str>, rp_all: Option<&str>) {
         .status();
 }
 
+/// Is this the XFRM interface of the IKEv2 backend (`sepehrike*`)?
+pub fn is_ike_iface(name: &str) -> bool {
+    ike::is_ike_name(name)
+}
+
+/// Liveness of the IKE SA for the helper's status (v0.5.5).
+pub fn ike_sa_state() -> ike::SaState {
+    ike::sa_state()
+}
+
 /// `wg show <if> latest-handshakes` → seconds since the last handshake of the peer
 /// (`None` = never completed). Only the interface name is passed; no secret is involved.
 pub fn wg_handshake_age(name: &str) -> Option<u64> {
@@ -1757,6 +1767,34 @@ mod tests {
         assert_eq!(ike::parse_vip(out), Some("10.99.0.7".parse().unwrap()));
         assert!(!ike::parse_established("sepehr-ike: #1, CONNECTING, IKEv2"));
         assert_eq!(ike::parse_vip("  local 'x' @ 192.168.1.20[4500]\n"), None);
+    }
+
+    #[test]
+    fn the_ike_sa_state_is_read_from_swanctl_list_sas() {
+        use ike::SaState;
+        let up = "sepehr-ike: #3, ESTABLISHED, IKEv2, 0a1b2c3d4e5f6071_i* 1122334455667788_r\n  local  'wsuser123' @ 192.168.1.20[4500] [10.99.0.7]\n";
+        assert_eq!(ike::sa_state_of(up), SaState::Established);
+        // the server dropped the SA quietly: no SA left, or only a half-open / closing one
+        assert_eq!(ike::sa_state_of(""), SaState::Down);
+        assert_eq!(
+            ike::sa_state_of("sepehr-ike: #4, CONNECTING, IKEv2, 0a1b_i* 0000_r\n"),
+            SaState::Down
+        );
+        assert_eq!(
+            ike::sa_state_of("sepehr-ike: #4, DELETING, IKEv2, 0a1b_i* 1122_r\n"),
+            SaState::Down
+        );
+        // another connection's SA is not ours
+        assert_eq!(
+            ike::sa_state_of("other-conn: #1, ESTABLISHED, IKEv2, a_i* b_r\n"),
+            SaState::Down
+        );
+        // the words of the helper's status
+        assert_eq!(SaState::Established.as_str(), "established");
+        assert_eq!(SaState::Down.as_str(), "down");
+        assert_eq!(SaState::Unknown.as_str(), "unknown");
+        // only `sepehrike*` interfaces are asked
+        assert!(is_ike_iface("sepehrike0") && !is_ike_iface("sepehrwg0") && !is_ike_iface(""));
     }
 
     #[test]

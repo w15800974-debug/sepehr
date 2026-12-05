@@ -433,6 +433,25 @@ pub fn tun_health_verdict(data: Option<&serde_json::Value>) -> Result<(), &'stat
     Ok(())
 }
 
+/// How many status rounds in a row may report a dead IKE SA before the session reconnects (a rekey
+/// can show the SA as not established for a moment).
+pub const IKE_DOWN_LIMIT: u8 = 2;
+
+/// The IKE SA verdict of the helper's status (v0.5.5): `Some(true)` = the SA of the `sepehrike*`
+/// interface is gone, `Some(false)` = it is established, `None` = not an IKEv2 tunnel or no answer
+/// (old helper, `swanctl` missing).
+pub fn ike_sa_down(data: Option<&serde_json::Value>) -> Option<bool> {
+    let d = data?;
+    if d["ike"].as_bool() != Some(true) {
+        return None;
+    }
+    match d["ike_sa"].as_str()? {
+        "established" => Some(false),
+        "down" => Some(true),
+        _ => None,
+    }
+}
+
 /// Replace only stage 2 and point the egress at the new port.
 async fn rotate_stage2(live: &mut Live, tx: &watch::Sender<Status>) -> Result<()> {
     let bridge_addr = live.bridges[0].addr;
@@ -905,6 +924,7 @@ async fn monitor(
     let mut n = 0u64;
     let mut jitter = 0.0f64;
     let mut prev_ping = f64::NAN;
+    let mut ike_down = 0u8;
     let _ = started;
     loop {
         tokio::select! {
@@ -965,15 +985,28 @@ async fn monitor(
                     return Exit::Reconnect("the Windscribe account ran out of data: switching account".into());
                 }
                 // TUN: hev-socks5-tunnel or the helper lease died -> do not claim "connected"
-                if live.tun && n.is_multiple_of(3) {
+                // IKEv2 is asked more often: a server that drops the SA quietly carries nothing
+                let ike_live = live.ws.as_ref().map(|w| w.ike).unwrap_or(false);
+                if live.tun && n.is_multiple_of(if ike_live { 2 } else { 3 }) {
                     if let Some(h) = live.helper.as_mut() {
                         match tokio::time::timeout(Duration::from_secs(4), h.call(&Request::Status)).await {
                             Ok(Ok(data)) => {
                                 if let Err(why) = tun_health_verdict(data.as_ref()) {
                                     return Exit::Reconnect(why.into());
                                 }
-                                if kernel && wsmode::stale(wsmode::handshake_age_of(data.as_ref())) {
-                                    return Exit::Reconnect("Windscribe stopped answering (stale WireGuard handshake)".into());
+                                match ike_sa_down(data.as_ref()) {
+                                    Some(true) => {
+                                        ike_down = ike_down.saturating_add(1);
+                                        if ike_down >= IKE_DOWN_LIMIT {
+                                            return Exit::Reconnect("Windscribe stopped answering (the IKEv2 SA is gone)".into());
+                                        }
+                                    }
+                                    Some(false) => ike_down = 0,
+                                    None => {
+                                        if kernel && wsmode::stale(wsmode::handshake_age_of(data.as_ref())) {
+                                            return Exit::Reconnect("Windscribe stopped answering (stale WireGuard handshake)".into());
+                                        }
+                                    }
                                 }
                             }
                             Ok(Err(e)) => return Exit::Reconnect(format!("lost sepehr-helper: {e}")),
@@ -1278,9 +1311,9 @@ async fn finish_establish(
         );
     }
     let mut lan = String::new();
-    if settings.lan_share && !no_bridge {
+    if settings.lan_share {
         let port = settings.bridge_port.saturating_add(1);
-        let b = bridge::start(BridgeConfig {
+        let cfg = BridgeConfig {
             listen: ([0, 0, 0, 0], port).into(),
             egress: egress.clone(),
             routes: routes.clone(),
@@ -1289,8 +1322,15 @@ async fn finish_establish(
             uplink: uplink_h.clone(),
             stats: stats.clone(),
             health: health_opt.clone(),
-        })
-        .await?;
+        };
+        // v0.5.5: Windscribe alone on the kernel tunnel has no bridge on the data path; the LAN
+        // share is then a light proxy without an upstream whose connections leave through the
+        // kernel tunnel itself (it used to stay off silently in this one mode)
+        let b = if no_bridge {
+            bridge::start_direct(cfg).await?
+        } else {
+            bridge::start(cfg).await?
+        };
         lan = format!("0.0.0.0:{} (user: sepehr)", b.addr.port());
         bridges.push(b);
     }
@@ -1457,8 +1497,10 @@ async fn finish_establish(
         s.exit_country = info.loc.clone();
         s.colo = info.colo.clone();
         s.ping_ms = info.rtt_ms as f64;
+        // the local bridge only (the LAN share of a bridge-less mode is not it)
         s.bridge = bridges
             .first()
+            .filter(|_| !no_bridge)
             .map(|b| b.addr.to_string())
             .unwrap_or_default();
         s.lan_share = lan.clone();
@@ -2032,6 +2074,31 @@ mod tests {
             super::tun_health_verdict(Some(&json!({"tun": false, "relay_alive": false}))).is_err()
         );
         assert!(super::tun_health_verdict(None).is_err());
+    }
+
+    #[test]
+    fn the_ike_sa_verdict_comes_from_the_helper_status() {
+        use super::ike_sa_down;
+        use serde_json::json;
+        let st = |sa: serde_json::Value| json!({"tun": true, "relay_alive": true, "wg": true, "wg_handshake_age": 0, "ike": true, "ike_sa": sa});
+        assert_eq!(ike_sa_down(Some(&st(json!("established")))), Some(false));
+        assert_eq!(ike_sa_down(Some(&st(json!("down")))), Some(true));
+        // no verdict: swanctl missing, a word we do not know, no field
+        assert_eq!(ike_sa_down(Some(&st(json!("unknown")))), None);
+        assert_eq!(ike_sa_down(Some(&st(json!("weird")))), None);
+        assert_eq!(ike_sa_down(Some(&st(json!(null)))), None);
+        // WireGuard / hev (`ike: false`) and an old helper (no field) are judged by the handshake
+        assert_eq!(
+            ike_sa_down(Some(&json!({"tun": true, "ike": false, "ike_sa": null}))),
+            None
+        );
+        assert_eq!(
+            ike_sa_down(Some(&json!({"tun": true, "relay_alive": true}))),
+            None
+        );
+        assert_eq!(ike_sa_down(None), None);
+        // one dead report may be a rekey; the second in a row reconnects
+        const { assert!(super::IKE_DOWN_LIMIT >= 2) };
     }
 
     #[test]

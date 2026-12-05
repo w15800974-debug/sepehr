@@ -531,6 +531,52 @@ pub fn parse_established(out: &str) -> bool {
         .any(|l| l.contains(CONN) && l.contains("ESTABLISHED"))
 }
 
+/// Liveness of the IKE SA (v0.5.5), as the status reports it for `sepehrike*` interfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaState {
+    /// `swanctl --list-sas` shows the connection as `ESTABLISHED`.
+    Established,
+    /// The SA is gone (the server dropped it quietly, DPD cleared it) or charon no longer answers.
+    Down,
+    /// It could not be asked (`swanctl` is not there): no verdict, never a reason to reconnect.
+    Unknown,
+}
+
+impl SaState {
+    /// The word of the helper's status (`ike_sa`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SaState::Established => "established",
+            SaState::Down => "down",
+            SaState::Unknown => "unknown",
+        }
+    }
+}
+
+/// The verdict of a successful `swanctl --list-sas --ike sepehr-ike`: anything but an
+/// `ESTABLISHED` line (no SA at all, `CONNECTING`, `DELETING`, ...) is a tunnel that carries nothing.
+pub fn sa_state_of(out: &str) -> SaState {
+    if parse_established(out) {
+        SaState::Established
+    } else {
+        SaState::Down
+    }
+}
+
+/// Ask charon. A `swanctl` that runs but fails means charon is gone (the SA with it); a `swanctl`
+/// that cannot be started at all says nothing about the SA.
+pub fn sa_state() -> SaState {
+    match Command::new("swanctl")
+        .args(["--list-sas", "--ike", CONN])
+        .stderr(Stdio::null())
+        .output()
+    {
+        Err(_) => SaState::Unknown,
+        Ok(o) if !o.status.success() => SaState::Down,
+        Ok(o) => sa_state_of(&String::from_utf8_lossy(&o.stdout)),
+    }
+}
+
 fn list_sas() -> Option<String> {
     let o = Command::new("swanctl")
         .args(["--list-sas", "--ike", CONN])
@@ -545,8 +591,11 @@ fn list_sas() -> Option<String> {
 /// "Handshake age" for the shared status: 0 while the SA is up, [`DEAD_AGE`] when it is not
 /// (the session then treats the tunnel as dead, like a stale WireGuard handshake).
 pub fn age() -> Option<u64> {
-    let out = list_sas()?;
-    Some(if parse_established(&out) { 0 } else { DEAD_AGE })
+    match sa_state() {
+        SaState::Established => Some(0),
+        SaState::Down => Some(DEAD_AGE),
+        SaState::Unknown => None,
+    }
 }
 
 pub fn terminate() {

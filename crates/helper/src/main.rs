@@ -146,11 +146,19 @@ fn handle(st: Arc<State>, stream: UnixStream) {
                         .flatten()
                 });
                 let is_wg = g.as_ref().map(|a| a.tun.is_wg()).unwrap_or(false);
+                // v0.5.5: IKEv2 (`sepehrike*`) also reports whether its IKE SA is alive, so a
+                // server that dropped the tunnel quietly is noticed
+                let ike_sa = g
+                    .as_ref()
+                    .filter(|a| tun::is_ike_iface(&a.params.tun_name))
+                    .map(|_| tun::ike_sa_state().as_str());
                 Response::data(serde_json::json!({
                     "tun": g.is_some(),
                     "relay_alive": alive,
                     "wg": is_wg,
                     "wg_handshake_age": wg_age,
+                    "ike": ike_sa.is_some(),
+                    "ike_sa": ike_sa,
                 }))
             }
             Ok(Request::Up(p)) => {

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.5.5 — 2026-12-12 (both kinds of account hash, IKE SA liveness, LAN share in every mode)
+
+### Fixed — hashed login accepts the official hash too (`crates/core/src/windscribe.rs`)
+`login_hash` only sent `GET /Session`, which takes Sepehr's own `session_auth_hash` but answers `701 SessionInvalid` to the
+hash of windscribe.com/signup (`0x` + 32 hex digits). Both kinds are now accepted: `GET /Session` is tried first and its answer is
+returned as it is; on a 701 for a hash of the official shape the official hashed login runs, as in Windscribe's own apps (the
+hash is the user name *and* the password of `AuthToken/login` + `POST /Session`, app-version ladder included). A CAPTCHA, 2FA,
+rate-limit or ban comes back as a clear error (`WsError::HashCaptcha`, `Need2fa`, ...); `login_hash_begin` hands the CAPTCHA to
+a UI that can solve it. The hash is never logged: the account of an official hash is shown as `hash …abcd`.
+
+### Improved — IKE_SA liveness in the helper and the monitor (`crates/helper`, `crates/core/src/session.rs`)
+`Request::Status` now reports `ike` and `ike_sa` (`established` / `down` / `unknown`, from `swanctl --list-sas --ike sepehr-ike`)
+for `sepehrike*` interfaces, next to `wg_handshake_age`. The monitor asks every 2 s on IKEv2 (3 s otherwise) and reconnects after two
+dead reports in a row (a rekey may show one), so a server that drops the SA quietly is noticed fast. An unanswerable `swanctl` is
+"unknown" and never a reason to reconnect; a failing `swanctl` (charon gone) is "down".
+
+### Fixed — `lan_share` with Windscribe alone on the kernel tunnel (`crates/core/src/session.rs`, `bridge.rs`)
+`!no_bridge` kept the LAN share silently off in "Windscribe alone + TUN". With it on, a light stand-alone proxy
+(`bridge::start_direct`) now listens on `0.0.0.0` (password required, as always); it has no upstream, its connections are opened
+directly and leave through the kernel tunnel. Ads stay blocked, LAN guests cannot reach private addresses (a name resolving into the
+LAN is refused too). The LAN share works in all four connection modes.
+
+### Tests
+Official-hash detection, the dual-login decision and the hash masking; the IKE SA states of `swanctl --list-sas` and the status
+verdict; the direct bridge (no upstream, ad block, LAN password).
+
 ## 0.5.4 — 2026-12-11 (faster connect: raced Aether instance reused, Windscribe port cache, lighter IKEv2 CA handling)
 
 ### Improved — Aether race: the winner is used as it is (`crates/core/src/session.rs`)

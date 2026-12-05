@@ -61,10 +61,24 @@ impl Drop for BridgeHandle {
 
 struct Ctx {
     cfg: BridgeConfig,
+    /// v0.5.5: no upstream proxy; what would go to the egress connects directly instead (the kernel
+    /// tunnel of Windscribe-alone mode carries it out). Ads stay blocked, LAN guests stay out of the LAN.
+    direct: bool,
 }
 
 /// Bind and serve. Refuses a non-loopback listener without a password.
 pub async fn start(cfg: BridgeConfig) -> anyhow::Result<BridgeHandle> {
+    start_with(cfg, false).await
+}
+
+/// A light stand-alone proxy without an upstream (v0.5.5): `cfg.egress` is not used, every connection
+/// the router would send "through the tunnel" is opened directly, so it leaves through the kernel
+/// tunnel (Windscribe alone on Kernel WireGuard / IKEv2, where no bridge is on the data path).
+pub async fn start_direct(cfg: BridgeConfig) -> anyhow::Result<BridgeHandle> {
+    start_with(cfg, true).await
+}
+
+async fn start_with(cfg: BridgeConfig, direct: bool) -> anyhow::Result<BridgeHandle> {
     if !cfg.listen.ip().is_loopback() && cfg.auth.is_none() {
         anyhow::bail!(
             "refusing to share the bridge on {} without a password",
@@ -74,7 +88,7 @@ pub async fn start(cfg: BridgeConfig) -> anyhow::Result<BridgeHandle> {
     let listener = TcpListener::bind(cfg.listen).await?;
     let addr = listener.local_addr()?;
     let (tx, mut rx) = tokio::sync::watch::channel(false);
-    let ctx = Arc::new(Ctx { cfg });
+    let ctx = Arc::new(Ctx { cfg, direct });
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -136,6 +150,9 @@ async fn open(ctx: &Ctx, target: &Target, from_lan: bool) -> Result<TcpStream, u
             verdict = Verdict::Direct;
         }
     }
+    if ctx.direct && verdict == Verdict::Proxy {
+        verdict = Verdict::Direct;
+    }
     match verdict {
         Verdict::Block => {
             ctx.cfg.stats.blocked.fetch_add(1, Ordering::Relaxed);
@@ -152,6 +169,10 @@ async fn open(ctx: &Ctx, target: &Target, from_lan: bool) -> Result<TcpStream, u
                     it.find(|a| a.is_ipv4()).ok_or(0x04u8)?
                 }
             };
+            // a name that resolves into the LAN must not let a guest reach it (DNS rebinding)
+            if from_lan && is_private(addr.ip()) {
+                return Err(0x02);
+            }
             match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr)).await {
                 Ok(Ok(s)) => Ok(s),
                 Ok(Err(_)) => Err(0x05),
@@ -585,6 +606,76 @@ mod tests {
         )
         .await;
         assert!(matches!(r, Err(SocksError::Rep(2))));
+    }
+
+    #[tokio::test]
+    async fn the_direct_bridge_has_no_upstream_but_keeps_its_guards() {
+        // an echo server the bridge must reach by itself (the "egress" below is dead)
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = echo.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut b = [0u8; 16];
+                    while let Ok(n) = s.read(&mut b).await {
+                        if n == 0 || s.write_all(&b[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let mut routes = RouteIndex::load(false, true);
+        routes.ads = crate::routes::DomainSet::parse("ads.example\n");
+        let routes = Arc::new(routes);
+        let cfg = |listen: &str, auth: Option<(String, String)>| BridgeConfig {
+            listen: listen.parse().unwrap(),
+            egress: Arc::new(RwLock::new(dead)),
+            routes: routes.clone(),
+            auth,
+            shim: None,
+            uplink: Uplink::new(),
+            stats: Arc::new(Stats::default()),
+            health: None,
+        };
+        // a name that is not private-by-address: it goes out directly, not to the dead egress
+        let b = start_direct(cfg("127.0.0.1:0", None)).await.unwrap();
+        let mut s = socks::connect_via(
+            b.addr,
+            &Target::Domain("localhost".into(), echo_port),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        s.write_all(b"ping").await.unwrap();
+        let mut r = [0u8; 4];
+        s.read_exact(&mut r).await.unwrap();
+        assert_eq!(&r, b"ping");
+        // the same request through the normal bridge needs its upstream and fails without it
+        let n = start(cfg("127.0.0.1:0", None)).await.unwrap();
+        assert!(socks::connect_via(
+            n.addr,
+            &Target::Domain("localhost".into(), echo_port),
+            Duration::from_secs(3),
+        )
+        .await
+        .is_err());
+        // ads stay blocked
+        let r = socks::connect_via(
+            b.addr,
+            &Target::Domain("x.ads.example".into(), 80),
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(matches!(r, Err(SocksError::Rep(2))));
+        // and a LAN listener still needs a password
+        assert!(start_direct(cfg("0.0.0.0:0", None)).await.is_err());
+        let lan = start_direct(cfg("0.0.0.0:0", Some(("sepehr".into(), "secret1".into()))))
+            .await
+            .unwrap();
+        lan.stop();
     }
 
     #[tokio::test]
