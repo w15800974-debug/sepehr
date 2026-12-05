@@ -57,7 +57,7 @@ pub fn strongswan_installed() -> bool {
 }
 
 /// Exact packages to install, per distribution family (shown to the user).
-pub const INSTALL_HINT: &str = "Debian/Ubuntu: sudo apt install strongswan-swanctl charon-systemd libcharon-extauth-plugins · Fedora: sudo dnf install strongswan · Arch: sudo pacman -S strongswan";
+pub const INSTALL_HINT: &str = "Debian/Ubuntu: sudo apt install strongswan-swanctl charon-systemd libcharon-extauth-plugins libcharon-extra-plugins · Fedora: sudo dnf install strongswan · Arch: sudo pacman -S strongswan";
 
 /// What the session knows when it picks the protocol.
 #[derive(Debug, Clone, Copy)]

@@ -1,4 +1,4 @@
-//! Windscribe IKEv2 through strongSwan (`swanctl` + charon), v0.5.2.
+//! Windscribe IKEv2 through strongSwan (`swanctl` + charon), v0.5.3.
 //!
 //! Route-based: an XFRM interface (`sepehrike0`, `if_id`) carries the traffic, so the same policy
 //! routing, bypass set, DNS guard, IPv6 rejection and kill switch as `sepehrwg0` apply.
@@ -15,6 +15,9 @@
 //!   child); otherwise the next strategy is tried. Plugin warnings never hide the real error.
 //! * v0.5.2: the plugin check no longer demands a literal `md4` plugin: MD4/DES for `eap-mschapv2` also
 //!   come from `openssl` (legacy provider) or `gcrypt` on current Debian/Ubuntu/Fedora/Arch.
+//! * v0.5.3: the node rule is installed once (before `--initiate`); the second batch no longer repeats it
+//!   (`RTNETLINK answers: File exists`). `eap-identity` (Debian/Ubuntu `libcharon-extra-plugins`) is checked
+//!   too, and a failed `swanctl --initiate` keeps the *end* of its output, where the real cause is.
 use super::*;
 
 pub const CONN: &str = "sepehr-ike";
@@ -170,12 +173,23 @@ pub fn clean_swanctl_text(text: &str) -> String {
         .filter(|l| !l.is_empty() && !is_plugin_noise(l))
         .collect::<Vec<_>>()
         .join("; ");
-    if joined.chars().count() > 500 {
-        let cut: String = joined.chars().take(500).collect();
-        format!("{cut}…")
-    } else {
-        joined
+    clip_keep_tail(&joined)
+}
+
+/// Longest text of a swanctl error; the first [`KEEP_HEAD`] and the last [`KEEP_TAIL`] chars are kept.
+const KEEP_HEAD: usize = 160;
+const KEEP_TAIL: usize = 480;
+
+/// A long text keeps its beginning and, above all, its **end**: for `swanctl --initiate` the first
+/// lines are the routine IKE_SA_INIT exchange, the real cause is written last.
+pub fn clip_keep_tail(text: &str) -> String {
+    let n = text.chars().count();
+    if n <= KEEP_HEAD + KEEP_TAIL {
+        return text.to_string();
     }
+    let head: String = text.chars().take(KEEP_HEAD).collect();
+    let tail: String = text.chars().skip(n - KEEP_TAIL).collect();
+    format!("{head} … {tail}")
 }
 
 /// Did `swanctl --load-all` register the connection? Judged by its own output, never by the exit
@@ -205,6 +219,9 @@ pub fn parse_conns(out: &str) -> (bool, bool) {
     (has(CONN), has(CHILD))
 }
 
+/// EAP-MSCHAPv2 first asks for the identity: the `eap-identity` plugin (Debian/Ubuntu: `libcharon-extra-plugins`).
+pub const EAP_IDENTITY: &str = "eap-identity";
+
 /// The name reported when charon has no crypto provider for the MD4/DES that EAP-MSCHAPv2 needs.
 pub const CRYPTO_PROVIDER: &str = "md4|openssl|gcrypt";
 /// Plugins that can provide MD4 (and DES) for `eap-mschapv2`. Older strongSwan builds ship a
@@ -228,6 +245,9 @@ pub fn missing_plugins(stats: &str) -> Vec<&'static str> {
     if !have.contains(&"eap-mschapv2") {
         missing.push("eap-mschapv2");
     }
+    if !have.contains(&EAP_IDENTITY) {
+        missing.push(EAP_IDENTITY);
+    }
     if !MD4_PROVIDERS.iter().any(|p| have.contains(p)) {
         missing.push(CRYPTO_PROVIDER);
     }
@@ -240,6 +260,11 @@ pub fn missing_plugins_error(missing: &[&str]) -> String {
     if missing.contains(&"eap-mschapv2") {
         hints.push(
             "eap-mschapv2: Debian/Ubuntu: sudo apt install libcharon-extauth-plugins; Fedora: sudo dnf install strongswan; Arch: sudo pacman -S strongswan",
+        );
+    }
+    if missing.contains(&EAP_IDENTITY) {
+        hints.push(
+            "eap-identity: Debian/Ubuntu: sudo apt install libcharon-extra-plugins; Fedora: sudo dnf install strongswan; Arch: sudo pacman -S strongswan",
         );
     }
     if missing.contains(&CRYPTO_PROVIDER) {
@@ -534,7 +559,10 @@ pub fn up_ike(p: &UpParams, k: &IkeParams, rp_all: Option<String>, dns: Ipv4Addr
         })?;
         load_conf(k)?;
         // the IKE/ESP packets must reach the node outside the tunnel before the SA exists
-        ip_batch(&server_rule(k, true), false)?;
+        // (a stale rule of a crashed run is dropped first, so the add can never hit `File exists`)
+        let (server_up, rest_up) = ike_up_batches(p, k);
+        let _ = ip_batch(&server_rule(k, false), true);
+        ip_batch(&server_up, false)?;
         swanctl_run(
             &[
                 "--initiate",
@@ -574,7 +602,7 @@ pub fn up_ike(p: &UpParams, k: &IkeParams, rp_all: Option<String>, dns: Ipv4Addr
             ],
         )?;
         nft_apply(&nft_route(p, sepehr_gid()))?;
-        ip_batch(&route_batch(p, true), false)?;
+        ip_batch(&rest_up, false)?;
         nft_apply(&nft_main(p))?;
         if p.kill_switch {
             nft_apply(&nft_killswitch(p))?;
@@ -605,7 +633,14 @@ pub fn up_ike(p: &UpParams, k: &IkeParams, rp_all: Option<String>, dns: Ipv4Addr
     }
 }
 
-/// `ip rule` that keeps IKE/ESP to the node out of the tunnel (also part of [`route_batch`]).
+/// The two `ip -batch` files `up_ike` installs, in order: the node rule (before `swanctl --initiate`)
+/// and the rest of the policy routing (after the SA is up). Together they hold every rule of
+/// `route_batch(p, true)` exactly once: the node rule must not be in both (v0.5.3 fix).
+pub fn ike_up_batches(p: &UpParams, k: &IkeParams) -> (String, String) {
+    (server_rule(k, true), route_batch_base(p, true))
+}
+
+/// `ip rule` that keeps IKE/ESP to the node out of the tunnel (part of the teardown set [`route_batch`], not of the second install batch).
 pub fn server_rule(k: &IkeParams, add: bool) -> String {
     format!(
         "rule {} priority {} to {}/32 lookup main\n",

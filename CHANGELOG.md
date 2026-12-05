@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.3 — 2026-12-10 (IKEv2: duplicate `ip rule` fix)
+
+### Fixed — IKEv2: `RTNETLINK answers: File exists` right after a successful handshake
+In the real v0.5.2 test on Ubuntu, authentication and the IKEv2 connection to Windscribe succeeded, but the helper then stopped with
+`ikev2 failed: ip -4 -batch /run/sepehr/up.batch failed: RTNETLINK answers: File exists` (`up.batch:5`).
+
+**Cause.** `up_ike` installs `rule add priority 80 to <node>/32 lookup main` before `swanctl --initiate`, and the second install
+(`route_batch(p, true)`) contained the very same rule again, so the kernel refused the duplicate and the whole tunnel was torn down.
+
+**Fix.** The node rule (`PRIO_IKE_SERVER`) is installed exactly once. `route_batch(p, true)` is split into `route_batch_base` (everything
+except the node rule) and the node rule; `ike::ike_up_batches` returns the two install batches `up_ike` runs. The teardown set
+(`route_batch(p, false)`, `state.json`, the error path, `down`) still deletes the node rule. A rule left by a crashed run is dropped
+before the first add. Unit test `ike_up_installs_the_node_rule_exactly_once` guards against any duplicated rule.
+
+### Fixed — IKEv2: the `eap-identity` plugin
+Besides `libcharon-extauth-plugins` (`eap-mschapv2`), EAP-MSCHAPv2 needs `eap-identity` from `libcharon-extra-plugins` on Debian/Ubuntu.
+The plugin check now requires it and names the package (Fedora/Arch: `strongswan`); `INSTALL_HINT` and the Persian UI messages list it.
+
+### Improved — error text of `swanctl --initiate`
+Long error texts keep their beginning **and their end** (the real cause is printed last) instead of only the first 500 characters, which
+were the routine IKE_SA_INIT lines. Passwords and user names stay redacted.
+
 ## 0.5.2 — 2026-12-09 (IKEv2 plugin check fix for Ubuntu/Debian)
 
 ### Fixed — IKEv2: `charon lacks the plugin(s) md4`

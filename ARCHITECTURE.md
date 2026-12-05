@@ -165,6 +165,14 @@ after the load and by `cleanup`. `clean_swanctl_text` strips `plugin '…': fail
 `missing_plugins` checks `swanctl --stats` for `eap-mschapv2`/`md4`. **Hashes:** `windscribe::normalize_account_hash` accepts the
 official `authHash` (= `session_auth_hash`) as pasted (`Bearer …`, `authHash=…`, quotes) before `login_hash`.
 
+## v0.5.3
+
+**One owner per `ip rule`.** The node rule (`PRIO_IKE_SERVER`) belongs to the connect phase of `up_ike`: it is added before
+`swanctl --initiate` (after a best-effort delete of a stale copy) and `ike::ike_up_batches` guarantees that the later batch
+(`route_batch_base`) does not repeat it. Teardown uses `route_batch(p, false)`, which includes the node rule, so `down`, `state.json`
+and the error path still remove it. `missing_plugins` also demands `eap-identity`; `clean_swanctl_text` keeps head and tail of long
+texts (`clip_keep_tail`).
+
 ## v0.5.2
 
 **Plugin check follows the crypto, not a name.** `ike::missing_plugins` wants `eap-mschapv2` plus one MD4/DES provider out of

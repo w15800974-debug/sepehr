@@ -222,7 +222,21 @@ pub fn hev_config(p: &UpParams, relay: SocketAddr) -> String {
 /// thousands of `ip rule to <cidr>` entries are slow to install, slow to walk
 /// and can make `ip -batch` fail half-way. They live in an nftables interval
 /// set ([`nft_route`]) that marks the packets, and one rule routes the mark.
+///
+/// For IKEv2 this is [`route_batch_base`] plus the `PRIO_IKE_SERVER` rule: the full set, used by
+/// every teardown (`down`, `state.json`, cleanup). [`ike::up_ike`] installs the server rule
+/// *before* `swanctl --initiate` and therefore adds only [`route_batch_base`] afterwards (v0.5.3:
+/// adding it twice made the kernel answer `RTNETLINK answers: File exists`).
 pub fn route_batch(p: &UpParams, add: bool) -> String {
+    let mut b = route_batch_base(p, add);
+    if let Some(k) = &p.ike {
+        b.push_str(&ike::server_rule(k, add));
+    }
+    b
+}
+
+/// [`route_batch`] without the IKE node rule (`PRIO_IKE_SERVER`), which has its own lifecycle.
+fn route_batch_base(p: &UpParams, add: bool) -> String {
     let verb = if add { "add" } else { "del" };
     let mut b = String::new();
     b.push_str(&format!(
@@ -246,9 +260,6 @@ pub fn route_batch(p: &UpParams, add: bool) -> String {
                 "rule {verb} priority {PRIO_TUNNEL_INTERNAL} to {c} lookup {TABLE}\n"
             ));
         }
-    }
-    if let Some(k) = &p.ike {
-        b.push_str(&ike::server_rule(k, add));
     }
     b
 }
@@ -1673,6 +1684,45 @@ mod tests {
         );
     }
 
+    /// v0.5.3 regression: the node rule was added before `--initiate` and again by the second
+    /// batch, and the kernel answered `RTNETLINK answers: File exists`. Whatever `up_ike` installs,
+    /// every rule must occur exactly once, while the teardown still removes the node rule.
+    #[test]
+    fn ike_up_installs_the_node_rule_exactly_once() {
+        let p = up_ike_params();
+        let k = p.ike.clone().unwrap();
+        let (first, second) = ike::ike_up_batches(&p, &k);
+        let rule = "rule add priority 80 to 185.1.2.3/32 lookup main";
+        let installed = format!("{first}{second}");
+        assert_eq!(installed.matches(rule).count(), 1, "{installed}");
+        assert!(
+            first.contains(rule) && !second.contains(" priority 80 "),
+            "{second}"
+        );
+        // no rule line at all is installed twice
+        let mut seen = std::collections::HashSet::new();
+        for l in installed.lines() {
+            assert!(seen.insert(l.to_string()), "duplicated: {l}");
+        }
+        // the two batches together are exactly the full up set
+        let mut a: Vec<&str> = installed.lines().collect();
+        let full = route_batch(&p, true);
+        let mut b: Vec<&str> = full.lines().collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b);
+        // teardown (down / state.json / cleanup) still deletes the node rule, once
+        let down = route_batch(&p, false);
+        assert_eq!(
+            down.matches("rule del priority 80 to 185.1.2.3/32 lookup main")
+                .count(),
+            1
+        );
+        // the non-IKE modes never touch it
+        let w = ws_params("10.255.255.3", &["10.0.0.0/8"]);
+        assert!(!route_batch(&w, true).contains(" priority 80 "));
+    }
+
     #[test]
     fn ike_routing_keeps_the_node_outside_the_tunnel_and_the_resolver_inside() {
         let p = up_ike_params();
@@ -1753,7 +1803,7 @@ mod tests {
             "initiate failed: CHILD_SA config 'sepehr-child' not found"
         );
         assert_eq!(ike::clean_swanctl_text(NOISE), "");
-        assert!(ike::clean_swanctl_text(&"x".repeat(900)).chars().count() <= 501);
+        assert!(ike::clean_swanctl_text(&"x".repeat(900)).chars().count() <= 645);
     }
 
     #[test]
@@ -1775,13 +1825,13 @@ mod tests {
         let bad = "loaded plugins: charon aes sha2 kernel-netlink\n";
         assert_eq!(
             ike::missing_plugins(bad),
-            vec!["eap-mschapv2", ike::CRYPTO_PROVIDER]
+            vec!["eap-mschapv2", ike::EAP_IDENTITY, ike::CRYPTO_PROVIDER]
         );
         assert!(ike::missing_plugins("uptime: 5 seconds\n").is_empty());
     }
 
     /// The real `swanctl --stats` of Ubuntu: no `md4` plugin, MD4/DES come from openssl/gcrypt.
-    const UBUNTU_STATS: &str = "uptime: 2 hours, since Dec 08 04:11:02 2026\nworker threads: 16 of 16 idle, 5/0/0/0 working, job queue: 0/0/0/0, scheduled: 3\nloaded plugins: charon-systemd test-vectors ldap pkcs11 tpm aesni aes rc2 sha2 sha1 md5 mgf1 rdrand random nonce x509 revocation constraints pubkey pkcs1 pkcs7 pkcs12 pgp dnskey sshkey pem openssl gcrypt pkcs8 af-alg fips-prf gmp curve25519 agent chapoly xcbc cmac hmac kdf ctr ccm gcm drbg curl attr kernel-netlink resolve socket-default connmark vici updown eap-mschapv2 xauth-generic counters\n";
+    const UBUNTU_STATS: &str = "uptime: 2 hours, since Dec 08 04:11:02 2026\nworker threads: 16 of 16 idle, 5/0/0/0 working, job queue: 0/0/0/0, scheduled: 3\nloaded plugins: charon-systemd test-vectors ldap pkcs11 tpm aesni aes rc2 sha2 sha1 md5 mgf1 rdrand random nonce x509 revocation constraints pubkey pkcs1 pkcs7 pkcs12 pgp dnskey sshkey pem openssl gcrypt pkcs8 af-alg fips-prf gmp curve25519 agent chapoly xcbc cmac hmac kdf ctr ccm gcm drbg curl attr kernel-netlink resolve socket-default connmark vici updown eap-identity eap-mschapv2 xauth-generic counters\n";
 
     #[test]
     fn ubuntu_without_a_md4_plugin_is_healthy() {
@@ -1791,15 +1841,51 @@ mod tests {
     #[test]
     fn any_md4_provider_is_enough() {
         for p in ["md4", "openssl", "gcrypt"] {
-            let s = format!("loaded plugins: charon aes sha2 {p} eap-mschapv2 vici\n");
+            let s = format!("loaded plugins: charon aes sha2 {p} eap-mschapv2 eap-identity vici\n");
             assert!(ike::missing_plugins(&s).is_empty(), "{p}");
         }
         // only the provider, a similar name is not enough
-        let s = "loaded plugins: charon aes sha2 eap-mschapv2 vici\n";
+        let s = "loaded plugins: charon aes sha2 eap-mschapv2 eap-identity vici\n";
         assert_eq!(ike::missing_plugins(s), vec![ike::CRYPTO_PROVIDER]);
         // eap-mschapv2 is still a must, whatever provides the crypto
         let s = "loaded plugins: charon aes sha2 openssl gcrypt vici eap-identity\n";
         assert_eq!(ike::missing_plugins(s), vec!["eap-mschapv2"]);
+    }
+
+    #[test]
+    fn eap_identity_is_checked_and_its_package_named() {
+        // the real Ubuntu case of the v0.5.2 test: libcharon-extauth-plugins alone is not enough
+        let s = "loaded plugins: charon aes sha2 openssl gcrypt vici eap-mschapv2\n";
+        assert_eq!(ike::missing_plugins(s), vec![ike::EAP_IDENTITY]);
+        let e = ike::missing_plugins_error(&[ike::EAP_IDENTITY]);
+        assert!(
+            e.contains("eap-identity")
+                && e.contains("libcharon-extra-plugins")
+                && e.contains("dnf")
+                && e.contains("pacman"),
+            "{e}"
+        );
+        assert!(!e.contains("MD4/DES"));
+        assert!(sepehr_core::wsproto::INSTALL_HINT.contains("libcharon-extra-plugins"));
+        assert!(sepehr_core::wsproto::INSTALL_HINT.contains("libcharon-extauth-plugins"));
+    }
+
+    #[test]
+    fn a_long_failure_keeps_its_end_where_the_cause_is() {
+        let mut t = String::new();
+        for i in 0..40 {
+            t.push_str(&format!("[IKE] IKE_SA_INIT step {i} routine line\n"));
+        }
+        t.push_str("initiate failed: establishing connection 'sepehr-ike' failed: EAP method EAP_MSCHAPV2 selected but not supported\n");
+        let c = ike::clean_swanctl_text(&t);
+        assert!(c.contains("IKE_SA_INIT step 0"), "{c}");
+        assert!(
+            c.ends_with("EAP method EAP_MSCHAPV2 selected but not supported"),
+            "{c}"
+        );
+        assert!(c.chars().count() <= 645);
+        // a short text is untouched
+        assert_eq!(ike::clip_keep_tail("short"), "short");
     }
 
     #[test]
