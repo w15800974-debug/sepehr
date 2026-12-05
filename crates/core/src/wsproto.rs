@@ -266,6 +266,30 @@ pub async fn probe_wireguard(
     ok.then_some(ms)
 }
 
+/// [`probe_wireguard`] on several ports at once: the first port that answers wins (the others are
+/// dropped, which stops their throw-away engines). Returns the port and the time in ms.
+pub async fn probe_wireguard_ports(
+    cfg: &WgConfig,
+    ports: &[u16],
+    dns: Ipv4Addr,
+    wait: Duration,
+) -> Option<(u16, u64)> {
+    let mut set = tokio::task::JoinSet::new();
+    for &p in ports {
+        let c = cfg.clone();
+        set.spawn(async move { probe_wireguard(&c, p, dns, wait).await.map(|ms| (p, ms)) });
+    }
+    let mut best = None;
+    while let Some(r) = set.join_next().await {
+        if let Ok(Some(hit)) = r {
+            best = Some(hit);
+            break;
+        }
+    }
+    set.shutdown().await;
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,7 +5,7 @@
 set -e
 getent group sepehr >/dev/null || groupadd -r sepehr || true
 if command -v setcap >/dev/null 2>&1; then setcap cap_net_admin+ep /usr/libexec/sepehr/aether || true; fi
-# IKEv2 (route-based, XFRM interface): load the module now; the unit itself cannot (ProtectKernelModules=yes)
+# IKEv2 (route-based, XFRM interface): load the module now; the unit itself cannot (the unit has no CAP_SYS_MODULE; ProtectKernelModules was dropped in v0.5.4 so the kernel may auto-load it too)
 modprobe -q xfrm_interface 2>/dev/null || true
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true

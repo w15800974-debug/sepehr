@@ -467,7 +467,7 @@ async fn hot_add_psiphon(
     live.health.reset();
     let mut p = Psiphon::new(PsiphonSpec {
         bin,
-        upstream: format!("socks5://127.0.0.1:{STAGE1_PORT}"),
+        upstream: format!("socks5://{}", live.stage1),
         local_port: PSIPHON_LOCAL_PORT,
     })
     .with_health(live.health.clone());
@@ -1062,7 +1062,8 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
     }
 
     // ---- stage 1 -----------------------------------------------------------
-    let stage1: SocketAddr = ([127, 0, 0, 1], STAGE1_PORT).into();
+    // the address of Aether's SOCKS5: 1819, or (v0.5.4) the race port of the winning instance
+    let mut stage1: SocketAddr = ([127, 0, 0, 1], STAGE1_PORT).into();
     let mut engine: Option<Engine> = None;
     if let Some(bin) = aether_bin.as_ref() {
         say(tx, Phase::Connecting, "stage 1: Aether (anti-DPI)…");
@@ -1071,6 +1072,7 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
             s.tactic = tactic.id.to_string();
             s.stage1 = true;
         });
+        stage1 = e.addr();
         engine = Some(e);
     }
     // on any later failure: tear down what exists
@@ -1112,7 +1114,7 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
         );
         let mut p = Psiphon::new(PsiphonSpec {
             bin,
-            upstream: format!("socks5://127.0.0.1:{STAGE1_PORT}"),
+            upstream: format!("socks5://{stage1}"),
             local_port: PSIPHON_LOCAL_PORT,
         })
         .with_health(health.clone());
@@ -1135,11 +1137,7 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
         say(
             tx,
             Phase::Connecting,
-            if use_aether {
-                "stage 2: Windscribe (WireGuard through Aether)…"
-            } else {
-                "connecting to Windscribe (WireGuard)…"
-            },
+            &windscribe_connect_text(&settings.windscribe_protocol, use_aether),
         );
         match wsmode::connect(settings, use_aether.then_some(stage1), helper.as_mut(), tun).await {
             Ok(w) => {
@@ -1588,6 +1586,21 @@ fn udp_probe() -> bool {
     s.recv_from(&mut b).is_ok()
 }
 
+/// The status/log line of the Windscribe stage with the protocol that was really chosen
+/// (`WireGuard`, `IKEv2` or `Auto`), not a fixed "WireGuard". IKEv2 never runs through Aether
+/// (`wsproto::resolve` falls back to WireGuard with a notice), so that line says WireGuard.
+pub fn windscribe_connect_text(protocol: &str, through_aether: bool) -> String {
+    if through_aether {
+        return "stage 2: Windscribe (WireGuard through Aether)…".into();
+    }
+    let name = match crate::wsproto::Protocol::parse(protocol) {
+        crate::wsproto::Protocol::WireGuard => "WireGuard",
+        crate::wsproto::Protocol::Ikev2 => "IKEv2",
+        crate::wsproto::Protocol::Auto => "Auto",
+    };
+    format!("connecting to Windscribe ({name})…")
+}
+
 fn race_ports(i: usize) -> u16 {
     RACE_BASE_PORT + i as u16
 }
@@ -1735,7 +1748,8 @@ async fn bring_up_stage1(
             break;
         }
 
-        let winner = if cands.len() > 1 {
+        let raced = cands.len() > 1;
+        let picked = if raced {
             race(
                 &cands,
                 bin,
@@ -1747,46 +1761,48 @@ async fn bring_up_stage1(
                 tx,
             )
             .await
+            .map(|(t, e)| (t, Some(e)))
         } else {
-            Some(cands[0].clone())
+            Some((cands[0].clone(), None))
         };
-        let Some(winner) = winner else {
+        let Some((winner, kept)) = picked else {
             last_err = "every raced lane failed".into();
             mem.save();
             continue;
         };
-        if cands.len() > 1 {
+        if raced {
             engine::adopt_race_gateways(&paths::aether_dir());
         }
-        // the confirming session runs on the main identity and port
-        let spec = spec_for(&winner, bin, STAGE1_PORT, false, mark, settings);
-        match try_engine(spec, &mut knowledge, &mut mem, &net, tx).await {
-            Ok(mut e) => {
-                match engine::connection_gate(
-                    ([127, 0, 0, 1], STAGE1_PORT).into(),
-                    Duration::from_secs(20),
-                )
-                .await
-                {
-                    Ok(info) => {
-                        log::info(
-                            TAG,
-                            &format!("stage 1 up via {} (exit {})", winner.id, info.loc),
-                        );
-                        mem.record_success(&net, winner.id);
-                        mem.save();
-                        publish(tx, |s| s.knowledge = knowledge.describe());
-                        return Ok((e, winner));
-                    }
-                    Err(er) => {
-                        last_err = format!("{} served but carried no traffic: {er:#}", winner.id);
-                        log::warn(TAG, &last_err);
-                        mem.record_failure(&net, winner.id);
-                        e.stop().await;
-                    }
-                }
+        // a raced winner is used as it is; a single candidate runs on the main identity and port
+        let ready = match kept {
+            Some(e) => Ok(e),
+            None => {
+                let spec = spec_for(&winner, bin, STAGE1_PORT, false, mark, settings);
+                try_engine(spec, &mut knowledge, &mut mem, &net, tx)
+                    .await
+                    .map_err(|f| f.reason)
             }
-            Err(f) => last_err = f.reason,
+        };
+        match ready {
+            Ok(mut e) => match engine::connection_gate(e.addr(), Duration::from_secs(20)).await {
+                Ok(info) => {
+                    log::info(
+                        TAG,
+                        &format!("stage 1 up via {} (exit {})", winner.id, info.loc),
+                    );
+                    mem.record_success(&net, winner.id);
+                    mem.save();
+                    publish(tx, |s| s.knowledge = knowledge.describe());
+                    return Ok((e, winner));
+                }
+                Err(er) => {
+                    last_err = format!("{} served but carried no traffic: {er:#}", winner.id);
+                    log::warn(TAG, &last_err);
+                    mem.record_failure(&net, winner.id);
+                    e.stop().await;
+                }
+            },
+            Err(reason) => last_err = reason,
         }
         mem.save();
     }
@@ -1806,7 +1822,7 @@ async fn race(
     mem: &mut Memory,
     net: &str,
     tx: &watch::Sender<Status>,
-) -> Option<Tactic> {
+) -> Option<(Tactic, Engine)> {
     say(
         tx,
         Phase::Connecting,
@@ -1961,18 +1977,48 @@ async fn race(
     }
     // a lane that served but could not carry a request is not a winner
     let ranked = plan::rank(measured.into_iter().filter(|(_, q)| q.is_some()).collect());
+    // v0.5.4: the winner's engine is not killed and re-spawned on 1819: it is handed to the session
+    // as it is (already connected, on its own race port and identity); only the losers are stopped.
+    let winner = ranked.into_iter().next();
+    let mut kept: Option<Engine> = None;
     for l in lanes.iter_mut() {
         if let Some(mut e) = l.e.take() {
-            e.stop().await;
+            let is_winner = kept.is_none() && winner.as_ref().is_some_and(|w| w.id == l.t.id);
+            if is_winner {
+                kept = Some(e);
+            } else {
+                e.stop().await;
+            }
         }
     }
-    // let the edge forget the race sessions before the real one starts
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    ranked.into_iter().next()
+    match (winner, kept) {
+        (Some(t), Some(e)) => Some((t, e)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_windscribe_log_line_names_the_chosen_protocol() {
+        assert_eq!(
+            super::windscribe_connect_text("wireguard", false),
+            "connecting to Windscribe (WireGuard)…"
+        );
+        assert_eq!(
+            super::windscribe_connect_text("ikev2", false),
+            "connecting to Windscribe (IKEv2)…"
+        );
+        assert_eq!(
+            super::windscribe_connect_text("auto", false),
+            "connecting to Windscribe (Auto)…"
+        );
+        assert_eq!(
+            super::windscribe_connect_text("ikev2", true),
+            "stage 2: Windscribe (WireGuard through Aether)…"
+        );
+    }
+
     #[test]
     fn tun_health_detects_a_dead_relay_or_lost_tun() {
         use serde_json::json;

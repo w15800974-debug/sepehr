@@ -39,16 +39,16 @@
 
 ```bash
 # Debian / Ubuntu (پیشنهادی؛ شامل Polkit برای TUN)
-sudo apt install ./sepehr_0.5.3_amd64.deb
+sudo apt install ./sepehr_0.5.4_amd64.deb
 
 # Fedora
-sudo dnf install ./sepehr-0.5.3-1.x86_64.rpm
+sudo dnf install ./sepehr-0.5.4-1.x86_64.rpm
 
 # tar.gz (با install.sh / uninstall.sh)
-tar xzf sepehr-0.5.3-linux-x86_64.tar.gz && cd sepehr-0.5.3-linux-x86_64 && sudo ./install.sh
+tar xzf sepehr-0.5.4-linux-x86_64.tar.gz && cd sepehr-0.5.4-linux-x86_64 && sudo ./install.sh
 
 # AppImage (فقط GUI؛ نیازمند libwebkit2gtk-4.1 روی سیستم)
-chmod +x Sepehr-0.5.3-x86_64.AppImage && ./Sepehr-0.5.3-x86_64.AppImage
+chmod +x Sepehr-0.5.4-x86_64.AppImage && ./Sepehr-0.5.4-x86_64.AppImage
 ```
 
 بسته‌ها `sepehr-helper.socket` را فعال می‌کنند و کاربر نصب‌کننده را به گروه `sepehr` اضافه می‌کنند (یک بار خارج و وارد شوید).
@@ -131,7 +131,7 @@ node apps/desktop/ui/check.js
 scripts/build-engines.sh       # aether (Rust)، psiphon-tunnel-core (Go)، hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.5.3
+scripts/package.sh v0.5.4
 ```
 
 ---
@@ -170,10 +170,10 @@ Aether + Windscribe you ──► Aether ──► Windscribe (WireGuard) ──
 Download from [Releases](../../releases) and verify with `SHA256SUMS.txt`.
 
 ```bash
-sudo apt install ./sepehr_0.5.3_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
-sudo dnf install ./sepehr-0.5.3-1.x86_64.rpm               # Fedora
-tar xzf sepehr-0.5.3-linux-x86_64.tar.gz && cd sepehr-0.5.3-linux-x86_64 && sudo ./install.sh
-chmod +x Sepehr-0.5.3-x86_64.AppImage && ./Sepehr-0.5.3-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
+sudo apt install ./sepehr_0.5.4_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
+sudo dnf install ./sepehr-0.5.4-1.x86_64.rpm               # Fedora
+tar xzf sepehr-0.5.4-linux-x86_64.tar.gz && cd sepehr-0.5.4-linux-x86_64 && sudo ./install.sh
+chmod +x Sepehr-0.5.4-x86_64.AppImage && ./Sepehr-0.5.4-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
 ```
 
 The packages enable `sepehr-helper.socket` and add the installing user to the group `sepehr` (log in again once).
@@ -241,7 +241,7 @@ node apps/desktop/ui/check.js
 scripts/build-engines.sh       # aether (Rust), psiphon-tunnel-core (Go), hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.5.3
+scripts/package.sh v0.5.4
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) and [CHANGELOG.md](CHANGELOG.md). Licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (published with each release);
@@ -257,6 +257,7 @@ sepehr windscribe signup                                  # create a hashed (ano
 sepehr up --ws-auto-switch off                            # default on: next account with data when one runs out
 ```
 
+- **v0.5.4 (faster connect):** the winner of the Aether race is used directly instead of being restarted on 1819; the last working Windscribe WireGuard port is cached (`0600`) and tried first, an explicit IKEv2 choice skips the WireGuard config call, and Auto also probes the cached port and port 80; IKEv2 trust anchors are written once instead of on every connection; the log line names the real protocol; `ProtectKernelModules=yes` was removed from the helper unit; four flags shrank from ~370 KB to ~3 KB.
 - **v0.5.3 fix (IKEv2):** after a successful IKEv2 handshake the helper added the node's `ip rule` (priority 80) a second time and the kernel answered `RTNETLINK answers: File exists`, which closed the tunnel. The rule is now installed once (and still removed on teardown). The plugin check also requires `eap-identity` (Debian/Ubuntu: `sudo apt install libcharon-extra-plugins`, besides `libcharon-extauth-plugins`), and a failed `swanctl --initiate` keeps the end of its output, where the real cause is.
 - **v0.5.2 fix (IKEv2, Ubuntu/Debian):** v0.5.1 refused healthy systems with `charon lacks the plugin(s) md4`. Current strongSwan packages have no separate `md4` plugin: the MD4/DES that `eap-mschapv2` needs come from `openssl` (legacy provider) or `gcrypt`. The plugin check now requires `eap-mschapv2` plus *any one* of `md4`/`openssl`/`gcrypt` (`wolfssl`/`botan` are accepted too), and when something really is missing it names the right package for Debian/Ubuntu, Fedora and Arch.
 - **v0.5.1 fix (IKEv2):** `swanctl --load-all` exits 0 even when it loaded nothing, so v0.5.0 reported `CHILD_SA config 'sepehr-child' not found`. The helper now requires `loaded connection 'sepehr-ike'`, proves it with `swanctl --list-conns`, retries through a file/`/etc/swanctl/x509ca` (AppArmor-friendly), hides `plugin '…' failed to load` noise and tells you to install `libcharon-extauth-plugins` when charon lacks `eap-mschapv2`/`md4`. `login-hash` also accepts the official 32-character hash pasted as `Bearer …` / `authHash=…`.
@@ -297,6 +298,7 @@ sepehr mode aether-windscribe                # live switch from Aether, Aether s
 
 ### فارسی — v0.5.0: IKEv2 و حالت خودکار، چند حساب، حساب هَش‌شده
 
+- **v0.5.4 (اتصال سریع‌تر):** برندهٔ مسابقهٔ اتر مستقیم استفاده می‌شود و دوباره روی ۱۸۱۹ راه نمی‌افتد؛ آخرین پورت WireGuard موفق ویندسکرایب (با دسترسی ۰۶۰۰) ذخیره و اول امتحان می‌شود، انتخاب صریح IKEv2 دیگر fetch_config وایرگارد را صدا نمی‌زند و حالت Auto پورت کش‌شده و پورت ۸۰ را هم می‌سنجد؛ گواهی‌های ریشهٔ IKEv2 فقط یک بار نوشته می‌شوند؛ متن لاگ نام پروتکل واقعی را می‌گوید؛ `ProtectKernelModules=yes` از سرویس helper حذف شد؛ حجم چهار پرچم از حدود ۳۷۰ کیلوبایت به حدود ۳ کیلوبایت رسید.
 - **رفع باگ v0.5.3 (IKEv2):** پس از برقراری موفق IKEv2، helper قانون `ip rule` سرور (اولویت ۸۰) را بار دوم اضافه می‌کرد و کرنل با `RTNETLINK answers: File exists` تونل را می‌بست. حالا این قانون فقط یک بار نصب می‌شود (و هنگام قطع همچنان حذف می‌شود). بررسی افزونه‌ها حالا `eap-identity` را هم می‌خواهد (Debian/Ubuntu: `sudo apt install libcharon-extra-plugins` علاوه بر `libcharon-extauth-plugins`) و اگر `swanctl --initiate` خطا بدهد، انتهای خروجی (علت واقعی) حفظ می‌شود.
 - **رفع باگ v0.5.2 (IKEv2، اوبونتو/دبیان):** نسخهٔ v0.5.1 سیستم‌های سالم را با خطای `charon lacks the plugin(s) md4` رد می‌کرد. در بسته‌های جدید strongSwan پلاگین جداگانه‌ای به نام `md4` وجود ندارد و MD4/DES موردنیاز `eap-mschapv2` از پلاگین `openssl` (با legacy provider) یا `gcrypt` تأمین می‌شود. حالا وجود `eap-mschapv2` به‌همراه *یکی از* `md4`/`openssl`/`gcrypt` کافی است (`wolfssl`/`botan` هم پذیرفته می‌شوند) و اگر واقعاً چیزی نباشد، بستهٔ مناسب برای دبیان/اوبونتو، فدورا و آرچ پیشنهاد می‌شود.
 - **رفع باگ v0.5.1 (IKEv2):** `swanctl --load-all` حتی وقتی چیزی لود نکند با کد ۰ خارج می‌شود و در v0.5.0 به خطای `CHILD_SA config 'sepehr-child' not found` می‌رسید. حالا helper عبارت `loaded connection 'sepehr-ike'` را لازم می‌داند، با `swanctl --list-conns` ثبتِ واقعی در charon را بررسی می‌کند، در صورت نیاز با فایل (سازگار با AppArmor) دوباره تلاش می‌کند، هشدارهای `plugin '…' failed to load` را از پیام خطا حذف می‌کند و اگر افزونهٔ `eap-mschapv2` نباشد نصب `libcharon-extauth-plugins` را پیشنهاد می‌دهد. ورود با هَش ۳۲ کاراکتری رسمی (حتی با `Bearer …` یا `authHash=…`) هم پذیرفته می‌شود.

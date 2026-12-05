@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.5.4 — 2026-12-11 (faster connect: raced Aether instance reused, Windscribe port cache, lighter IKEv2 CA handling)
+
+### Improved — Aether race: the winner is used as it is (`crates/core/src/session.rs`)
+The winning lane of the stage-1 race (on `18191`/`18192`) is no longer killed and started again on `1819`. Its engine, already
+connected and measured, becomes the session's stage 1; `Engine::addr()` is the SOCKS5 address handed to the bridges, the UDP relay,
+Windscribe-through-Aether and Psiphon (`stage1` is no longer a constant). Only the losing lanes are stopped, and the 400 ms
+"let the edge forget the race" pause is gone. A single candidate (no race) still runs on `1819`.
+
+### Improved — Windscribe connect speed (`crates/core/src/wsmode.rs`, `wsproto.rs`)
+* The last WireGuard port that worked is cached in `windscribe-wg-port` (next to the other state files, mode `0600`, written
+  atomically, only ports of `WG_PORTS` are accepted) and tried first on the next connection. A port the user chose explicitly
+  (anything but the default 443) is still respected.
+* An explicit **IKEv2** choice goes straight to IKEv2: `fetch_config` (the WireGuard API call) is only made if IKEv2 cannot be
+  prepared or fails.
+* **Auto:** `probe_wireguard_ports` probes 443, the cached port and the key alternative 80 at once; the first port that answers wins
+  and is remembered, the others are dropped.
+
+### Improved — IKEv2 trust anchors (`crates/helper/src/tun/ike.rs`)
+`ca_files()` no longer writes and deletes up to 400 `.pem` files on every connection. The files below `/run/sepehr/ca` (public
+certificates on tmpfs) are written once, stamped with a fingerprint of the system bundle and reused until the bundle changes or the
+directory is damaged. The `/etc/swanctl/x509ca` copies of the file fallback stay temporary (removed right after the load).
+
+### Fixed — status/log line of the Windscribe stage
+`connecting to Windscribe (WireGuard)…` was printed whatever protocol was chosen. It now names the selected protocol
+(`WireGuard`, `IKEv2` or `Auto`); through Aether it stays WireGuard (IKEv2 needs Windscribe alone).
+
+### Fixed — `packaging/sepehr-helper.service`
+`ProtectKernelModules=yes` is removed: it stopped the kernel from auto-loading `wireguard` / `xfrm_interface` on systems where the
+module was not loaded yet. The unit still has no `CAP_SYS_MODULE`.
+
+### Improved — size of four flags (`apps/desktop/ui/flags/`)
+`rs.svg` (178 KB), `mx.svg` (83 KB), `es.svg` (79 KB) and `hr.svg` (30 KB) are now simple hand-written SVGs of about 1 KB each
+(`viewBox="0 0 640 480"`, the national colours kept).
+
+### Tests
+Unit tests for the WireGuard port cache (private file, foreign ports refused, order, probe set), the CA cache (reused, rewritten
+on change/damage, `/etc` copies never cached) and the protocol name in the log line.
+
 ## 0.5.3 — 2026-12-10 (IKEv2: duplicate `ip rule` fix)
 
 ### Fixed — IKEv2: `RTNETLINK answers: File exists` right after a successful handshake

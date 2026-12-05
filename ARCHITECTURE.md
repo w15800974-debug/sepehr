@@ -165,6 +165,15 @@ after the load and by `cleanup`. `clean_swanctl_text` strips `plugin '…': fail
 `missing_plugins` checks `swanctl --stats` for `eap-mschapv2`/`md4`. **Hashes:** `windscribe::normalize_account_hash` accepts the
 official `authHash` (= `session_auth_hash`) as pasted (`Bearer …`, `authHash=…`, quotes) before `login_hash`.
 
+## v0.5.4
+
+**The raced Aether instance is the session.** `race()` returns `(Tactic, Engine)`: the winner keeps running on its race port
+(`18191`/`18192`) and `establish` takes `stage1 = engine.addr()` for everything that used to assume `1819` (bridges, relay, Psiphon
+upstream, `hot_add_*`). **Windscribe:** `wsmode::connect` fetches the WireGuard config only when WireGuard is (or may become) the
+protocol; the last working port lives in `windscribe-wg-port` (`0600`) and leads `ordered_ports`; the Auto probe is
+`wsproto::probe_wireguard_ports` over `probe_ports` (cached, first, 443, 80; max 3). **IKEv2:** `ike::write_cas` stamps `/run/sepehr/ca`
+so the trust anchors are written once per bundle.
+
 ## v0.5.3
 
 **One owner per `ip rule`.** The node rule (`PRIO_IKE_SERVER`) belongs to the connect phase of `up_ike`: it is added before

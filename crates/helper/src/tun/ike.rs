@@ -1,4 +1,4 @@
-//! Windscribe IKEv2 through strongSwan (`swanctl` + charon), v0.5.3.
+//! Windscribe IKEv2 through strongSwan (`swanctl` + charon), v0.5.4.
 //!
 //! Route-based: an XFRM interface (`sepehrike0`, `if_id`) carries the traffic, so the same policy
 //! routing, bypass set, DNS guard, IPv6 rejection and kill switch as `sepehrwg0` apply.
@@ -8,6 +8,7 @@
 //! * The EAP password reaches `swanctl` through a pipe the root helper creates (`--file
 //!   /dev/stdin`): no argv, no file; only if the pipe is refused a `0600` file is used for one command.
 //! * Trust anchors: the system CA bundle, split into one PEM per certificate below `/run/sepehr/ca`
+//!   (written once and reused while the bundle is unchanged, v0.5.4)
 //!   (a stricter AppArmor profile: `/etc/swanctl/x509ca/sepehr-N.pem`, removed right after the load).
 //! * v0.5.1: a `swanctl --load-all` that exits 0 but registers nothing (the Ubuntu/Debian case, with
 //!   `plugin '…': failed to load` warnings) is no longer taken for a success. The load is judged by its
@@ -118,24 +119,63 @@ pub fn split_pem(bundle: &str) -> Vec<String> {
     out
 }
 
-/// Write the system trust anchors as one file per certificate; the paths for `authorities`.
+/// Marker of a complete trust-anchor directory: the fingerprint of the bundle it was written from.
+const CA_STAMP: &str = ".sepehr-ca-stamp";
+
+/// Fingerprint of the certificates that go into the directory (deterministic: `DefaultHasher::new()`
+/// has fixed keys). Public data only.
+fn ca_stamp(pems: &[String]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    pems.hash(&mut h);
+    format!("{:016x} {}", h.finish(), pems.len())
+}
+
+/// The trust anchors as one file per certificate; the paths for `authorities`.
 /// `dir` is [`CA_DIR`] (files `N.pem`) or [`CA_ETC_DIR`] (files `sepehr-N.pem`).
+///
+/// v0.5.4: the files are written once. A directory that carries the stamp of the current system
+/// bundle and all its files is reused as it is; only a changed bundle (or a damaged directory)
+/// rewrites it. No more up to 400 writes and deletes on every connection.
 fn ca_files(dir: &str, prefix: &str) -> Vec<String> {
-    remove_ca_files(dir, prefix);
     let Some(text) = BUNDLES.iter().find_map(|b| fs::read_to_string(b).ok()) else {
+        remove_ca_files(dir, prefix);
         return vec![];
     };
+    write_cas(&text, dir, prefix)
+}
+
+/// [`ca_files`] for a given bundle text. The stamp is only used for the private tmpfs directory
+/// (`prefix` empty); below `/etc/swanctl` nothing but the certificates may lie around, and they are
+/// removed again right after the load.
+fn write_cas(text: &str, dir: &str, prefix: &str) -> Vec<String> {
+    let pems: Vec<String> = split_pem(text).into_iter().take(400).collect();
+    let paths: Vec<String> = (0..pems.len())
+        .map(|i| format!("{dir}/{prefix}{i}.pem"))
+        .collect();
+    let cached = prefix.is_empty();
+    let stamp = ca_stamp(&pems);
+    let stamp_file = Path::new(dir).join(CA_STAMP);
+    if cached
+        && fs::read_to_string(&stamp_file).ok().as_deref() == Some(stamp.as_str())
+        && paths.iter().all(|f| Path::new(f).is_file())
+    {
+        return paths;
+    }
+    remove_ca_files(dir, prefix);
     if fs::create_dir_all(dir).is_err() {
         return vec![];
     }
-    let mut paths = Vec::new();
-    for (i, pem) in split_pem(&text).iter().enumerate().take(400) {
-        let f = format!("{dir}/{prefix}{i}.pem");
-        if fs::write(&f, pem).is_ok() {
-            paths.push(f);
+    let mut written = Vec::new();
+    for (f, pem) in paths.iter().zip(&pems) {
+        if fs::write(f, pem).is_ok() {
+            written.push(f.clone());
         }
     }
-    paths
+    if cached && written.len() == paths.len() {
+        let _ = fs::write(&stamp_file, &stamp);
+    }
+    written
 }
 
 /// Remove our trust-anchor files again (never anybody else's: only `<prefix>N.pem`).
@@ -147,7 +187,7 @@ fn remove_ca_files(dir: &str, prefix: &str) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
-        if is_our_ca_file(&n, prefix) {
+        if is_our_ca_file(&n, prefix) || n == CA_STAMP {
             let _ = fs::remove_file(e.path());
         }
     }
@@ -518,7 +558,8 @@ pub fn terminate() {
 }
 
 pub fn cleanup() {
-    let _ = fs::remove_dir_all(CA_DIR);
+    // `CA_DIR` (public certificates on tmpfs) is the trust-anchor cache of v0.5.4: it stays for the
+    // next connection (see `ca_files`); only the copies below `/etc/swanctl` are removed again.
     remove_ca_files(CA_ETC_DIR, CA_ETC_PREFIX);
     let _ = fs::remove_file(Path::new(FALLBACK_DIR).join(FALLBACK_FILE));
 }
@@ -648,4 +689,67 @@ pub fn server_rule(k: &IkeParams, add: bool) -> String {
         PRIO_IKE_SERVER,
         k.server
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundle(n: usize) -> String {
+        (0..n)
+            .map(|i| {
+                format!("-----BEGIN CERTIFICATE-----\nMIIB{i:04}\n-----END CERTIFICATE-----\n")
+            })
+            .collect()
+    }
+
+    fn temp(tag: &str) -> String {
+        let d = std::env::temp_dir().join(format!("sepehr-ca-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn the_trust_anchors_are_written_once_and_reused() {
+        let dir = temp("reuse");
+        let b = bundle(5);
+        let first = write_cas(&b, &dir, "");
+        assert_eq!(first.len(), 5);
+        // a marker in the first file proves the second call does not rewrite it
+        fs::write(&first[0], "SENTINEL").unwrap();
+        let second = write_cas(&b, &dir, "");
+        assert_eq!(first, second);
+        assert_eq!(fs::read_to_string(&first[0]).unwrap(), "SENTINEL");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_changed_bundle_or_a_damaged_directory_rewrites_the_files() {
+        let dir = temp("rewrite");
+        let first = write_cas(&bundle(4), &dir, "");
+        // changed bundle: fewer certificates, stale files are gone
+        let again = write_cas(&bundle(2), &dir, "");
+        assert_eq!(again.len(), 2);
+        assert!(!Path::new(&first[3]).exists());
+        // damaged directory: a missing file triggers a rewrite
+        fs::remove_file(&again[1]).unwrap();
+        fs::write(&again[0], "SENTINEL").unwrap();
+        let healed = write_cas(&bundle(2), &dir, "");
+        assert_eq!(healed.len(), 2);
+        assert!(healed.iter().all(|f| Path::new(f).is_file()));
+        assert_ne!(fs::read_to_string(&healed[0]).unwrap(), "SENTINEL");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_etc_copies_are_never_cached_and_leave_no_marker() {
+        let dir = temp("etc");
+        let files = write_cas(&bundle(3), &dir, CA_ETC_PREFIX);
+        assert_eq!(files.len(), 3);
+        assert!(files[0].ends_with("sepehr-0.pem"));
+        assert!(!Path::new(&dir).join(CA_STAMP).exists());
+        remove_ca_files(&dir, CA_ETC_PREFIX);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

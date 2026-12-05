@@ -16,7 +16,7 @@ use crate::ipc::{self, Request, UpParams, WgParams};
 use crate::routes::RouteIndex;
 use crate::wgstack::WgUser;
 use crate::wgudp::{Relay, Upstream};
-use crate::windscribe::{Api, IkeConfig, Route, WgConfig};
+use crate::windscribe::{Api, IkeConfig, Route, WgConfig, WG_PORTS};
 use crate::wsproto::{self, Decision, Protocol};
 use crate::{log, FWMARK};
 use anyhow::{anyhow, bail, Result};
@@ -108,6 +108,70 @@ pub fn dns_for(settings: &Settings, api_dns: &str) -> String {
 /// Ports to try, in order (the user's port first).
 pub fn ports(settings: &Settings) -> Vec<u16> {
     WgConfig::port_order(settings.windscribe_port)
+}
+
+/// File (next to the other state files, mode `0600`) with the last WireGuard port that worked.
+const PORT_CACHE_FILE: &str = "windscribe-wg-port";
+
+pub fn port_cache_file() -> std::path::PathBuf {
+    crate::paths::data_dir().join(PORT_CACHE_FILE)
+}
+
+/// The cached port, only if it is one of Windscribe's WireGuard ports (a damaged or edited file
+/// can never inject anything else).
+pub fn load_cached_port_from(path: &std::path::Path) -> Option<u16> {
+    let p: u16 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
+    WG_PORTS.contains(&p).then_some(p)
+}
+
+/// Remember `port` (atomically, `0600`). Unknown ports are refused; an unchanged value is not rewritten.
+pub fn save_cached_port_to(path: &std::path::Path, port: u16) -> std::io::Result<()> {
+    if !WG_PORTS.contains(&port) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a WireGuard port of Windscribe",
+        ));
+    }
+    if load_cached_port_from(path) == Some(port) {
+        return Ok(());
+    }
+    crate::windscribe::write_private(path, port.to_string().as_bytes())
+}
+
+pub fn cached_port() -> Option<u16> {
+    load_cached_port_from(&port_cache_file())
+}
+
+/// Called after a WireGuard port proved itself. A failure to write is never an error.
+pub fn remember_port(port: u16) {
+    let _ = save_cached_port_to(&port_cache_file(), port);
+}
+
+/// The port order with the cache: while the user keeps the default port (443), the last port that
+/// worked comes first; an explicit choice of another port is respected.
+pub fn ports_with_cache(chosen: u16, cached: Option<u16>) -> Vec<u16> {
+    match cached {
+        Some(c) if chosen == WG_PORTS[0] => WgConfig::port_order(c),
+        _ => WgConfig::port_order(chosen),
+    }
+}
+
+/// [`ports`], led by the cached port ([`ports_with_cache`]).
+pub fn ordered_ports(settings: &Settings) -> Vec<u16> {
+    ports_with_cache(settings.windscribe_port, cached_port())
+}
+
+/// Ports the Auto probe measures at once: the first port of the search order, the cached port,
+/// 443 and the key alternative 80 (at most three, no duplicates).
+pub fn probe_ports(first: u16, cached: Option<u16>) -> Vec<u16> {
+    let mut v: Vec<u16> = Vec::new();
+    for p in cached.into_iter().chain([first, 443, 80]) {
+        if !v.contains(&p) {
+            v.push(p);
+        }
+    }
+    v.truncate(3);
+    v
 }
 
 /// Is the Kernel WireGuard path worth trying at all? (`wg` installed and the module
@@ -220,7 +284,7 @@ pub async fn fetch_config(settings: &Settings, aether: Option<SocketAddr>) -> Re
         |api| async move { api.wg_config(loc).await },
     )
     .await?;
-    Ok(cfg.with_port(ports(settings)[0]))
+    Ok(cfg.with_port(ordered_ports(settings)[0]))
 }
 
 /// IKEv2 credentials + node for the chosen location (same account failover as WireGuard).
@@ -377,7 +441,7 @@ pub async fn start_userspace(
     let relay_ref = relay.as_ref();
     let ip = cfg.endpoint_ip;
     let res = search_ports(
-        &ports(settings),
+        &ordered_ports(settings),
         PORT_PATIENCE + Duration::from_secs(1),
         |p| {
             let cell = current.clone();
@@ -443,7 +507,7 @@ pub async fn start_kernel(
     let h = tokio::sync::Mutex::new(helper);
     let ip = cfg.endpoint_ip;
     let res = search_ports(
-        &ports(settings),
+        &ordered_ports(settings),
         PORT_PATIENCE,
         |p| {
             let h = &h;
@@ -626,7 +690,14 @@ pub async fn connect(
     if let Some(n) = &notice {
         log::warn(TAG, n);
     }
-    let wg_cfg = fetch_config(settings, aether).await?;
+    // v0.5.4: an explicit IKEv2 choice goes straight to IKEv2; the WireGuard config (a separate
+    // API call) is only fetched if IKEv2 cannot be prepared or fails.
+    let ike_only = pref == Protocol::Ikev2 && resolved.decision == Decision::Ikev2;
+    let mut wg_cfg: Option<WgConfig> = if ike_only {
+        None
+    } else {
+        Some(fetch_config(settings, aether).await?)
+    };
     let mut first = match resolved.decision {
         Decision::Ikev2 => Protocol::Ikev2,
         _ => Protocol::WireGuard,
@@ -649,32 +720,48 @@ pub async fn connect(
             }
         }
     }
+    if wg_cfg.is_none() && first == Protocol::WireGuard {
+        wg_cfg = Some(fetch_config(settings, aether).await?);
+    }
     if resolved.decision == Decision::Probe {
-        if let Some(ike) = &ike_cfg {
-            // Auto: which protocol gets through on this network, and how fast?
-            let dns: Ipv4Addr = dns_for(settings, &wg_cfg.dns)
-                .parse()
-                .unwrap_or(Ipv4Addr::new(10, 255, 255, 1));
-            let (wg_ms, ike_ms) = tokio::join!(
-                wsproto::probe_wireguard(&wg_cfg, wg_cfg.port, dns, Duration::from_secs(4)),
-                wsproto::probe_ike(ike.server, Duration::from_millis(2500))
-            );
-            first = wsproto::pick(wg_ms, ike_ms);
-            log::info(
-                TAG,
-                &format!(
-                    "Auto: WireGuard {} · IKEv2 {} → {}",
-                    wg_ms
-                        .map(|m| format!("{m} ms"))
-                        .unwrap_or_else(|| "no answer".into()),
-                    ike_ms
-                        .map(|m| format!("{m} ms"))
-                        .unwrap_or_else(|| "no answer".into()),
-                    first.id()
-                ),
-            );
-        } else {
-            first = Protocol::WireGuard;
+        match (&ike_cfg, wg_cfg.take()) {
+            (Some(ike), Some(wg)) => {
+                // Auto: which protocol gets through on this network, and how fast? WireGuard is
+                // probed on 443, the cached port and the key alternative 80 at once.
+                let dns: Ipv4Addr = dns_for(settings, &wg.dns)
+                    .parse()
+                    .unwrap_or(Ipv4Addr::new(10, 255, 255, 1));
+                let plist = probe_ports(wg.port, cached_port());
+                let (wg_hit, ike_ms) = tokio::join!(
+                    wsproto::probe_wireguard_ports(&wg, &plist, dns, Duration::from_secs(4)),
+                    wsproto::probe_ike(ike.server, Duration::from_millis(2500))
+                );
+                let wg_ms = wg_hit.map(|(_, ms)| ms);
+                let mut wg = wg;
+                if let Some((port, _)) = wg_hit {
+                    remember_port(port);
+                    wg = wg.with_port(ordered_ports(settings)[0]);
+                }
+                first = wsproto::pick(wg_ms, ike_ms);
+                log::info(
+                    TAG,
+                    &format!(
+                        "Auto: WireGuard {} · IKEv2 {} → {}",
+                        wg_hit
+                            .map(|(p, m)| format!("{m} ms (port {p})"))
+                            .unwrap_or_else(|| "no answer".into()),
+                        ike_ms
+                            .map(|m| format!("{m} ms"))
+                            .unwrap_or_else(|| "no answer".into()),
+                        first.id()
+                    ),
+                );
+                wg_cfg = Some(wg);
+            }
+            (_, wg) => {
+                first = Protocol::WireGuard;
+                wg_cfg = wg;
+            }
         }
     }
     let mut order = attempt_order(first, ike_cfg.is_some());
@@ -693,7 +780,22 @@ pub async fn connect(
                 };
                 start_ike(h, settings, ike).await.map(|_| ike_live(ike))
             }
-            _ => connect_wg(settings, wg_cfg.clone(), aether, helper.as_deref_mut(), tun).await,
+            _ => {
+                if wg_cfg.is_none() {
+                    match fetch_config(settings, aether).await {
+                        Ok(c) => wg_cfg = Some(c),
+                        Err(e) => {
+                            log::warn(TAG, &format!("WireGuard config failed: {e:#}"));
+                            last_err = e;
+                            continue;
+                        }
+                    }
+                }
+                match wg_cfg.clone() {
+                    Some(c) => connect_wg(settings, c, aether, helper.as_deref_mut(), tun).await,
+                    None => continue,
+                }
+            }
         };
         match attempt {
             Ok(mut live) => {
@@ -704,6 +806,9 @@ pub async fn connect(
                         format!("{last_err:#}").lines().next().unwrap_or(""),
                         proto.id()
                     ));
+                }
+                if !live.ike {
+                    remember_port(live.port);
                 }
                 live.notice = notice.or(crate::wsaccounts::take_switch_notice());
                 return Ok(live);
@@ -808,6 +913,73 @@ mod tests {
         assert_eq!(ports(&s), vec![123, 443, 80, 53, 1194, 65142]);
         let d = ports(&Settings::default());
         assert_eq!(d, vec![443, 80, 53, 123, 1194, 65142]);
+    }
+
+    fn temp_cache(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir()
+            .join(format!("sepehr-wgport-{tag}-{}", std::process::id()))
+            .join("windscribe-wg-port")
+    }
+
+    #[test]
+    fn the_cached_port_is_saved_privately_and_read_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = temp_cache("rw");
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(load_cached_port_from(&p), None);
+        save_cached_port_to(&p, 80).unwrap();
+        assert_eq!(load_cached_port_from(&p), Some(80));
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        save_cached_port_to(&p, 53).unwrap();
+        assert_eq!(load_cached_port_from(&p), Some(53));
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_foreign_port_is_never_cached_or_trusted() {
+        let p = temp_cache("bad");
+        assert!(save_cached_port_to(&p, 8080).is_err());
+        assert_eq!(load_cached_port_from(&p), None);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "8080").unwrap();
+        assert_eq!(load_cached_port_from(&p), None);
+        std::fs::write(&p, "not a number").unwrap();
+        assert_eq!(load_cached_port_from(&p), None);
+        std::fs::write(&p, " 123\n").unwrap();
+        assert_eq!(load_cached_port_from(&p), Some(123));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn the_cached_port_leads_the_search_unless_the_user_chose_another_port() {
+        assert_eq!(
+            ports_with_cache(443, Some(80)),
+            vec![80, 443, 53, 123, 1194, 65142]
+        );
+        assert_eq!(
+            ports_with_cache(443, None),
+            vec![443, 80, 53, 123, 1194, 65142]
+        );
+        assert_eq!(
+            ports_with_cache(123, Some(80)),
+            vec![123, 443, 80, 53, 1194, 65142]
+        );
+        assert_eq!(ports_with_cache(443, Some(443))[0], 443);
+    }
+
+    #[test]
+    fn the_auto_probe_covers_443_the_cached_port_and_80_without_duplicates() {
+        assert_eq!(probe_ports(443, None), vec![443, 80]);
+        assert_eq!(probe_ports(443, Some(53)), vec![53, 443, 80]);
+        assert_eq!(probe_ports(80, Some(80)), vec![80, 443]);
+        assert_eq!(probe_ports(1194, Some(53)), vec![53, 1194, 443]);
     }
 
     #[test]
