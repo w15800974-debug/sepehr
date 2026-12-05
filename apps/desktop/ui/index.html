@@ -7,14 +7,14 @@
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
-    <!-- Crisp geometric SVG sprite (line icons, currentColor, zero GPU filters) -->
-    <svg width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true">
+    <!-- Non-interactive, unselectable SVG sprite (crisp geometric line icons, currentColor) -->
+    <svg class="svg-sprite" width="0" height="0" aria-hidden="true" focusable="false">
       <defs>
         <symbol id="i-logo" viewBox="0 0 24 24">
           <circle cx="12" cy="12" r="9.25" fill="none" stroke="currentColor" stroke-width="1.65" />
           <ellipse cx="12" cy="12" rx="4.4" ry="9.25" fill="none" stroke="currentColor" stroke-width="1.35" />
           <path d="M3.2 9.2h17.6M3.2 14.8h17.6" fill="none" stroke="currentColor" stroke-width="1.35" />
-          <circle cx="12" cy="12" r="1.7" fill="currentColor" />
+          <circle cx="12" cy="12" r="1.8" fill="currentColor" />
         </symbol>
         <symbol id="i-home" viewBox="0 0 24 24">
           <path d="M3.5 11.2 12 4.2l8.5 7M5.8 9.8v9.4a1 1 0 0 0 1 1h3.5v-5.2h3.4v5.2h3.5a1 1 0 0 0 1-1V9.8" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
@@ -81,10 +81,24 @@
         <symbol id="i-chev" viewBox="0 0 24 24">
           <path d="m7 10 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
         </symbol>
+        <symbol id="i-laptop" viewBox="0 0 24 24">
+          <rect x="4" y="5" width="16" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" />
+          <path d="M2.5 19h19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+        </symbol>
+        <symbol id="i-layers" viewBox="0 0 24 24">
+          <path d="m12 3 8 4.5-8 4.5-8-4.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+          <path d="m4 12 8 4.5 8-4.5M4 16.5 12 21l8-4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+        </symbol>
+        <symbol id="i-arrow" viewBox="0 0 24 24">
+          <path d="M5 12h14m-5-5 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+        </symbol>
+        <symbol id="i-refresh" viewBox="0 0 24 24">
+          <path d="M20 11a8 8 0 0 0-14.3-4.6M4 4v4.5h4.5M4 13a8 8 0 0 0 14.3 4.6M20 20v-4.5h-4.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
+        </symbol>
       </defs>
     </svg>
 
-    <!-- Top Command Bar -->
+    <!-- Top Header Command Strip -->
     <header class="topbar surface-chrome">
       <div class="brand">
         <div class="logo-badge"><svg class="logo"><use href="#i-logo" /></svg></div>
@@ -98,106 +112,100 @@
           <span class="dot"></span>
           <span id="pill-text">—</span>
         </div>
-        <button class="icon-btn" id="btn-quick-theme" data-i18n-title="theme_toggle" aria-label="theme">
+        <button type="button" class="icon-btn" id="btn-quick-theme" data-i18n-title="theme_toggle" aria-label="theme">
           <svg class="mini" id="ic-quick-theme"><use href="#i-sun" /></svg>
         </button>
-        <button class="lang-btn" id="btn-quick-lang" dir="ltr" data-i18n-title="lang_toggle">EN</button>
+        <button type="button" class="lang-btn" id="btn-quick-lang" dir="ltr" data-i18n-title="lang_toggle">EN</button>
       </div>
     </header>
 
     <!-- Contextual Reconnect / CLI Session Banner -->
     <div class="banner" id="banner" hidden>
       <span id="banner-text"></span>
-      <button id="banner-btn" class="btn small"></button>
+      <button type="button" id="banner-btn" class="btn small"></button>
     </div>
 
     <div class="shell">
-      <!-- Navigation Dock (Bottom bar < 780px, Side rail >= 780px) -->
+      <!-- Navigation Rail (>= 780px) / Bottom Dock (< 780px) -->
       <nav class="nav-dock surface-chrome" id="tabs" aria-label="Primary">
-        <button data-tab="home" class="on"><svg><use href="#i-home" /></svg><span data-i18n="tab_home">خانه</span></button>
-        <button data-tab="regions"><svg><use href="#i-globe" /></svg><span data-i18n="tab_regions">سرورها</span></button>
-        <button data-tab="routing"><svg><use href="#i-route" /></svg><span data-i18n="tab_routing">مسیریابی</span></button>
-        <button data-tab="settings"><svg><use href="#i-sliders" /></svg><span data-i18n="tab_settings">تنظیمات</span></button>
-        <button data-tab="diag"><svg><use href="#i-pulse" /></svg><span data-i18n="tab_diag">عیب‌یابی</span></button>
+        <div class="nav-items">
+          <button type="button" data-tab="home" class="on"><svg><use href="#i-home" /></svg><span data-i18n="tab_home">خانه</span></button>
+          <button type="button" data-tab="regions"><svg><use href="#i-globe" /></svg><span data-i18n="tab_regions">سرورها</span></button>
+          <button type="button" data-tab="routing"><svg><use href="#i-route" /></svg><span data-i18n="tab_routing">مسیریابی</span></button>
+          <button type="button" data-tab="settings"><svg><use href="#i-sliders" /></svg><span data-i18n="tab_settings">تنظیمات</span></button>
+          <button type="button" data-tab="diag"><svg><use href="#i-pulse" /></svg><span data-i18n="tab_diag">عیب‌یابی</span></button>
+        </div>
+        <div class="rail-foot">
+          <span class="rail-chip" data-i18n="rail_tag">لینوکس · ۳ مسیره</span>
+          <small dir="ltr" id="rail-ver"></small>
+        </div>
       </nav>
 
       <main>
         <!-- ============================== 1. HOME ============================== -->
         <section class="view active" id="view-home">
-          <div class="home-grid">
-            <!-- Hero Power Cockpit -->
-            <div class="card hero-card">
-              <div class="hero">
-                <div class="ring-wrap" id="ring" data-phase="idle">
-                  <div class="ring-track"></div>
-                  <div class="ring-glow"></div>
-                  <div class="ring-spin"></div>
-                  <button id="btn-connect" class="power" aria-label="connect">
-                    <svg><use href="#i-power" /></svg>
+          <div class="bento-home">
+            <!-- Sculpted Architectural Hero Command Cockpit -->
+            <div class="card hero-card" id="hero-cockpit" data-phase="idle">
+              <div class="hero-stage">
+                <div class="hero-ambient" aria-hidden="true"></div>
+                <div class="hero-top">
+                  <div class="hero-status-block">
+                    <div class="hero-emblem" aria-hidden="true">
+                      <svg><use href="#i-shield" /></svg>
+                    </div>
+                    <div class="hero-readout">
+                      <div class="hero-kicker" data-i18n="hero_kicker">وضعیت هسته و نشست</div>
+                      <div class="state" id="state">—</div>
+                      <div class="msg" id="msg"></div>
+                    </div>
+                  </div>
+                  <button type="button" id="btn-connect" class="power-capsule" aria-label="connect">
+                    <span class="power-glow" aria-hidden="true"></span>
+                    <span class="power-icon"><svg><use href="#i-power" /></svg></span>
+                    <span class="power-label" id="btn-connect-label" data-i18n="btn_connect">اتصال</span>
                   </button>
                 </div>
-                <div class="hero-readout">
-                  <div class="state" id="state">—</div>
-                  <div class="msg" id="msg"></div>
+                <div class="sw-row hero-actions" id="sw-row">
+                  <button type="button" class="chip" id="chip-region" hidden></button>
+                  <button type="button" class="btn small warn" id="btn-rotate" hidden>
+                    <svg class="mini"><use href="#i-refresh" /></svg>
+                    <span data-i18n="rotate">تعویض سرور / تغییر IP</span>
+                  </button>
                 </div>
-                <div class="sw-row" id="sw-row">
-                  <button class="chip" id="chip-region" hidden></button>
-                  <button class="btn small warn" id="btn-rotate" hidden data-i18n="rotate">تعویض سرور / تغییر IP</button>
-                </div>
+                <div class="hero-wave" aria-hidden="true"><i></i></div>
               </div>
 
-              <!-- Engine Mode & Tunnel Control Deck -->
-              <div class="switches">
-                <div class="seg four" id="seg-mode">
-                  <button data-v="aether" data-i18n="mode_aether">اتر خالی</button>
-                  <button data-v="chain" data-i18n="mode_chain">اتر + سایفون</button>
-                  <button data-v="windscribe" data-i18n="mode_windscribe">ویندسکرایب خالی</button>
-                  <button data-v="aether_windscribe" data-i18n="mode_aether_windscribe">اتر + ویندسکرایب</button>
+              <!-- 4-Mode Tactical Grid + Tunnel Scope -->
+              <div class="cockpit-deck">
+                <div class="deck-label" data-i18n="deck_mode_label">معماری اتصال</div>
+                <div class="mode-grid" id="seg-mode" role="radiogroup">
+                  <button type="button" data-v="aether" data-i18n="mode_aether">اتر خالی</button>
+                  <button type="button" data-v="chain" data-i18n="mode_chain">اتر + سایفون</button>
+                  <button type="button" data-v="windscribe" data-i18n="mode_windscribe">ویندسکرایب خالی</button>
+                  <button type="button" data-v="aether_windscribe" data-i18n="mode_aether_windscribe">اتر + ویندسکرایب</button>
                 </div>
-                <div class="seg routing-seg" id="seg-routing">
-                  <button data-v="proxy" data-i18n="routing_proxy">پروکسی سیستم</button>
-                  <button data-v="tun" data-i18n="routing_tun">تونل کامل (TUN)</button>
-                </div>
-                <p class="hint" id="routing-hint"></p>
-              </div>
-            </div>
-
-            <!-- AI Mode Quick Switch -->
-            <div class="card ai-card" id="ai-card">
-              <div class="row nb">
-                <div class="ai-head">
-                  <span class="ai-ico"><svg class="mini"><use href="#i-spark" /></svg></span>
-                  <div class="row-t">
-                    <b data-i18n="ai_title">حالت هوش مصنوعی</b>
-                    <small data-i18n="ai_desc">...</small>
+                <div class="tunnel-bar">
+                  <div class="seg routing-seg" id="seg-routing" role="radiogroup">
+                    <button type="button" data-v="proxy" data-i18n="routing_proxy">پروکسی سیستم</button>
+                    <button type="button" data-v="tun" data-i18n="routing_tun">تونل کامل (TUN)</button>
                   </div>
-                </div>
-                <label class="switch">
-                  <input type="checkbox" id="ai-home" data-ai="1" />
-                  <span class="track"></span>
-                  <span class="knob"></span>
-                </label>
-              </div>
-              <p class="hint ai-active-line" id="ai-state" hidden></p>
-              <div class="smart-note" id="ai-note" hidden>
-                <p class="hint" id="ai-note-t"></p>
-                <div class="sw-row">
-                  <button class="btn small ghost" id="ai-go-ws" data-i18n="mode_aether_windscribe">اتر + ویندسکرایب</button>
-                  <button class="btn small ghost" id="ai-go-psi" data-i18n="mode_chain">اتر + سایفون</button>
+                  <p class="hint" id="routing-hint"></p>
                 </div>
               </div>
-              <p class="hint lane-summary-line" id="lane-stats" hidden></p>
             </div>
 
-            <!-- Quick Windscribe Auth Slot (moves here when WS selected & logged out) -->
-            <div id="ws-quick-slot"></div>
-
-            <!-- Live Exit Identity + 3-Lane Pipeline -->
-            <div class="card lanes-live" id="lanes-live-card">
-              <div class="exit-strip">
-                <div class="exit-main">
+            <!-- Right Bento Column (Desktop): Exit Identity Passport + AI Quick Switch -->
+            <div class="bento-side">
+              <!-- Exit Identity Passport -->
+              <div class="card exit-card">
+                <div class="card-top-meta">
+                  <h4 data-i18n="passport_title">هویت و خروجی شبکه</h4>
+                  <span class="badge small" id="s-proto-badge">—</span>
+                </div>
+                <div class="exit-passport">
                   <div class="exit-country" id="s-cc">
-                    <span id="s-flag"></span>
+                    <span class="flag-wrap" id="s-flag"></span>
                     <div class="exit-meta">
                       <label data-i18n="exit_country">کشور</label>
                       <b id="s-cc-t">—</b>
@@ -207,7 +215,7 @@
                     <label data-i18n="exit_ip">IP خروجی</label>
                     <div class="ip-val-row">
                       <b id="s-ip" dir="ltr">—</b>
-                      <button class="btn small ghost copy-ip-btn" id="btn-copy-ip" hidden>
+                      <button type="button" class="btn small ghost copy-ip-btn" id="btn-copy-ip" hidden>
                         <svg class="mini"><use href="#i-copy" /></svg>
                         <span data-i18n="copy_ip">کپی IP</span>
                       </button>
@@ -226,98 +234,168 @@
                 </div>
               </div>
 
-              <div class="lanes-divider"></div>
+              <!-- AI Mode Quick Switch -->
+              <div class="card ai-card" id="ai-card">
+                <div class="row nb">
+                  <div class="ai-head">
+                    <span class="ai-ico"><svg class="mini"><use href="#i-spark" /></svg></span>
+                    <div class="row-t">
+                      <b data-i18n="ai_title">حالت هوش مصنوعی</b>
+                      <small data-i18n="ai_desc">...</small>
+                    </div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="ai-home" data-ai="1" />
+                    <span class="track"></span>
+                    <span class="knob"></span>
+                  </label>
+                </div>
+                <p class="hint ai-active-line" id="ai-state" hidden></p>
+                <div class="smart-note" id="ai-note" hidden>
+                  <p class="hint" id="ai-note-t"></p>
+                  <div class="sw-row start">
+                    <button type="button" class="btn small ghost" id="ai-go-ws" data-i18n="mode_aether_windscribe">اتر + ویندسکرایب</button>
+                    <button type="button" class="btn small ghost" id="ai-go-psi" data-i18n="mode_chain">اتر + سایفون</button>
+                  </div>
+                </div>
+                <p class="hint lane-summary-line" id="lane-stats" hidden></p>
+              </div>
+            </div>
 
+            <!-- Quick Windscribe Auth Slot (moves here when WS selected & logged out) -->
+            <div id="ws-quick-slot"></div>
+
+            <!-- Sleek Horizontal Capsule Topology Pipeline -->
+            <div class="card topo-card" id="chain-topo">
+              <div class="topo-head">
+                <h4 data-i18n="topo_title">مسیر زندهٔ بسته‌ها</h4>
+                <span class="topo-hint" id="topo-summary" dir="ltr">—</span>
+              </div>
+              <div class="topo-track" id="topo-track">
+                <div class="topo-node" id="n-you">
+                  <span class="topo-ico"><svg class="mini"><use href="#i-laptop" /></svg></span>
+                  <div class="topo-txt">
+                    <b id="t-you">شما</b>
+                    <small id="c-you" dir="ltr"></small>
+                  </div>
+                </div>
+
+                <div class="topo-link" id="f-1"><i></i><svg class="mini topo-arr"><use href="#i-arrow" /></svg></div>
+
+                <div class="topo-node" id="n-s1">
+                  <span class="topo-ico"><svg class="mini"><use href="#i-layers" /></svg></span>
+                  <div class="topo-txt">
+                    <b id="t-s1">Aether</b>
+                    <small id="c-s1" dir="ltr"></small>
+                  </div>
+                </div>
+
+                <div class="topo-link" id="f-2"><i></i><svg class="mini topo-arr"><use href="#i-arrow" /></svg></div>
+
+                <div class="topo-node psi" id="n-s2">
+                  <span class="topo-ico"><svg class="mini"><use href="#i-shield" /></svg></span>
+                  <div class="topo-txt">
+                    <b id="t-s2">Psiphon</b>
+                    <small id="c-s2"></small>
+                  </div>
+                </div>
+
+                <div class="topo-link" id="f-3"><i></i><svg class="mini topo-arr"><use href="#i-arrow" /></svg></div>
+
+                <div class="topo-node" id="n-net">
+                  <span class="topo-ico"><svg class="mini"><use href="#i-globe" /></svg></span>
+                  <div class="topo-txt">
+                    <b id="t-net">وب</b>
+                    <small id="c-net" dir="ltr"></small>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Live 3-Lane Pipeline Matrix -->
+            <div class="card lanes-live" id="lanes-live-card">
               <div class="lanes-head">
                 <h4 data-i18n="lanes_live_title">وضعیت زندهٔ ۳ مسیر</h4>
                 <span class="badge small" id="lanes-mode-pill">—</span>
               </div>
               <div class="lanes-grid">
                 <div class="lane-tile direct" id="tl-direct">
-                  <div class="lane-top"><span class="lane-dot"></span><b data-i18n="lane_direct">مستقیم</b><span class="lane-cnt" id="tl-direct-cnt" dir="ltr">0</span></div>
+                  <div class="lane-top">
+                    <span class="lane-dot"></span>
+                    <b data-i18n="lane_direct">مستقیم</b>
+                    <span class="lane-cnt" id="tl-direct-cnt" dir="ltr">0</span>
+                  </div>
                   <small id="tl-direct-st">—</small>
                 </div>
                 <div class="lane-tile aether" id="tl-aether">
-                  <div class="lane-top"><span class="lane-dot"></span><b data-i18n="lane_aether">اتر</b><span class="lane-cnt" id="tl-aether-cnt" dir="ltr">0</span></div>
+                  <div class="lane-top">
+                    <span class="lane-dot"></span>
+                    <b data-i18n="lane_aether">اتر</b>
+                    <span class="lane-cnt" id="tl-aether-cnt" dir="ltr">0</span>
+                  </div>
                   <small id="tl-aether-st">—</small>
                 </div>
                 <div class="lane-tile clean" id="tl-clean">
-                  <div class="lane-top"><span class="lane-dot"></span><b data-i18n="lane_clean">آی‌پی تمیز</b><span class="lane-cnt" id="tl-clean-cnt" dir="ltr">0</span></div>
+                  <div class="lane-top">
+                    <span class="lane-dot"></span>
+                    <b data-i18n="lane_clean">آی‌پی تمیز</b>
+                    <span class="lane-cnt" id="tl-clean-cnt" dir="ltr">0</span>
+                  </div>
                   <small id="tl-clean-st">—</small>
                 </div>
               </div>
             </div>
 
-            <!-- Live Hop Topology -->
-            <div class="card chain-card">
-              <svg id="chain-svg" viewBox="0 0 400 84" preserveAspectRatio="xMidYMid meet" dir="ltr">
-                <g id="chain-links">
-                  <path class="link" id="l-1" d="M62 36H138" />
-                  <path class="link" id="l-2" d="M182 36H258" />
-                  <path class="link" id="l-3" d="M302 36H338" />
-                  <path class="flow" id="f-1" d="M62 36H138" />
-                  <path class="flow" id="f-2" d="M182 36H258" />
-                  <path class="flow" id="f-3" d="M302 36H338" />
-                </g>
-                <g class="node" id="n-you"><circle cx="40" cy="36" r="21" /><text x="40" y="40" id="t-you">You</text></g>
-                <g class="node" id="n-s1"><circle cx="160" cy="36" r="21" /><text x="160" y="40" id="t-s1">Aether</text></g>
-                <g class="node psi" id="n-s2"><circle cx="280" cy="36" r="21" /><text x="280" y="40" id="t-s2">Psiphon</text></g>
-                <g class="node" id="n-net"><circle cx="360" cy="36" r="21" /><text x="360" y="40" id="t-net">Web</text></g>
-                <text class="cap" x="40" y="76" id="c-you"></text>
-                <text class="cap" x="160" y="76" id="c-s1"></text>
-                <text class="cap" x="280" y="76" id="c-s2"></text>
-                <text class="cap" x="360" y="76" id="c-net"></text>
-              </svg>
-            </div>
-
             <!-- Live SVG Ping & Throughput Telemetry -->
-            <div class="card stats telemetry-card">
-              <div class="stat wide ping-card">
-                <div class="ping-head">
-                  <div class="ping-title-col">
-                    <label data-i18n="ping">پینگ / جیتر</label>
-                    <b id="s-ping" dir="ltr">—</b>
-                    <small id="s-ping-meta" dir="ltr">—</small>
+            <div class="card telemetry-card" id="telemetry-card">
+              <div class="stats">
+                <div class="stat wide ping-card">
+                  <div class="ping-head">
+                    <div class="ping-title-col">
+                      <label data-i18n="ping">پینگ / جیتر</label>
+                      <b id="s-ping" dir="ltr">—</b>
+                      <small id="s-ping-meta">—</small>
+                    </div>
+                    <button type="button" class="btn small ghost" id="btn-quick-ping">
+                      <svg class="mini"><use href="#i-pulse" /></svg>
+                      <span id="btn-quick-ping-t" data-i18n="ping_quick">تست پینگ</span>
+                    </button>
                   </div>
-                  <button class="btn small ghost" id="btn-quick-ping">
-                    <svg class="mini"><use href="#i-pulse" /></svg>
-                    <span id="btn-quick-ping-t" data-i18n="ping_quick">تست پینگ</span>
-                  </button>
+                  <svg class="spark-svg ping-svg" id="sp-ping" viewBox="0 0 120 34" preserveAspectRatio="none" dir="ltr">
+                    <path class="area" d="" />
+                    <path class="line" d="" />
+                  </svg>
                 </div>
-                <svg class="spark-svg ping-svg" id="sp-ping" viewBox="0 0 120 34" preserveAspectRatio="none" dir="ltr">
-                  <path class="area" d="" />
-                  <path class="line" d="" />
-                </svg>
-              </div>
 
-              <div class="stat spark">
-                <div class="spark-top">
-                  <label><svg class="mini down"><use href="#i-down" /></svg> <span data-i18n="down">دانلود</span></label>
-                  <small dir="ltr" id="s-rx">—</small>
+                <div class="stat spark">
+                  <div class="spark-top">
+                    <label><svg class="mini down"><use href="#i-down" /></svg> <span data-i18n="down">دانلود</span></label>
+                    <small dir="ltr" id="s-rx">—</small>
+                  </div>
+                  <b id="s-down" dir="ltr">—</b>
+                  <svg class="spark-svg" id="sp-down" viewBox="0 0 120 34" preserveAspectRatio="none" dir="ltr">
+                    <path class="area" d="" />
+                    <path class="line" d="" />
+                  </svg>
                 </div>
-                <b id="s-down" dir="ltr">—</b>
-                <svg class="spark-svg" id="sp-down" viewBox="0 0 120 34" preserveAspectRatio="none" dir="ltr">
-                  <path class="area" d="" />
-                  <path class="line" d="" />
-                </svg>
-              </div>
 
-              <div class="stat spark">
-                <div class="spark-top">
-                  <label><svg class="mini up"><use href="#i-up" /></svg> <span data-i18n="up">آپلود</span></label>
-                  <small dir="ltr" id="s-tx">—</small>
+                <div class="stat spark">
+                  <div class="spark-top">
+                    <label><svg class="mini up"><use href="#i-up" /></svg> <span data-i18n="up">آپلود</span></label>
+                    <small dir="ltr" id="s-tx">—</small>
+                  </div>
+                  <b id="s-upl" dir="ltr">—</b>
+                  <svg class="spark-svg" id="sp-up" viewBox="0 0 120 34" preserveAspectRatio="none" dir="ltr">
+                    <path class="area" d="" />
+                    <path class="line" d="" />
+                  </svg>
                 </div>
-                <b id="s-upl" dir="ltr">—</b>
-                <svg class="spark-svg" id="sp-up" viewBox="0 0 120 34" preserveAspectRatio="none" dir="ltr">
-                  <path class="area" d="" />
-                  <path class="line" d="" />
-                </svg>
-              </div>
 
-              <div class="shim" id="shim" hidden>
-                <span><b id="sh-dns">0</b> <i data-i18n="sh_dns">DNS حل‌شده</i></span>
-                <span><b id="sh-ads">0</b> <i data-i18n="sh_ads">تبلیغ مسدود</i></span>
-                <span><b id="sh-quic">0</b> <i data-i18n="sh_quic">QUIC ردشده</i></span>
+                <div class="shim" id="shim" hidden>
+                  <span><b id="sh-dns">0</b> <i data-i18n="sh_dns">DNS حل‌شده</i></span>
+                  <span><b id="sh-ads">0</b> <i data-i18n="sh_ads">تبلیغ مسدود</i></span>
+                  <span><b id="sh-quic">0</b> <i data-i18n="sh_quic">QUIC ردشده</i></span>
+                </div>
               </div>
             </div>
           </div>
@@ -333,7 +411,7 @@
                 <svg><use href="#i-search" /></svg>
                 <input id="region-search" type="search" data-i18n-ph="search" placeholder="جستجو…" autocomplete="off" />
               </label>
-              <button class="chip fav-filter" id="btn-fav-only">
+              <button type="button" class="chip fav-filter" id="btn-fav-only">
                 <svg class="mini gold"><use href="#i-star" /></svg>
                 <span data-i18n="fav_only">فقط ستاره‌دارها</span>
               </button>
@@ -343,343 +421,366 @@
           <div id="psi-regions">
             <div class="card" id="fav-card" hidden>
               <h4><svg class="mini gold"><use href="#i-star" /></svg> <span data-i18n="favorites">علاقه‌مندی‌ها</span></h4>
-              <div class="region-list" id="fav-list"></div>
+              <div class="region-list region-grid" id="fav-list"></div>
             </div>
             <div class="card">
               <h4 data-i18n="all_regions">همه کشورها</h4>
-              <div class="region-list" id="region-list" role="listbox"></div>
+              <div class="region-list region-grid" id="region-list" role="listbox"></div>
             </div>
           </div>
 
           <div id="ws-regions" hidden>
             <div class="card">
-              <h4 data-i18n="ws_transport_title">تنظیمات اتصال ویندسکرایب</h4>
-              <div class="row">
-                <div class="row-t"><b data-i18n="ws_port">پورت WireGuard</b><small data-i18n="ws_port_hint">...</small></div>
-                <select id="ws-port" class="input" dir="ltr"></select>
+              <div class="row nb">
+                <h4 data-i18n="ws_transport_title" style="margin:0">تنظیمات اتصال ویندسکرایب</h4>
+                <button type="button" class="btn small ghost" id="btn-ws-locs">
+                  <svg class="mini"><use href="#i-refresh" /></svg>
+                  <span data-i18n="ws_reload">بروزرسانی فهرست</span>
+                </button>
               </div>
-              <div class="row">
+              <div class="row col">
+                <div class="row-t"><b data-i18n="ws_port">پورت WireGuard</b><small data-i18n="ws_port_hint">...</small></div>
+                <div class="pill-group" id="ws-port" role="radiogroup" dir="ltr"></div>
+              </div>
+              <div class="row col">
                 <div class="row-t"><b data-i18n="wsp_title">پروتکل</b><small id="ws-proto-hint" data-i18n="wsp_hint">...</small></div>
-                <select id="ws-proto" class="input" dir="ltr">
-                  <option value="auto" data-i18n="wsp_auto">خودکار</option>
-                  <option value="wireguard">WireGuard</option>
-                  <option value="ikev2">IKEv2</option>
-                </select>
+                <div class="seg" id="ws-proto" role="radiogroup" dir="ltr">
+                  <button type="button" data-v="auto" data-i18n="wsp_auto">خودکار</button>
+                  <button type="button" data-v="wireguard">WireGuard</button>
+                  <button type="button" data-v="ikev2">IKEv2</button>
+                </div>
               </div>
               <div class="ike-box" id="ike-box" data-state="idle" hidden>
                 <div class="row-t"><b data-i18n="ike_title">پیش‌نیازهای IKEv2</b><small id="ike-msg"></small></div>
-                <button class="btn small" id="btn-ike-install" data-i18n="ike_install">نصب پیش‌نیازهای IKEv2</button>
-              </div>
-              <div class="sw-row start">
-                <button class="btn small ghost" id="btn-ws-locs" data-i18n="ws_reload">بروزرسانی فهرست</button>
+                <button type="button" class="btn small" id="btn-ike-install" data-i18n="ike_install">نصب پیش‌نیازهای IKEv2</button>
               </div>
             </div>
 
             <div class="card" id="ws-fav-card" hidden>
               <h4><svg class="mini gold"><use href="#i-star" /></svg> <span data-i18n="favorites">علاقه‌مندی‌ها</span></h4>
-              <div class="region-list" id="ws-fav-list"></div>
+              <div class="region-list region-grid" id="ws-fav-list"></div>
             </div>
             <div class="card">
               <h4 data-i18n="all_regions">همه کشورها</h4>
-              <div class="region-list" id="ws-list" role="listbox"></div>
+              <div class="region-list region-grid" id="ws-list" role="listbox"></div>
             </div>
           </div>
         </section>
 
         <!-- ============================ 3. UNIFIED ROUTING ============================ -->
         <section class="view" id="view-routing">
-          <div class="card" id="smart-card">
-            <div class="card-head">
-              <h3 data-i18n="routing_title">مسیریابی هوشمند و Split Tunneling</h3>
-            </div>
-            <p class="hint" data-i18n="smart_hint">...</p>
-            <div class="priority-strip" id="priority-strip">
-              <span class="prio-pill block" data-i18n="prio_block">مسدود / تبلیغات</span>
-              <span class="prio-sep">›</span>
-              <span class="prio-pill custom" data-i18n="prio_custom">قواعد شما</span>
-              <span class="prio-sep">›</span>
-              <span class="prio-pill clean" data-i18n="prio_ai">هوش مصنوعی</span>
-              <span class="prio-sep">›</span>
-              <span class="prio-pill direct" data-i18n="prio_cats">ایران و روزمره</span>
-              <span class="prio-sep">›</span>
-              <span class="prio-pill aether" data-i18n="prio_default">مسیر حالت</span>
-            </div>
-            <p class="hint smart-note" id="smart-note" hidden></p>
+          <div class="bento-two">
+            <div class="bento-col">
+              <div class="card" id="smart-card">
+                <div class="card-head">
+                  <h3 data-i18n="routing_title">مسیریابی هوشمند و Split Tunneling</h3>
+                </div>
+                <p class="hint" data-i18n="smart_hint">...</p>
+                <div class="priority-strip" id="priority-strip">
+                  <span class="prio-pill block" data-i18n="prio_block">مسدود / تبلیغات</span>
+                  <span class="prio-sep">›</span>
+                  <span class="prio-pill custom" data-i18n="prio_custom">قواعد شما</span>
+                  <span class="prio-sep">›</span>
+                  <span class="prio-pill clean" data-i18n="prio_ai">هوش مصنوعی</span>
+                  <span class="prio-sep">›</span>
+                  <span class="prio-pill direct" data-i18n="prio_cats">ایران و روزمره</span>
+                  <span class="prio-sep">›</span>
+                  <span class="prio-pill aether" data-i18n="prio_default">مسیر حالت</span>
+                </div>
+                <p class="hint smart-note" id="smart-note" hidden></p>
 
-            <div id="smart-toggles"></div>
+                <div id="smart-toggles"></div>
 
-            <div class="row" id="row-ws-clean-path">
-              <div class="row-t">
-                <b data-i18n="ws_clean_path">اتصال ویندسکرایب در آی‌پی تمیز</b>
-                <small data-i18n="ws_clean_path_d">...</small>
+                <div class="row col" id="row-ws-clean-path">
+                  <div class="row-t">
+                    <b data-i18n="ws_clean_path">اتصال ویندسکرایب در آی‌پی تمیز</b>
+                    <small data-i18n="ws_clean_path_d">...</small>
+                  </div>
+                  <div class="seg" id="ws-clean-path" role="radiogroup">
+                    <button type="button" data-v="direct" data-i18n="ws_clean_direct">ویندسکرایب مستقیم</button>
+                    <button type="button" data-v="aether" data-i18n="ws_clean_aether">از داخل اتر (اتر + ویندسکرایب)</button>
+                  </div>
+                </div>
               </div>
-              <select id="ws-clean-path" class="input">
-                <option value="direct" data-i18n="ws_clean_direct">ویندسکرایب مستقیم</option>
-                <option value="aether" data-i18n="ws_clean_aether">از داخل اتر (اتر + ویندسکرایب)</option>
-              </select>
-            </div>
-          </div>
 
-          <div class="card" id="rules-card">
-            <h3 data-i18n="rules_title">قوانین سفارشی یکپارچه</h3>
-            <p class="hint" data-i18n="rules_hint">...</p>
-
-            <div class="seg four rule-dest" id="rule-dest" role="radiogroup">
-              <button type="button" data-dest="direct" class="on"><span class="ldot direct"></span><span data-i18n="rule_dest_direct">مستقیم</span></button>
-              <button type="button" data-dest="aether"><span class="ldot aether"></span><span data-i18n="rule_dest_aether">اتر</span></button>
-              <button type="button" data-dest="clean"><span class="ldot clean"></span><span data-i18n="rule_dest_clean">آی‌پی تمیز</span></button>
-              <button type="button" data-dest="block"><span class="ldot block"></span><span data-i18n="rule_dest_block">مسدود</span></button>
-            </div>
-
-            <div class="add-row">
-              <input id="rule-in" class="input" dir="ltr" data-i18n-ph="rule_ph" placeholder="example.com · 1.2.3.0/24" spellcheck="false" autocapitalize="off" autocomplete="off" />
-              <button class="btn small" id="rule-add" data-i18n="split_add">افزودن</button>
-            </div>
-            <p class="hint rule-note" id="rule-hint" data-i18n="rule_cidr_hint"></p>
-
-            <div class="rule-filters" id="rule-filter">
-              <button type="button" class="chip mini on" data-f="all" data-i18n="rule_filter_all">همه</button>
-              <button type="button" class="chip mini" data-f="direct" data-i18n="lane_direct">مستقیم</button>
-              <button type="button" class="chip mini" data-f="aether" data-i18n="lane_aether">اتر</button>
-              <button type="button" class="chip mini" data-f="clean" data-i18n="lane_clean">آی‌پی تمیز</button>
-              <button type="button" class="chip mini" data-f="block" data-i18n="rt_block">مسدود</button>
-            </div>
-
-            <div class="tags" id="rules-list"></div>
-          </div>
-
-          <div class="card" id="route-tester">
-            <div class="row-t">
-              <b data-i18n="rt_title">تست فوری مسیریابی دامنه</b>
-              <small data-i18n="rt_hint">...</small>
-            </div>
-            <div class="add-row">
-              <input id="rt-in" class="input" dir="ltr" data-i18n-ph="rt_ph" placeholder="chatgpt.com" spellcheck="false" autocapitalize="off" autocomplete="off" />
-              <button class="btn small" id="btn-rt-test" data-i18n="rt_btn">تست مسیر</button>
-            </div>
-            <div class="rt-chips" id="rt-chips">
-              <button class="chip mini" data-domain="chatgpt.com" dir="ltr">chatgpt.com</button>
-              <button class="chip mini" data-domain="youtube.com" dir="ltr">youtube.com</button>
-              <button class="chip mini" data-domain="digikala.com" dir="ltr">digikala.com</button>
-              <button class="chip mini" data-domain="doubleclick.net" dir="ltr">doubleclick.net</button>
-            </div>
-            <div class="rt-out" id="rt-out" hidden>
-              <div class="rt-out-top">
-                <code id="rt-host" dir="ltr"></code>
-                <span class="lane-badge" id="rt-lane"></span>
+              <div class="card" id="route-tester">
+                <div class="row-t">
+                  <b data-i18n="rt_title">تست فوری مسیریابی دامنه</b>
+                  <small data-i18n="rt_hint">...</small>
+                </div>
+                <div class="add-row">
+                  <input id="rt-in" class="input" dir="ltr" data-i18n-ph="rt_ph" placeholder="chatgpt.com" spellcheck="false" autocapitalize="off" autocomplete="off" />
+                  <button type="button" class="btn small" id="btn-rt-test" data-i18n="rt_btn">تست مسیر</button>
+                </div>
+                <div class="rt-chips" id="rt-chips">
+                  <button type="button" class="chip mini" data-domain="chatgpt.com" dir="ltr">chatgpt.com</button>
+                  <button type="button" class="chip mini" data-domain="youtube.com" dir="ltr">youtube.com</button>
+                  <button type="button" class="chip mini" data-domain="digikala.com" dir="ltr">digikala.com</button>
+                  <button type="button" class="chip mini" data-domain="doubleclick.net" dir="ltr">doubleclick.net</button>
+                </div>
+                <div class="rt-out" id="rt-out" hidden>
+                  <div class="rt-out-top">
+                    <code id="rt-host" dir="ltr"></code>
+                    <span class="lane-badge" id="rt-lane"></span>
+                  </div>
+                  <small id="rt-why"></small>
+                </div>
               </div>
-              <small id="rt-why"></small>
+            </div>
+
+            <div class="bento-col">
+              <div class="card" id="rules-card">
+                <h3 data-i18n="rules_title">قوانین سفارشی یکپارچه</h3>
+                <p class="hint" data-i18n="rules_hint">...</p>
+
+                <div class="seg four rule-dest" id="rule-dest" role="radiogroup">
+                  <button type="button" data-dest="direct" class="on"><span class="ldot direct"></span><span data-i18n="rule_dest_direct">مستقیم</span></button>
+                  <button type="button" data-dest="aether"><span class="ldot aether"></span><span data-i18n="rule_dest_aether">اتر</span></button>
+                  <button type="button" data-dest="clean"><span class="ldot clean"></span><span data-i18n="rule_dest_clean">آی‌پی تمیز</span></button>
+                  <button type="button" data-dest="block"><span class="ldot block"></span><span data-i18n="rule_dest_block">مسدود</span></button>
+                </div>
+
+                <div class="add-row">
+                  <input id="rule-in" class="input" dir="ltr" data-i18n-ph="rule_ph" placeholder="example.com · 1.2.3.0/24" spellcheck="false" autocapitalize="off" autocomplete="off" />
+                  <button type="button" class="btn small" id="rule-add" data-i18n="split_add">افزودن</button>
+                </div>
+                <p class="hint rule-note" id="rule-hint" data-i18n="rule_cidr_hint"></p>
+
+                <div class="rule-filters" id="rule-filter">
+                  <button type="button" class="chip mini on" data-f="all" data-i18n="rule_filter_all">همه</button>
+                  <button type="button" class="chip mini" data-f="direct" data-i18n="lane_direct">مستقیم</button>
+                  <button type="button" class="chip mini" data-f="aether" data-i18n="lane_aether">اتر</button>
+                  <button type="button" class="chip mini" data-f="clean" data-i18n="lane_clean">آی‌پی تمیز</button>
+                  <button type="button" class="chip mini" data-f="block" data-i18n="rt_block">مسدود</button>
+                </div>
+
+                <div class="tags" id="rules-list"></div>
+              </div>
             </div>
           </div>
         </section>
 
         <!-- ============================= 4. SETTINGS ============================= -->
         <section class="view" id="view-settings">
-          <div id="ws-settings-slot">
-            <div class="card" id="ws-card">
-              <h3 data-i18n="ws_title">حساب ویندسکرایب</h3>
-              <p class="hint" data-i18n="ws_note">...</p>
-              <div id="ws-login">
-                <div class="ws-form">
-                  <input id="ws-user" class="input" dir="ltr" autocomplete="username" data-i18n-ph="ws_user" placeholder="Username" />
-                  <input id="ws-pass" class="input" dir="ltr" type="password" autocomplete="current-password" data-i18n-ph="ws_pass" placeholder="Password" />
-                  <input id="ws-2fa" class="input" dir="ltr" inputmode="numeric" autocomplete="one-time-code" data-i18n-ph="ws_2fa" placeholder="2FA" hidden />
+          <div class="bento-two">
+            <div class="bento-col">
+              <div id="ws-settings-slot">
+                <div class="card" id="ws-card">
+                  <h3 data-i18n="ws_title">حساب ویندسکرایب</h3>
+                  <p class="hint" data-i18n="ws_note">...</p>
+                  <div id="ws-login">
+                    <div class="ws-form">
+                      <input id="ws-user" class="input" dir="ltr" autocomplete="username" data-i18n-ph="ws_user" placeholder="Username" />
+                      <input id="ws-pass" class="input" dir="ltr" type="password" autocomplete="current-password" data-i18n-ph="ws_pass" placeholder="Password" />
+                      <input id="ws-2fa" class="input" dir="ltr" inputmode="numeric" autocomplete="one-time-code" data-i18n-ph="ws_2fa" placeholder="2FA" hidden />
+                    </div>
+                    <label class="check"><input type="checkbox" id="ws-via" /> <span data-i18n="ws_via_aether">ورود از طریق اتر</span></label>
+                    <div class="sw-row start"><button type="button" class="btn" id="btn-ws-login" data-i18n="ws_login">ورود</button></div>
+                    <div class="ws-sep"></div>
+                    <div class="ws-form">
+                      <input id="ws-hash" class="input" dir="ltr" type="password" autocomplete="off" spellcheck="false" data-i18n-ph="wsh_ph" placeholder="Account hash" />
+                    </div>
+                    <div class="sw-row start">
+                      <button type="button" class="btn small" id="btn-ws-hash-login" data-i18n="wsh_login">ورود با هَش</button>
+                      <button type="button" class="btn small ghost" id="btn-ws-signup" data-i18n="wsh_signup">ساخت حساب هَش‌شده</button>
+                      <button type="button" class="btn small ghost" id="btn-wsa-cancel" data-i18n="ws_captcha_cancel" hidden>انصراف</button>
+                    </div>
+                    <p class="hint" data-i18n="wsh_note">...</p>
+                  </div>
+
+                  <div id="ws-created" hidden>
+                    <h4 data-i18n="wsh_created_title">حساب هَش‌شده ساخته شد</h4>
+                    <p class="hint" data-i18n="wsh_created_note">...</p>
+                    <div class="created-row"><span data-i18n="wsh_user">نام کاربری</span><code id="ws-created-user" dir="ltr"></code></div>
+                    <div class="created-row"><span data-i18n="wsh_pass">رمز عبور</span><code id="ws-created-pass" dir="ltr"></code></div>
+                    <div class="created-row"><span data-i18n="wsh_hash">هَش</span><code id="ws-created-hash" dir="ltr"></code></div>
+                    <div class="sw-row start">
+                      <button type="button" class="btn small" id="btn-ws-created-copy" data-i18n="wsh_copy_all">کپی همه</button>
+                      <button type="button" class="btn small ghost" id="btn-ws-created-close" data-i18n="wsh_close">ذخیره کردم</button>
+                    </div>
+                  </div>
+
+                  <div id="ws-captcha" hidden>
+                    <p class="hint" id="ws-captcha-hint" data-i18n="ws_captcha_hint"></p>
+                    <pre id="ws-captcha-art" class="captcha-art" dir="ltr" aria-label="CAPTCHA"></pre>
+                    <div id="ws-cs" class="cs" dir="ltr" hidden>
+                      <div class="cs-pic" id="ws-cs-pic"><img id="ws-cs-bg" alt="" /><img id="ws-cs-piece" alt="" /></div>
+                      <div class="cs-bar" id="ws-cs-bar"><span data-i18n="ws_captcha_slide">Slide</span><i class="cs-knob" id="ws-cs-knob"></i></div>
+                    </div>
+                    <div class="ws-form">
+                      <input id="ws-captcha-answer" class="input" dir="ltr" inputmode="numeric" autocomplete="off" spellcheck="false" data-i18n-ph="ws_captcha_ph" placeholder="CAPTCHA" />
+                      <input id="ws-captcha-2fa" class="input" dir="ltr" inputmode="numeric" autocomplete="one-time-code" data-i18n-ph="ws_captcha_2fa_ph" placeholder="2FA" />
+                    </div>
+                    <div class="sw-row start">
+                      <button type="button" class="btn" id="btn-ws-captcha-ok" data-i18n="ws_captcha_ok">تأیید و ورود</button>
+                      <button type="button" class="btn small ghost" id="btn-ws-captcha-new" data-i18n="ws_captcha_new">کپچای جدید</button>
+                      <button type="button" class="btn small ghost" id="btn-ws-captcha-cancel" data-i18n="ws_captcha_cancel">انصراف</button>
+                    </div>
+                  </div>
+
+                  <div id="ws-account" hidden>
+                    <div class="row nb">
+                      <div class="row-t"><b id="ws-name" dir="ltr"></b><small id="ws-email" dir="ltr"></small></div>
+                      <span class="badge" id="ws-plan"></span>
+                    </div>
+                    <div class="usage">
+                      <div class="bar" id="ws-barwrap"><i id="ws-bar"></i></div>
+                      <div class="usage-t"><span data-i18n="ws_usage">حجم مصرفی</span><b id="ws-usage" dir="ltr"></b></div>
+                      <small class="sub" id="ws-reset"></small>
+                    </div>
+                    <div class="sw-row start">
+                      <button type="button" class="btn small" id="btn-ws-refresh" data-i18n="ws_refresh">بروزرسانی وضعیت</button>
+                      <button type="button" class="btn small ghost" id="btn-ws-logout" data-i18n="ws_logout">خروج از حساب</button>
+                    </div>
+                  </div>
+
+                  <div id="ws-accounts-box" hidden>
+                    <div class="ws-sep"></div>
+                    <div class="row-t"><b data-i18n="wsa_title">حساب‌های ذخیره‌شده</b><small data-i18n="wsa_hint">...</small></div>
+                    <div class="region-list" id="ws-accounts"></div>
+                    <div class="sw-row start">
+                      <button type="button" class="btn small" id="btn-wsa-add" data-i18n="wsa_add">افزودن حساب</button>
+                      <button type="button" class="btn small ghost" id="btn-wsa-refresh" data-i18n="wsa_refresh">بروزرسانی همه</button>
+                    </div>
+                    <label class="check"><input type="checkbox" id="ws-autoswitch" /> <span data-i18n="wsa_auto">سوییچ خودکار بین حساب‌ها</span></label>
+                  </div>
                 </div>
-                <label class="check"><input type="checkbox" id="ws-via" /> <span data-i18n="ws_via_aether">ورود از طریق اتر</span></label>
-                <div class="sw-row start"><button class="btn" id="btn-ws-login" data-i18n="ws_login">ورود</button></div>
-                <div class="ws-sep"></div>
-                <div class="ws-form">
-                  <input id="ws-hash" class="input" dir="ltr" type="password" autocomplete="off" spellcheck="false" data-i18n-ph="wsh_ph" placeholder="Account hash" />
-                </div>
-                <div class="sw-row start">
-                  <button class="btn small" id="btn-ws-hash-login" data-i18n="wsh_login">ورود با هَش</button>
-                  <button class="btn small ghost" id="btn-ws-signup" data-i18n="wsh_signup">ساخت حساب هَش‌شده</button>
-                  <button class="btn small ghost" id="btn-wsa-cancel" data-i18n="ws_captcha_cancel" hidden>انصراف</button>
-                </div>
-                <p class="hint" data-i18n="wsh_note">...</p>
               </div>
 
-              <div id="ws-created" hidden>
-                <h4 data-i18n="wsh_created_title">حساب هَش‌شده ساخته شد</h4>
-                <p class="hint" data-i18n="wsh_created_note">...</p>
-                <div class="created-row"><span data-i18n="wsh_user">نام کاربری</span><code id="ws-created-user" dir="ltr"></code></div>
-                <div class="created-row"><span data-i18n="wsh_pass">رمز عبور</span><code id="ws-created-pass" dir="ltr"></code></div>
-                <div class="created-row"><span data-i18n="wsh_hash">هَش</span><code id="ws-created-hash" dir="ltr"></code></div>
-                <div class="sw-row start">
-                  <button class="btn small" id="btn-ws-created-copy" data-i18n="wsh_copy_all">کپی همه</button>
-                  <button class="btn small ghost" id="btn-ws-created-close" data-i18n="wsh_close">ذخیره کردم</button>
+              <div class="card">
+                <h3 data-i18n="appearance">ظاهر</h3>
+                <div class="row">
+                  <div class="row-t"><b data-i18n="theme">تم</b></div>
+                  <div class="seg small" id="seg-theme" role="radiogroup">
+                    <button type="button" data-v="dark"><svg class="mini"><use href="#i-moon" /></svg> <span data-i18n="dark">تاریک</span></button>
+                    <button type="button" data-v="light"><svg class="mini"><use href="#i-sun" /></svg> <span data-i18n="light">روشن</span></button>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-t"><b data-i18n="language">زبان</b></div>
+                  <div class="seg small" id="seg-lang" role="radiogroup">
+                    <button type="button" data-v="fa">فارسی</button>
+                    <button type="button" data-v="en">English</button>
+                  </div>
                 </div>
               </div>
 
-              <div id="ws-captcha" hidden>
-                <p class="hint" id="ws-captcha-hint" data-i18n="ws_captcha_hint"></p>
-                <pre id="ws-captcha-art" class="captcha-art" dir="ltr" aria-label="CAPTCHA"></pre>
-                <div id="ws-cs" class="cs" dir="ltr" hidden>
-                  <div class="cs-pic" id="ws-cs-pic"><img id="ws-cs-bg" alt="" /><img id="ws-cs-piece" alt="" /></div>
-                  <div class="cs-bar" id="ws-cs-bar"><span data-i18n="ws_captcha_slide">Slide</span><i class="cs-knob" id="ws-cs-knob"></i></div>
+              <div class="card" id="upd-card">
+                <h3 data-i18n="upd_title">به‌روزرسانی برنامه</h3>
+                <div class="row">
+                  <div class="row-t"><b data-i18n="upd_current">نسخه فعلی</b><small id="upd-ver" dir="ltr"></small></div>
+                  <button type="button" class="btn small" id="btn-upd-check" data-i18n="upd_check">بررسی نسخه جدید</button>
                 </div>
-                <div class="ws-form">
-                  <input id="ws-captcha-answer" class="input" dir="ltr" inputmode="numeric" autocomplete="off" spellcheck="false" data-i18n-ph="ws_captcha_ph" placeholder="CAPTCHA" />
-                  <input id="ws-captcha-2fa" class="input" dir="ltr" inputmode="numeric" autocomplete="one-time-code" data-i18n-ph="ws_captcha_2fa_ph" placeholder="2FA" />
+                <div class="upd-box" id="upd-box" hidden></div>
+                <div class="upd-progress" id="upd-progress" hidden aria-live="polite">
+                  <ol class="upd-steps" id="upd-steps">
+                    <li data-st="checking" data-i18n="upd_st_checking">بررسی نسخه</li>
+                    <li data-st="downloading" data-i18n="upd_st_downloading">دانلود</li>
+                    <li data-st="verifying" data-i18n="upd_st_verifying">راستی‌آزمایی SHA-256</li>
+                    <li data-st="installing" data-i18n="upd_st_installing">نصب</li>
+                    <li data-st="ready" data-i18n="upd_st_ready">آمادهٔ راه‌اندازی مجدد</li>
+                  </ol>
+                  <div class="bar" id="upd-bar"><i id="upd-bar-i"></i></div>
+                  <div class="upd-stats" id="upd-stats"></div>
+                  <div class="upd-err" id="upd-err" hidden></div>
+                  <div class="sw-row"><button type="button" class="btn" id="btn-upd-restart" data-i18n="upd_restart" hidden>راه‌اندازی مجدد سپهر</button></div>
                 </div>
-                <div class="sw-row start">
-                  <button class="btn" id="btn-ws-captcha-ok" data-i18n="ws_captcha_ok">تأیید و ورود</button>
-                  <button class="btn small ghost" id="btn-ws-captcha-new" data-i18n="ws_captcha_new">کپچای جدید</button>
-                  <button class="btn small ghost" id="btn-ws-captcha-cancel" data-i18n="ws_captcha_cancel">انصراف</button>
-                </div>
+              </div>
+            </div>
+
+            <div class="bento-col">
+              <div class="card">
+                <h3 data-i18n="protection_settings">امنیت، شبکه و رفتار برنامه</h3>
+                <div id="toggles"></div>
               </div>
 
-              <div id="ws-account" hidden>
-                <div class="row nb">
-                  <div class="row-t"><b id="ws-name" dir="ltr"></b><small id="ws-email" dir="ltr"></small></div>
-                  <span class="badge" id="ws-plan"></span>
-                </div>
-                <div class="usage">
-                  <div class="bar" id="ws-barwrap"><i id="ws-bar"></i></div>
-                  <div class="usage-t"><span data-i18n="ws_usage">حجم مصرفی</span><b id="ws-usage" dir="ltr"></b></div>
-                  <small class="sub" id="ws-reset"></small>
-                </div>
-                <div class="sw-row start">
-                  <button class="btn small" id="btn-ws-refresh" data-i18n="ws_refresh">بروزرسانی وضعیت</button>
-                  <button class="btn small ghost" id="btn-ws-logout" data-i18n="ws_logout">خروج از حساب</button>
-                </div>
+              <div class="card" id="lan-card" hidden>
+                <h3 data-i18n="lan_title">اشتراک‌گذاری LAN</h3>
+                <p class="hint" data-i18n="lan_note">پس از اتصال فعال می‌شود؛ در گوشی یک پروکسی HTTP با این مشخصات بسازید یا QR را اسکن کنید.</p>
+                <div class="lan-box" id="lan-box"></div>
               </div>
 
-              <div id="ws-accounts-box" hidden>
-                <div class="ws-sep"></div>
-                <div class="row-t"><b data-i18n="wsa_title">حساب‌های ذخیره‌شده</b><small data-i18n="wsa_hint">...</small></div>
-                <div class="region-list" id="ws-accounts"></div>
-                <div class="sw-row start">
-                  <button class="btn small" id="btn-wsa-add" data-i18n="wsa_add">افزودن حساب</button>
-                  <button class="btn small ghost" id="btn-wsa-refresh" data-i18n="wsa_refresh">بروزرسانی همه</button>
+              <details class="card adv" id="adv">
+                <summary><span data-i18n="advanced">تنظیمات پیشرفته</span><svg class="chev"><use href="#i-chev" /></svg></summary>
+                <div id="toggles-adv"></div>
+                <div class="row col" id="row-ech" hidden>
+                  <div class="row-t"><b data-i18n="ech_value">مقدار ECH</b><small data-i18n="ech_hint">auto یا Base64 دستی</small></div>
+                  <input id="in-ech" class="input" dir="ltr" placeholder="auto" />
                 </div>
-                <label class="check"><input type="checkbox" id="ws-autoswitch" /> <span data-i18n="wsa_auto">سوییچ خودکار بین حساب‌ها</span></label>
-              </div>
+                <div class="row">
+                  <div class="row-t"><b data-i18n="bridge_port">پورت پل (Bridge)</b><small data-i18n="bridge_port_hint">HTTP + SOCKS5 روی ۱۲۷.۰.۰.۱</small></div>
+                  <input id="in-port" class="input num" type="text" inputmode="numeric" pattern="[0-9]*" dir="ltr" lang="en" />
+                </div>
+                <div class="row col" id="row-lanpw" hidden>
+                  <div class="row-t"><b data-i18n="lan_password">گذرواژه اشتراک LAN</b><small data-i18n="lan_user">نام کاربری: sepehr</small></div>
+                  <input id="in-lanpw" class="input" dir="ltr" />
+                </div>
+                <div class="row">
+                  <div class="row-t"><b data-i18n="ws_dns">DNS ویندسکرایب</b><small data-i18n="ws_dns_hint">...</small></div>
+                  <input id="in-wsdns" class="input" dir="ltr" placeholder="10.255.255.1" />
+                </div>
+                <div class="row col" id="row-dns">
+                  <div class="row-t"><b data-i18n="dns_title">سرور DNS (حالت TUN)</b><small data-i18n="dns_hint">ریزالور مجازی تونل از این سرورها (از مسیر امن) می‌پرسد.</small></div>
+                  <div class="dd" id="dns-dd">
+                    <button type="button" class="dd-btn" id="dns-dd-btn" aria-haspopup="listbox" aria-expanded="false">
+                      <span id="dns-dd-label" data-i18n="dns_default">پیش‌فرض (Cloudflare + Google + Quad9)</span>
+                      <svg class="mini dd-chev"><use href="#i-chev" /></svg>
+                    </button>
+                    <div class="dd-menu" id="dns-dd-menu" role="listbox" hidden>
+                      <button type="button" class="dd-opt" role="option" data-v="" data-i18n="dns_default">پیش‌فرض (Cloudflare + Google + Quad9)</button>
+                      <button type="button" class="dd-opt" role="option" data-v="1.1.1.1,1.0.0.1" dir="ltr">Cloudflare (1.1.1.1)</button>
+                      <button type="button" class="dd-opt" role="option" data-v="8.8.8.8,8.8.4.4" dir="ltr">Google (8.8.8.8)</button>
+                      <button type="button" class="dd-opt" role="option" data-v="9.9.9.9,149.112.112.112" dir="ltr">Quad9 (9.9.9.9)</button>
+                      <button type="button" class="dd-opt" role="option" data-v="94.140.14.14,94.140.15.15" dir="ltr">AdGuard (94.140.14.14)</button>
+                      <button type="button" class="dd-opt" role="option" data-v="custom" data-i18n="dns_custom">سفارشی…</button>
+                    </div>
+                  </div>
+                  <input id="dns-custom" class="input" dir="ltr" hidden data-i18n-ph="dns_ph" placeholder="1.1.1.1, 9.9.9.9" />
+                </div>
+                <div class="row col">
+                  <div class="row-t inline-between"><b data-i18n="env_cmds">دستورات env ترمینال</b>
+                    <button type="button" class="btn small ghost" id="btn-copy-env"><svg class="mini"><use href="#i-copy" /></svg> <span data-i18n="copy">کپی</span></button>
+                  </div>
+                  <pre class="code" id="env-box" dir="ltr"></pre>
+                </div>
+              </details>
             </div>
           </div>
-
-          <div class="card">
-            <h3 data-i18n="protection_settings">امنیت، شبکه و رفتار برنامه</h3>
-            <div id="toggles"></div>
-          </div>
-
-          <div class="card" id="lan-card" hidden>
-            <h3 data-i18n="lan_title">اشتراک‌گذاری LAN</h3>
-            <p class="hint" data-i18n="lan_note">پس از اتصال فعال می‌شود؛ در گوشی یک پروکسی HTTP با این مشخصات بسازید یا QR را اسکن کنید.</p>
-            <div class="lan-box" id="lan-box"></div>
-          </div>
-
-          <div class="card">
-            <h3 data-i18n="appearance">ظاهر</h3>
-            <div class="row">
-              <div class="row-t"><b data-i18n="theme">تم</b></div>
-              <div class="seg small" id="seg-theme">
-                <button data-v="dark"><svg class="mini"><use href="#i-moon" /></svg> <span data-i18n="dark">تاریک</span></button>
-                <button data-v="light"><svg class="mini"><use href="#i-sun" /></svg> <span data-i18n="light">روشن</span></button>
-              </div>
-            </div>
-            <div class="row">
-              <div class="row-t"><b data-i18n="language">زبان</b></div>
-              <div class="seg small" id="seg-lang">
-                <button data-v="fa">فارسی</button>
-                <button data-v="en">English</button>
-              </div>
-            </div>
-          </div>
-
-          <div class="card" id="upd-card">
-            <h3 data-i18n="upd_title">به‌روزرسانی برنامه</h3>
-            <div class="row">
-              <div class="row-t"><b data-i18n="upd_current">نسخه فعلی</b><small id="upd-ver" dir="ltr"></small></div>
-              <button class="btn small" id="btn-upd-check" data-i18n="upd_check">بررسی نسخه جدید</button>
-            </div>
-            <div class="upd-box" id="upd-box" hidden></div>
-            <div class="upd-progress" id="upd-progress" hidden aria-live="polite">
-              <ol class="upd-steps" id="upd-steps">
-                <li data-st="checking" data-i18n="upd_st_checking">بررسی نسخه</li>
-                <li data-st="downloading" data-i18n="upd_st_downloading">دانلود</li>
-                <li data-st="verifying" data-i18n="upd_st_verifying">راستی‌آزمایی SHA-256</li>
-                <li data-st="installing" data-i18n="upd_st_installing">نصب</li>
-                <li data-st="ready" data-i18n="upd_st_ready">آمادهٔ راه‌اندازی مجدد</li>
-              </ol>
-              <div class="bar" id="upd-bar"><i id="upd-bar-i"></i></div>
-              <div class="upd-stats" id="upd-stats"></div>
-              <div class="upd-err" id="upd-err" hidden></div>
-              <div class="sw-row"><button class="btn" id="btn-upd-restart" data-i18n="upd_restart" hidden>راه‌اندازی مجدد سپهر</button></div>
-            </div>
-          </div>
-
-          <details class="card adv" id="adv">
-            <summary><span data-i18n="advanced">تنظیمات پیشرفته</span><svg class="chev"><use href="#i-chev" /></svg></summary>
-            <div id="toggles-adv"></div>
-            <div class="row col" id="row-ech" hidden>
-              <div class="row-t"><b data-i18n="ech_value">مقدار ECH</b><small data-i18n="ech_hint">auto یا Base64 دستی</small></div>
-              <input id="in-ech" class="input" dir="ltr" placeholder="auto" />
-            </div>
-            <div class="row">
-              <div class="row-t"><b data-i18n="bridge_port">پورت پل (Bridge)</b><small data-i18n="bridge_port_hint">HTTP + SOCKS5 روی ۱۲۷.۰.۰.۱</small></div>
-              <input id="in-port" class="input num" type="number" min="1024" max="65535" dir="ltr" />
-            </div>
-            <div class="row col" id="row-lanpw" hidden>
-              <div class="row-t"><b data-i18n="lan_password">گذرواژه اشتراک LAN</b><small data-i18n="lan_user">نام کاربری: sepehr</small></div>
-              <input id="in-lanpw" class="input" dir="ltr" />
-            </div>
-            <div class="row">
-              <div class="row-t"><b data-i18n="ws_dns">DNS ویندسکرایب</b><small data-i18n="ws_dns_hint">...</small></div>
-              <input id="in-wsdns" class="input" dir="ltr" placeholder="10.255.255.1" />
-            </div>
-            <div class="row col" id="row-dns">
-              <div class="row-t"><b data-i18n="dns_title">سرور DNS (حالت TUN)</b><small data-i18n="dns_hint">ریزالور مجازی تونل از این سرورها (از مسیر امن) می‌پرسد.</small></div>
-              <select id="dns-sel" class="input">
-                <option value="" data-i18n="dns_default">پیش‌فرض (Cloudflare + Google + Quad9)</option>
-                <option value="1.1.1.1,1.0.0.1">Cloudflare</option>
-                <option value="8.8.8.8,8.8.4.4">Google</option>
-                <option value="9.9.9.9,149.112.112.112">Quad9</option>
-                <option value="94.140.14.14,94.140.15.15">AdGuard</option>
-                <option value="custom" data-i18n="dns_custom">سفارشی…</option>
-              </select>
-              <input id="dns-custom" class="input" dir="ltr" hidden data-i18n-ph="dns_ph" placeholder="1.1.1.1, 9.9.9.9" />
-            </div>
-            <div class="row col">
-              <div class="row-t"><b data-i18n="env_cmds">دستورات env ترمینال</b>
-                <button class="btn small ghost" id="btn-copy-env"><svg class="mini"><use href="#i-copy" /></svg> <span data-i18n="copy">کپی</span></button>
-              </div>
-              <pre class="code" id="env-box" dir="ltr"></pre>
-            </div>
-          </details>
           <p class="foot" dir="ltr">Sepehr <span id="ver2"></span> · Linux · Aether + Psiphon + Windscribe</p>
         </section>
 
         <!-- ============================ 5. DIAGNOSTICS ============================ -->
         <section class="view" id="view-diag">
-          <div class="card">
-            <div class="row nb">
-              <div class="row-t"><b data-i18n="health">تست سلامت</b><small data-i18n="health_hint">DNS، WebRTC، پینگ/جیتر/افت بسته، helper و setcap</small></div>
-              <button class="btn small" id="btn-diag"><svg class="mini"><use href="#i-pulse" /></svg> <span data-i18n="run_test">اجرای تست</span></button>
+          <div class="bento-two diag-top">
+            <div class="card">
+              <div class="row nb">
+                <div class="row-t"><b data-i18n="health">تست سلامت</b><small data-i18n="health_hint">DNS، WebRTC، پینگ/جیتر/افت بسته، helper و setcap</small></div>
+                <button type="button" class="btn small" id="btn-diag"><svg class="mini"><use href="#i-pulse" /></svg> <span data-i18n="run_test">اجرای تست</span></button>
+              </div>
+              <div id="diag-out" class="diag-out"></div>
             </div>
-            <div id="diag-out" class="diag-out"></div>
+
+            <div class="card">
+              <h3 data-i18n="mem_title">حافظه هوشمند</h3>
+              <p class="hint" data-i18n="mem_hint">تاکتیک‌های آموخته‌شدهٔ هر شبکه (memory.json) را پاک می‌کند تا برنامه دوباره از صفر یاد بگیرد. فقط در حالت قطع.</p>
+              <div class="sw-row start">
+                <button type="button" class="btn small" id="btn-mem" data-i18n="mem_reset">پاک‌سازی حافظه هوشمند</button>
+                <button type="button" class="btn small ghost" id="btn-mem-warp" data-i18n="mem_reset_warp">پاک‌سازی + ریست هویت WARP</button>
+              </div>
+            </div>
           </div>
 
-          <div class="card">
-            <h3 data-i18n="mem_title">حافظه هوشمند</h3>
-            <p class="hint" data-i18n="mem_hint">تاکتیک‌های آموخته‌شدهٔ هر شبکه (memory.json) را پاک می‌کند تا برنامه دوباره از صفر یاد بگیرد. فقط در حالت قطع.</p>
-            <div class="sw-row start">
-              <button class="btn small" id="btn-mem" data-i18n="mem_reset">پاک‌سازی حافظه هوشمند</button>
-              <button class="btn small ghost" id="btn-mem-warp" data-i18n="mem_reset_warp">پاک‌سازی + ریست هویت WARP</button>
-            </div>
-          </div>
-
-          <div class="card">
+          <div class="card log-card">
             <div class="row nb">
               <h3 data-i18n="logs" style="margin:0">لاگ زنده</h3>
-              <button class="btn small ghost" id="btn-copy-log"><svg class="mini"><use href="#i-copy" /></svg> <span data-i18n="copy_report">کپی گزارش سانسورشده</span></button>
+              <button type="button" class="btn small ghost" id="btn-copy-log"><svg class="mini"><use href="#i-copy" /></svg> <span data-i18n="copy_report">کپی گزارش سانسورشده</span></button>
             </div>
             <div class="log-tools">
-              <div class="seg small" id="seg-level">
-                <button data-v="ALL" class="on" data-i18n="all">همه</button>
-                <button data-v="I">INFO</button>
-                <button data-v="W">WARN</button>
-                <button data-v="E">ERROR</button>
+              <div class="seg small" id="seg-level" role="radiogroup">
+                <button type="button" data-v="ALL" class="on" data-i18n="all">همه</button>
+                <button type="button" data-v="I">INFO</button>
+                <button type="button" data-v="W">WARN</button>
+                <button type="button" data-v="E">ERROR</button>
               </div>
               <label class="search compact"><svg><use href="#i-search" /></svg>
                 <input id="log-search" type="search" data-i18n-ph="filter" placeholder="فیلتر…" autocomplete="off" /></label>

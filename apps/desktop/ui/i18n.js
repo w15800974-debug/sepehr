@@ -132,6 +132,13 @@ window.I18N = {
     rule_bad: "یک دامنهٔ معتبر (مثل example.com) یا آدرس IPv4/CIDR معتبر وارد کنید",
     rule_filter_all: "همه",
     rules_empty: "هنوز قانون سفارشی اضافه نشده است",
+
+    // ---- v0.9.0 Bento Cockpit UI ----
+    rail_tag: "لینوکس · ۳ مسیره",
+    hero_kicker: "وضعیت هسته و نشست",
+    deck_mode_label: "معماری اتصال",
+    passport_title: "هویت و خروجی شبکه",
+    topo_title: "مسیر زندهٔ بسته‌ها",
   },
   en: {
     app: "Sepehr", tab_home: "Home", tab_regions: "Servers", tab_routing: "Routing", tab_settings: "Settings", tab_diag: "Diagnostics",
@@ -265,6 +272,13 @@ window.I18N = {
     rule_bad: "Enter a valid domain (like example.com) or IPv4/CIDR",
     rule_filter_all: "All",
     rules_empty: "No custom rules added yet",
+
+    // ---- v0.9.0 Bento Cockpit UI ----
+    rail_tag: "Linux · 3-lane",
+    hero_kicker: "Core & session status",
+    deck_mode_label: "Connection architecture",
+    passport_title: "Network exit passport",
+    topo_title: "Live packet path",
   },
 };
 

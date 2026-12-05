@@ -25,16 +25,17 @@ if (!/FA_COUNTRIES/.test(js)) fail("app.js must use FA_COUNTRIES");
 if (Object.keys(window.FA_COUNTRIES).length < 55) fail("FA_COUNTRIES incomplete");
 
 // v0.4.0: exactly four connection modes, the Windscribe account card and location list
-const modeBtns = [...html.matchAll(/<button data-v="([a-z_]+)" data-i18n="mode_[a-z_]+"/g)].map((m) => m[1]);
+const segModeBlock = html.slice(html.indexOf('id="seg-mode"'), html.indexOf("</div>", html.indexOf('id="seg-mode"')));
+const modeBtns = [...segModeBlock.matchAll(/data-v="([a-z_]+)"/g)].map((m) => m[1]);
 if (JSON.stringify(modeBtns) !== JSON.stringify(["aether", "chain", "windscribe", "aether_windscribe"])) fail("seg-mode must offer exactly the four modes, got " + modeBtns);
 for (const id of ["ws-card", "ws-user", "ws-pass", "ws-2fa", "ws-via", "btn-ws-login", "btn-ws-logout", "btn-ws-refresh", "ws-bar", "ws-plan", "ws-usage", "ws-port", "ws-list", "ws-fav-list", "ws-quick-slot"]) if (!ids.has(id)) fail("index.html lacks #" + id);
 if (!/wsCountry/.test(js) || !/faName\(\(loc\.cc/.test(js)) fail("Windscribe locations must use FA_COUNTRIES (IL = «فلسطین اشغالی»)");
 if (!/invoke\("ws_login"/.test(js) || !/need_2fa/.test(js)) fail("the login form must support the 2FA step");
-if (!/layoutChain/.test(js)) fail("the chain diagram must adapt to the direct Windscribe mode");
+if (!/layoutChain/.test(js)) fail("the chain topology must adapt to the direct Windscribe mode");
 for (const k of ["mode_windscribe", "mode_aether_windscribe", "ws_via_aether", "ws_unlimited"]) if (!fa.includes(k)) fail("missing i18n key " + k);
 if (/windows|darwin|macos/i.test(js)) fail("Linux-only: no Windows/macOS code in the UI");
 
-// v0.4.0: `hidden` must always win over class display rules
+// v0.4.0+: `hidden` must always win over class display rules
 if (!/\[hidden\]\s*\{\s*display\s*:\s*none\s*!important/.test(css)) fail("style.css needs [hidden] { display: none !important; }");
 for (const k of ["UDP carrier silent", "2FA", "CAPTCHA", "API error 500: Missing client authentication", "API error 1337"]) if (!js.includes(k)) fail("msgFa lacks a translation for: " + k);
 
@@ -44,7 +45,7 @@ for (const c of ["ws_login_captcha", "ws_login_captcha_new", "ws_login_cancel"])
 for (const k of ["ws_captcha_hint", "ws_captcha_slide", "ws_captcha_ph", "ws_captcha_ok", "ws_captcha_new", "ws_captcha_cancel", "ws_captcha_wrong"]) if (!fa.includes(k)) fail("missing i18n key " + k);
 if (!/r\.captcha/.test(js)) fail("the login result handler must show a CAPTCHA");
 
-// GPU / CPU rules (v0.3.0+)
+// GPU / CPU & WebKitGTK UX guards
 if (/backdrop-filter/.test(css)) fail("style.css must not use backdrop-filter");
 if (/drop-shadow\(/.test(css)) fail("style.css must not use drop-shadow()");
 if (/background-attachment\s*:\s*fixed/.test(css)) fail("style.css must not use background-attachment: fixed");
@@ -53,16 +54,23 @@ if (/breathe/.test(css)) fail("no infinite breathe animation");
 if (!/visibilitychange/.test(js)) fail("app.js must stop its timers when hidden");
 if (!/flagCode/.test(js)) fail("the flag must only be rebuilt when the country changes");
 
+// v0.9.0: WebKitGTK native <select> ban + user-select lock + Bento Cockpit controls
+if (/<select\b/i.test(html)) fail("native <select> is forbidden on Linux WebKitGTK (use segmented pills or custom dropdown)");
+if (!/-webkit-user-select\s*:\s*none/.test(css) || !/user-select\s*:\s*none/.test(css)) fail("style.css must disable accidental text selection with user-select: none and -webkit-user-select: none");
+if (!/-webkit-user-select\s*:\s*text/.test(css) || !/user-select\s*:\s*text/.test(css)) fail("style.css must re-enable user-select: text on inputs, logs, env, and copyable IPs");
+for (const id of ["hero-cockpit", "btn-connect", "btn-connect-label", "chain-topo", "dns-dd", "dns-dd-btn", "dns-dd-menu"]) if (!ids.has(id)) fail("index.html lacks v0.9.0 element #" + id);
+
 // forbidden features
 for (const w of [/\btor\b/i, /xray|v2ray/i, /preset/i, /autostart|auto-start/i]) {
   if (w.test(js) || w.test(html)) fail("forbidden feature mentioned in the UI: " + w);
 }
 
-// v0.5.0: several accounts, hashed login / sign-up, protocol picker
+// v0.5.0: several accounts, hashed login / sign-up, segmented protocol picker
 for (const id of ["ws-accounts-box", "ws-accounts", "btn-wsa-add", "btn-wsa-refresh", "btn-wsa-cancel", "ws-autoswitch", "ws-hash", "btn-ws-hash-login", "btn-ws-signup", "ws-created", "ws-created-user", "ws-created-pass", "ws-created-hash", "btn-ws-created-copy", "btn-ws-created-close", "ws-proto", "ws-proto-hint"]) if (!ids.has(id)) fail("index.html lacks #" + id);
 for (const c of ["ws_accounts", "ws_accounts_refresh", "ws_account_use", "ws_account_remove", "ws_account_reveal", "ws_login_hash", "ws_signup", "ws_signup_captcha", "ws_signup_captcha_new", "ws_signup_cancel"]) if (!js.includes('"' + c + '"')) fail("app.js must call " + c);
 if (!/windscribe_protocol/.test(js) || !/windscribe_auto_switch/.test(js)) fail("the protocol and auto-switch settings must be wired");
-for (const v of ["auto", "wireguard", "ikev2"]) if (!new RegExp('<option value="' + v + '"').test(html.slice(html.indexOf('id="ws-proto"')))) fail("protocol picker lacks " + v);
+const wsProtoBlock = html.slice(html.indexOf('id="ws-proto"'), html.indexOf("</div>", html.indexOf('id="ws-proto"')));
+for (const v of ["auto", "wireguard", "ikev2"]) if (!new RegExp('data-v="' + v + '"').test(wsProtoBlock)) fail("protocol picker lacks segmented option " + v);
 for (const k of ["wsa_title", "wsa_auto", "wsh_login", "wsh_signup", "wsh_created_note", "wsp_title", "wsp_ike_missing"]) if (!fa.includes(k)) fail("missing i18n key " + k);
 for (const s of ["IKEv2 needs strongSwan", "Windscribe account switched automatically", "IKEv2 cannot run through Aether", "swanctl could not register the IKEv2 connection", "strongSwan is unavailable: charon lacks", "IKEv2 did not connect", "only creates accounts from its official apps"]) if (!js.includes(s)) fail("msgFa lacks a translation for: " + s);
 if (/\.innerHTML\s*=/.test(js)) fail("account data must reach the page through textContent only");
@@ -79,8 +87,8 @@ for (const k of ["upd_st_checking", "upd_st_downloading", "upd_st_verifying", "u
 for (const s of ["SHA-256 mismatch", "cannot reach GitHub", "download stalled", "update rejected", "installation failed", "no supported package manager"]) if (!js.includes(s)) fail("msgFa lacks a translation for: " + s);
 if (!/ike\.can_install/.test(js) || !/ike\.manager/.test(js)) fail("the IKEv2 box must use the readiness the backend reports");
 
-// v0.6.0–v0.8.0: AI Mode, unified 5-tab navigation, unified Routing tab (Smart Routing + Split Tunneling)
-const tabNames = [...html.matchAll(/<button data-tab="([a-z]+)"/g)].map((m) => m[1]);
+// v0.6.0–v0.9.0: AI Mode, unified 5-tab navigation, unified Routing tab (Smart Routing + Split Tunneling)
+const tabNames = [...html.matchAll(/<button[^>]*data-tab="([a-z]+)"/g)].map((m) => m[1]);
 if (JSON.stringify(tabNames) !== JSON.stringify(["home", "regions", "routing", "settings", "diag"])) fail("nav tabs must be home, regions, routing, settings, diag; got " + tabNames);
 for (const tabName of tabNames) if (!ids.has("view-" + tabName)) fail("index.html lacks #view-" + tabName);
 
@@ -134,9 +142,16 @@ for (const l of ["fa", "en"]) for (const ph of ["{d}", "{a}", "{c}"]) if (!windo
     if (auto.includes("WireGuard") || auto.includes("IKEv2") || !auto.includes("ویندسکرایب")) fail("Auto must not name a protocol: " + auto);
     if (fa_("connecting to Windscribe…").includes("WireGuard")) fail("a line without a protocol must not claim WireGuard");
     if (!fa_("stage 2: Windscribe (WireGuard through Aether)…").includes("WireGuard")) fail("through Aether the protocol is WireGuard");
+
+    // v0.9.0: wsEngineLabel must report Linux kernel for both kernel WG and IKEv2
+    if (api.wsEngineLabel({ ws_engine: "ikev2", ws_proto: "ikev2" }) !== window.I18N.fa.ws_engine_kernel) fail("IKEv2 engine label must be kernel in fa");
+    if (api.wsEngineLabel({ ws_engine: "kernel", ws_proto: "wireguard" }) !== window.I18N.fa.ws_engine_kernel) fail("kernel WG engine label must be kernel in fa");
+    if (api.wsEngineLabel({ ws_engine: "userspace", ws_proto: "wireguard" }) !== window.I18N.fa.ws_engine_user) fail("userspace WG engine label must be userspace in fa");
+
     api.setLang("en");
     if (/WireGuard/.test(api.msgFa("connecting to Windscribe (IKEv2)…"))) fail("English IKEv2 line mentions WireGuard");
     if (api.msgFa("connecting to Windscribe (Auto)…") === "connecting to Windscribe (Auto)…") fail("English Auto line should be readable");
+    if (api.wsEngineLabel({ ws_engine: "ikev2", ws_proto: "ikev2" }) !== window.I18N.en.ws_engine_kernel) fail("IKEv2 engine label must be kernel in en");
 
     // lane domain input: normalised and validated
     const n = api.normDomain;
@@ -144,7 +159,7 @@ for (const l of ["fa", "en"]) for (const ph of ["{d}", "{a}", "{c}"]) if (!windo
     for (const g of ["example.com", "a-b.c.example.net", "xn--mgbaam7a8h.ir"]) if (!api.validLaneDomain(n(g))) fail("should be a valid lane domain: " + g);
     for (const b of ["", "localhost", "1.2.3.4", "10.0.0.0/8", "bad domain.com", "-x.com", "a..b.com", "exa$mple.com", "a".repeat(260) + ".com"]) if (api.validLaneDomain(n(b))) fail("should be rejected as a lane domain: " + b);
 
-    // v0.8.0: unified custom rules routing (Direct domain + CIDR, Aether, Clean-IP, Block + deduplication)
+    // unified custom rules routing (Direct domain + CIDR, Aether, Clean-IP, Block + deduplication)
     const cfg = { split_bypass_cidrs: [], split_direct_domains: [], route_aether_domains: [], route_clean_domains: [], split_block_domains: [] };
     const ipOk = api.applyUnifiedRule(cfg, "1.2.3.4", "direct");
     if (!ipOk.ok || ipOk.value !== "1.2.3.4/32" || !cfg.split_bypass_cidrs.includes("1.2.3.4/32")) fail("bare IPv4 in direct must normalize to /32 in split_bypass_cidrs");
@@ -178,7 +193,7 @@ for (const l of ["fa", "en"]) for (const ph of ["{d}", "{a}", "{c}"]) if (!windo
   }
 }
 
-// v0.7.0+ telemetry, quick ping, domain route tester, quick theme/lang & copy IP
+// telemetry, quick ping, domain route tester, quick theme/lang & copy IP
 for (const id of ["lanes-live-card", "lanes-mode-pill", "tl-direct", "tl-aether", "tl-clean", "tl-direct-st", "tl-aether-st", "tl-clean-st", "tl-direct-cnt", "tl-aether-cnt", "tl-clean-cnt", "sp-ping", "s-ping-meta", "btn-quick-ping", "btn-quick-ping-t", "btn-copy-ip", "btn-fav-only", "btn-quick-theme", "ic-quick-theme", "btn-quick-lang", "route-tester", "rt-in", "btn-rt-test", "rt-chips", "rt-out", "rt-host", "rt-lane", "rt-why"]) {
   if (!ids.has(id)) fail("index.html lacks element #" + id);
 }

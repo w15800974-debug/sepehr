@@ -1,4 +1,5 @@
-// Sepehr desktop UI — plain JS over Tauri's global API (CSP: no inline scripts, no remote code).
+// Sepehr 0.9 desktop UI — plain JS over Tauri's global API (CSP: no inline scripts, no remote code).
+// Pure DOM builder & textContent updates, zero native <select> dependencies, WebKitGTK-safe rendering.
 (function () {
   "use strict";
   const TAURI = window.__TAURI__;
@@ -19,27 +20,35 @@
   let flagCode = null; // exit country currently drawn in #s-flag
   let lastNoticeSeq = 0;
   let lanSig = "";
-  let ws = { logged_in: false }; // Windscribe account view (the backend never sends secrets)
-  let wsInv = null; // { premium, ports, locations } for the Servers tab
+  let ws = { logged_in: false }; // Windscribe account view (no secrets)
+  let wsInv = null; // { premium, ports, locations }
   let wsNeed2fa = false;
   let wsCaptcha = null; // pending CAPTCHA ({kind, ...}), null when none
   let wsStatusAt = 0;
   let wsAccts = []; // saved accounts (no hashes, no passwords)
-  let wsAdding = false; // add-account form is open while an account is active
+  let wsAdding = false; // add-account form open while an account is active
   let wsFlow = "login"; // "login" | "signup"
-  let wsCreated = null; // {username, password, hash} of a just-created account, shown once
+  let wsCreated = null; // {username, password, hash} shown once
   let wsInfo = { strongswan: true, install_hint: "", ike: null, ike_busy: false };
   let ikeState = "idle"; // idle | installing | ready | error
-  let ikeVia = "", ikeErr = "";
-  let updStage = null, updRunning = false, lastUpd = null;
-  function wsSet(v) { ws = v || { logged_in: false }; if (ws.accounts) wsAccts = ws.accounts; }
-  let chainDirect = null; // chain diagram layout currently drawn
-  const hist = { down: [], up: [], ping: [] };
-  const SPARK_N = 60;
+  let ikeVia = "";
+  let ikeErr = "";
+  let updStage = null;
+  let updRunning = false;
+  let lastUpd = null;
+  let chainDirect = null;
   let favOnly = false;
   let pingMetaManual = "";
-  let ruleDest = "direct"; // selected destination in unified custom rules: direct | aether | clean | block
-  let ruleFilter = "all"; // active filter pill in unified rules: all | direct | aether | clean | block
+  let ruleDest = "direct";
+  let ruleFilter = "all";
+  let dnsCurVal = "";
+  const hist = { down: [], up: [], ping: [] };
+  const SPARK_N = 60;
+
+  function wsSet(v) {
+    ws = v || { logged_in: false };
+    if (ws.accounts) wsAccts = ws.accounts;
+  }
 
   const t = (k) => (window.I18N[lang] && window.I18N[lang][k]) || k;
   const norm = (s) => String(s).toLowerCase().replace(/ي/g, "ی").replace(/ك/g, "ک").replace(/[\u200c\u200f]/g, "");
@@ -49,15 +58,19 @@
   // IL is shown as «فلسطین اشغالی» in the Windscribe list too (FA_COUNTRIES)
   const wsCountry = (loc) => (lang === "fa" ? faName((loc.cc || "").toUpperCase()) : loc.name);
 
-  // Only touch the DOM when the value really changed (no needless relayout/repaint).
   function setT(id, v) {
     const e = $(id);
     if (e && e.textContent !== v) e.textContent = v;
   }
 
-  // ---- Persian status / error messages (the core speaks English) ----------
+  // ---- Persian & English status / error message translation ----
+  function wsProtoFa(name) {
+    const n = String(name || "").toLowerCase();
+    return n === "ikev2" ? "IKEv2" : n === "wireguard" ? "WireGuard" : "حالت خودکار";
+  }
+
   const MSG_FA = [
-    // ---- v0.5.6: updater and one-click IKEv2 install ----
+    // Updater & one-click IKEv2 install
     [/SHA-256 mismatch/i, "راستی‌آزمایی SHA-256 ناموفق بود: فایل با SHA256SUMS.txt رسمی نمی‌خواند؛ فایل حذف شد و چیزی نصب نشد."],
     [/is not listed in SHA256SUMS/i, "این فایل در SHA256SUMS.txt رسمی نیست؛ نصب نشد."],
     [/update rejected:\s*(.+)/i, (m) => "هلپر این بسته را به دلایل امنیتی نپذیرفت (" + m[1].trim() + ")؛ چیزی نصب نشد."],
@@ -106,7 +119,6 @@
     [/^stage 2: Windscribe \(direct\)/i, "مرحله ۲: ویندسکرایب (مستقیم)…"],
     [/^stage 2: Windscribe/, "مرحله ۲: ویندسکرایب (WireGuard از مسیر اتر)…"],
     [/Direct Windscribe was unreachable; connected through Aether instead/i, "اتصال مستقیم ویندسکرایب به دلیل محدودیت شبکه ممکن نشد؛ از داخل اتر متصل شدیم (قابل تغییر در تنظیمات)."],
-    // v0.6.0: the core names the protocol it really connects with (WireGuard / IKEv2 / Auto); never claim WireGuard for the others
     [/^connecting to Windscribe \((WireGuard|IKEv2|Auto)\)/i, (m) => "در حال اتصال به ویندسکرایب (" + wsProtoFa(m[1]) + ")…"],
     [/^connecting to Windscribe/, "در حال اتصال به ویندسکرایب…"],
     [/Windscribe did not answer on any WireGuard port/, "ویندسکرایب روی هیچ‌کدام از پورت‌های WireGuard (443، 80، 53، 123، 1194، 65142) پاسخ نداد؛ فیلترینگ یا قطعی شبکه."],
@@ -132,7 +144,6 @@
     [/disconnect first/, "ابتدا اتصال را قطع کنید."],
     [/live switch failed, staying in the previous mode/, "سوییچ زنده ناموفق بود؛ در حالت قبلی ماندید (اتر قطع نشد)."],
     [/no Psiphon stage is running/, "مرحلهٔ سایفون در حال اجرا نیست."],
-    // ---- 0.4.0: Aether tunnel errors and Windscribe account errors ----
     [/Aether could not establish a tunnel: abandoned early: UDP carrier silent/i, "اتر نتوانست تونل بسازد: مسیر UDP پاسخی نداد و تلاش زودهنگام رها شد. احتمالاً UDP روی این اینترنت بسته است؛ دوباره امتحان کنید تا سپهر خودکار به حامل‌های TCP برود."],
     [/Aether could not establish a tunnel/i, "اتر نتوانست تونل بسازد؛ چند لحظه بعد دوباره تلاش کنید."],
     [/Windscribe: wrong username or password/i, "ویندسکرایب: نام کاربری یا رمز عبور اشتباه است."],
@@ -149,7 +160,6 @@
     [/Windscribe: free data quota used up/i, "ویندسکرایب: حجم رایگان این ماه تمام شده؛ تا تاریخ ریست صبر کنید یا به Pro ارتقا دهید."],
     [/Windscribe: network error/i, "ویندسکرایب: خطای شبکه؛ اتصال اینترنت یا فیلترینگ را بررسی کنید (گزینه «ورود از طریق اتر» کمک می‌کند)."],
     [/Windscribe: not logged in/i, "ابتدا وارد حساب ویندسکرایب شوید."],
-    // ---- 0.4.1: raw API errors of the Windscribe server ----
     [/Windscribe: API error 500: Missing client authentication/i, "ویندسکرایب: سرور هویت کلاینت را نپذیرفت (خطای ۵۰۰: مقادیر احراز هویت کلاینت وجود ندارد). برنامه را به آخرین نسخه به‌روز کنید."],
     [/Windscribe: API error 1337/i, "ویندسکرایب: نسخهٔ کلاینت پذیرفته نشد (خطای ۱۳۳۷)؛ سپهر را به آخرین نسخه به‌روز کنید."],
     [/Windscribe: API error 708/i, "ویندسکرایب: توکن امنیتی ورود نامعتبر یا منقضی است؛ دوباره وارد شوید."],
@@ -157,10 +167,7 @@
     [/Windscribe: API error 500/i, "ویندسکرایب: خطای داخلی سرور (۵۰۰)؛ کمی بعد دوباره امتحان کنید."],
     [/Windscribe: API error (\d+)/i, (m) => "ویندسکرایب: خطای سرور (کد " + m[1] + ")؛ کمی بعد دوباره امتحان کنید."],
   ];
-  function wsProtoFa(name) {
-    const n = String(name || "").toLowerCase();
-    return n === "ikev2" ? "IKEv2" : n === "wireguard" ? "WireGuard" : "حالت خودکار";
-  }
+
   const MSG_EN = [
     [/^stage 2: Windscribe \(direct,\s*(WireGuard|IKEv2|Auto)\)/i, "stage 2: Windscribe (direct, $1)…"],
     [/^connecting to Windscribe \(Auto\)/i, "connecting to Windscribe (protocol: auto)…"],
@@ -171,6 +178,7 @@
     [/authorization was cancelled or refused|installation was cancelled or failed \(pkexec/i, "Installation was cancelled or the administrator password was not accepted."],
     [/helper stopped answering/i, "The helper stopped answering before the installation finished. Check the installed version."],
   ];
+
   function msgFa(m) {
     if (!m) return m;
     if (lang !== "fa") {
@@ -184,7 +192,7 @@
     return m;
   }
 
-  // ---------------------------------------------------------------- helpers --
+  // ---- DOM & formatting helpers ----
   function el(tag, props, ...kids) {
     const e = document.createElement(tag);
     Object.entries(props || {}).forEach(([k, v]) => {
@@ -196,6 +204,7 @@
     kids.flat().forEach((c) => c != null && e.append(c));
     return e;
   }
+
   function icon(id, cls) {
     const s = document.createElementNS(NS, "svg");
     if (cls) s.setAttribute("class", cls);
@@ -204,6 +213,7 @@
     s.append(u);
     return s;
   }
+
   function flagEl(code) {
     if (!code) {
       const d = el("span", { class: "flag auto" });
@@ -214,6 +224,7 @@
     img.addEventListener("error", () => (img.style.visibility = "hidden"));
     return img;
   }
+
   let toastTimer = 0;
   function toast(msg, bad) {
     const e = $("toast");
@@ -223,6 +234,7 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => (e.hidden = true), 3200);
   }
+
   async function copyText(text) {
     try {
       await navigator.clipboard.writeText(text);
@@ -236,6 +248,7 @@
     }
     toast(t("copied"));
   }
+
   const fmtRate = (b) => {
     const u = ["B/s", "KB/s", "MB/s", "GB/s"];
     let i = 0;
@@ -247,10 +260,24 @@
     const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
     return [h, m, x].map((n) => String(n).padStart(2, "0")).join(":");
   };
+  const fmtGB = (b) => (b / 1073741824).toFixed(1) + " GB";
 
-  // ---------------------------------------------------------------- settings --
-  // `block_ads` and `bypass_iran` live cleanly inside the unified Routing tab;
-  // Security, network & background tray settings live in Settings.
+  // Shared helper so Topology & 3-Lane Matrix always identify IKEv2 & kernel WG accurately
+  function wsEngineLabel(st) {
+    if (!st) return t("ws_engine_user");
+    const isKernel = st.ws_engine === "kernel" || st.ws_engine === "ikev2" || st.ws_proto === "ikev2";
+    return isKernel ? t("ws_engine_kernel") : t("ws_engine_user");
+  }
+
+  function setSeg(id, v) {
+    document.querySelectorAll("#" + id + " button").forEach((b) => {
+      const on = b.dataset.v === String(v);
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-checked", on ? "true" : "false");
+    });
+  }
+
+  // ---- Settings switches ----
   const MAIN = [
     { k: "kill_switch", i: "o_ks" },
     { k: "anti_webrtc", i: "o_webrtc" },
@@ -269,6 +296,7 @@
     if (k === "_ech") return S.ech !== null && S.ech !== undefined;
     return !!S[k];
   }
+
   function toggleRow(d) {
     const input = el("input", { type: "checkbox", "data-k": d.k });
     input.checked = getVal(d.k);
@@ -283,10 +311,12 @@
       el("div", { class: "row-t" }, el("b", { text: t(d.i) }), el("small", { text: t(d.i + "_d") })),
       el("label", { class: "switch" }, input, el("span", { class: "track" }), el("span", { class: "knob" })));
   }
+
   function renderToggles() {
     $("toggles").replaceChildren(...MAIN.map(toggleRow));
     $("toggles-adv").replaceChildren(...ADV.map(toggleRow));
   }
+
   function syncVisibility() {
     $("row-ech").hidden = !(S.ech !== null && S.ech !== undefined);
     $("row-lanpw").hidden = !S.lan_share;
@@ -294,32 +324,49 @@
     if (S.lan_share) refreshLan();
   }
 
-  // ------------------------------------------------------- region quick chip --
+  // ---- Region quick chip ----
   function renderChip() {
     const c = $("chip-region");
     c.hidden = !(S && (S.mode === "chain" || isWs(S.mode)));
-    if (c.hidden) return;
-    if (isWs(S.mode)) {
-      const dc = wsFind(S.windscribe_location);
-      const name = dc ? wsCity(dc.dc) + ", " + wsCountry(dc.loc) : t("ws_auto");
-      const key = "ws|" + (dc ? dc.dc.id : 0) + "|" + lang;
-      if (c.dataset.k === key) return;
-      c.dataset.k = key;
-      c.replaceChildren(flagEl(dc ? (dc.loc.cc || "").toUpperCase() : ""), el("span", { text: t("chip_loc") + ": " + name }));
-      return;
+    if (!c.hidden) {
+      if (isWs(S.mode)) {
+        const dc = wsFind(S.windscribe_location);
+        if (dc) {
+          const city = wsCity(dc.dc);
+          const country = wsCountry(dc.loc);
+          const key = "ws|" + dc.dc.id + "|" + lang;
+          if (c.dataset.k !== key) {
+            c.dataset.k = key;
+            const label = lang === "fa"
+              ? el("span", {}, t("chip_loc") + ": " + country + " · ", el("bdi", { dir: "ltr", text: city }))
+              : el("span", { text: t("chip_loc") + ": " + city + ", " + country });
+            c.replaceChildren(flagEl((dc.loc.cc || "").toUpperCase()), label);
+          }
+        } else {
+          const key = "ws|0|" + lang;
+          if (c.dataset.k !== key) {
+            c.dataset.k = key;
+            c.replaceChildren(flagEl(""), el("span", { text: t("chip_loc") + ": " + t("ws_auto") }));
+          }
+        }
+      } else {
+        const code = S.region || "";
+        const name = code ? (lang === "fa" ? faName(code) : (regions.find((r) => r.code === code) || {}).name || code) : t("auto");
+        const key = code + "|" + lang;
+        if (c.dataset.k !== key) {
+          c.dataset.k = key;
+          c.replaceChildren(flagEl(code), el("span", { text: t("chip_region") + ": " + name }));
+        }
+      }
     }
-    const code = S.region || "";
-    const name = code ? (lang === "fa" ? faName(code) : (regions.find((r) => r.code === code) || {}).name || code) : t("auto");
-    const key = code + "|" + lang;
-    if (c.dataset.k === key) return;
-    c.dataset.k = key;
-    c.replaceChildren(flagEl(code), el("span", { text: t("chip_region") + ": " + name }));
+    $("sw-row").hidden = $("chip-region").hidden && $("btn-rotate").hidden;
   }
 
-  // -------------------------------------------------------------- LAN + QR --
+  // ---- LAN + QR ----
   function copyBtn(text) {
-    return el("button", { class: "btn small ghost", onclick: () => copyText(text) }, icon("copy", "mini"));
+    return el("button", { type: "button", class: "btn small ghost", onclick: () => copyText(text) }, icon("copy", "mini"));
   }
+
   async function refreshLan() {
     if (!S || !S.lan_share) return;
     let info;
@@ -341,40 +388,62 @@
     box.replaceChildren(...kids);
   }
 
-  // --------------------------------------------------- DNS (TUN mode) --
+  // ---- Custom DNS dropdown (zero native <select>) ----
   const IPV4 = /^(\d{1,3})(\.\d{1,3}){3}(\/(\d|[12]\d|3[0-2]))?$/;
   const DOMAIN = /^(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]*[a-z0-9])?$/i;
   function validIp(v) {
     return IPV4.test(v) && v.split("/")[0].split(".").every((n) => (n === "0" || !n.startsWith("0")) && +n <= 255);
   }
+
+  function closeDnsMenu() {
+    const dd = $("dns-dd"), menu = $("dns-dd-menu"), btn = $("dns-dd-btn");
+    if (!dd || !menu || !btn) return;
+    dd.classList.remove("open");
+    menu.hidden = true;
+    btn.setAttribute("aria-expanded", "false");
+  }
+
+  function setDnsChoice(val) {
+    dnsCurVal = val;
+    const opts = [...document.querySelectorAll("#dns-dd-menu .dd-opt")];
+    let picked = opts.find((o) => o.dataset.v === val) || opts[0];
+    opts.forEach((o) => {
+      const on = o === picked;
+      o.classList.toggle("on", on);
+      o.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    if (picked) setT("dns-dd-label", picked.textContent);
+    $("dns-custom").hidden = val !== "custom";
+  }
+
   function renderDns() {
     const cur = (S.dns_servers || []).join(",");
-    const sel = $("dns-sel");
-    const known = [...sel.options].some((o) => o.value === cur && o.value !== "custom");
-    sel.value = cur === "" ? "" : known ? cur : "custom";
-    $("dns-custom").hidden = sel.value !== "custom";
-    if (sel.value === "custom") $("dns-custom").value = cur;
+    const opts = [...document.querySelectorAll("#dns-dd-menu .dd-opt")];
+    const known = opts.some((o) => o.dataset.v === cur && o.dataset.v !== "custom");
+    const val = cur === "" ? "" : known ? cur : "custom";
+    setDnsChoice(val);
+    if (val === "custom") $("dns-custom").value = cur;
   }
-  function dnsChanged() {
-    const sel = $("dns-sel");
-    $("dns-custom").hidden = sel.value !== "custom";
-    if (sel.value === "custom") return;
-    S.dns_servers = sel.value ? sel.value.split(",") : [];
+
+  function dnsSelectOpt(val) {
+    closeDnsMenu();
+    setDnsChoice(val);
+    if (val === "custom") {
+      $("dns-custom").focus();
+      return;
+    }
+    S.dns_servers = val ? val.split(",") : [];
     persist();
   }
+
   function dnsCustom() {
     const list = $("dns-custom").value.split(/[\s,;]+/).filter(Boolean);
-    if (list.length && !list.every(validIp) || list.some((x) => x.includes("/"))) return toast(t("dns_bad"), true);
+    if ((list.length && !list.every(validIp)) || list.some((x) => x.includes("/"))) return toast(t("dns_bad"), true);
     S.dns_servers = list.slice(0, 4);
     persist();
   }
 
-  // -------------------------- v0.8.0: Unified Routing & Split Tunneling --
-  // Every destination maps cleanly to existing Rust Settings fields:
-  //   direct -> split_direct_domains (domains) + split_bypass_cidrs (IP/CIDR in TUN)
-  //   aether -> route_aether_domains
-  //   clean  -> route_clean_domains
-  //   block  -> split_block_domains
+  // ---- Unified Routing & Split Tunneling ----
   const RULE_DESTS = {
     direct: { key: "split_direct_domains", label: "rule_dest_direct" },
     aether: { key: "route_aether_domains", label: "rule_dest_aether" },
@@ -387,7 +456,6 @@
   const laneList = (cfg, key) => (Array.isArray(cfg[key]) ? cfg[key] : (cfg[key] = []));
   const laneBadge = (id) => el("span", { class: "lane-badge " + id, text: id === "block" ? t("rt_block") : t("lane_" + id) });
 
-  // Clean bare host name from pasted URL/wildcard ("https://Example.com/path" -> "example.com")
   function normDomain(v) {
     return String(v || "").trim().toLowerCase()
       .replace(/^[a-z][a-z0-9+.-]*:\/\//, "")
@@ -397,10 +465,12 @@
       .replace(/^\*\./, "")
       .replace(/^\.+|\.+$/g, "");
   }
+
   function validLaneDomain(d) {
     const tld = d.split(".").pop() || "";
     return d.length > 0 && d.length <= 253 && d.includes(".") && DOMAIN.test(d) && !validIp(d) && !/^\d+$/.test(tld);
   }
+
   function applyUnifiedRule(cfg, raw, dest) {
     const trimmed = String(raw || "").trim();
     if (!trimmed) return { ok: false, empty: true };
@@ -419,7 +489,6 @@
     if (!validLaneDomain(d)) return { ok: false, err: "rule_bad" };
     const target = RULE_DESTS[dest];
     if (!target) return { ok: false, err: "rule_bad" };
-    // A domain lives in exactly one of the four destination lists
     RULE_DOMAIN_KEYS.forEach((k) => {
       if (k !== target.key) cfg[k] = laneList(cfg, k).filter((x) => x !== d);
     });
@@ -436,10 +505,12 @@
     if (last && last.attached && last.smart) return last.smart === "single";
     return !!(S.ai_mode || laneList(S, "route_clean_domains").length) && !twoEngines(S.mode);
   }
+
   function setAi(on) {
     S.ai_mode = !!on;
     persist();
   }
+
   function smartRow(d) {
     const input = el("input", { type: "checkbox", "data-k": d.k });
     if (d.ai) input.setAttribute("data-ai", "1");
@@ -452,6 +523,7 @@
       el("div", { class: "row-t" }, el("b", {}, t(d.i), laneBadge(d.lane)), el("small", { text: t(d.i + "_d") })),
       el("label", { class: "switch" }, input, el("span", { class: "track" }), el("span", { class: "knob" })));
   }
+
   function buildSmart() {
     $("smart-toggles").replaceChildren(
       smartRow({ k: "ai_mode", i: "cat_ai", lane: "clean", ai: true }),
@@ -460,16 +532,23 @@
       smartRow({ k: "block_ads", i: "cat_ads", lane: "block" })
     );
   }
+
   function setRuleDest(dest) {
     if (!RULE_DESTS[dest]) return;
     ruleDest = dest;
-    document.querySelectorAll("#rule-dest button").forEach((b) => b.classList.toggle("on", b.dataset.dest === dest));
+    document.querySelectorAll("#rule-dest button").forEach((b) => {
+      const on = b.dataset.dest === dest;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-checked", on ? "true" : "false");
+    });
   }
+
   function setRuleFilter(f) {
     ruleFilter = f;
     document.querySelectorAll("#rule-filter button").forEach((b) => b.classList.toggle("on", b.dataset.f === f));
     renderUnifiedRules();
   }
+
   function addUnifiedRule() {
     if (!S) return;
     const input = $("rule-in");
@@ -485,6 +564,7 @@
     if (ruleFilter !== "all" && ruleFilter !== ruleDest) setRuleFilter(ruleDest);
     else renderUnifiedRules();
   }
+
   function renderUnifiedRules() {
     if (!S) return;
     const cidrs = laneList(S, "split_bypass_cidrs");
@@ -509,6 +589,7 @@
       el("span", { class: "tag-kind", text: isCidr ? t("rule_cidr_tag") : t("rule_dest_" + dest) }),
       el("span", { class: "tag-val", text: val }),
       el("button", {
+        type: "button",
         title: "×",
         onclick: () => {
           S[key] = laneList(S, key).filter((x) => x !== val);
@@ -533,6 +614,7 @@
     }
     $("rules-list").replaceChildren(...(items.length ? items : [el("div", { class: "empty", text: t("rules_empty") })]));
   }
+
   function renderSmart() {
     if (!S) return;
     document.querySelectorAll("input[data-ai]").forEach((i) => { i.checked = !!S.ai_mode; });
@@ -547,20 +629,20 @@
     const show = !!(last && last.phase === "connected" && last.smart === "three");
     ls.hidden = !show;
     if (show) ls.textContent = t("lane_stats").replace("{d}", last.lane_direct || 0).replace("{a}", last.lane_aether || 0).replace("{c}", last.lane_clean || 0);
-    const wcp = $("ws-clean-path");
-    if (wcp) wcp.value = S.windscribe_direct_clean === false ? "aether" : "direct";
+    setSeg("ws-clean-path", S.windscribe_direct_clean === false ? "aether" : "direct");
   }
 
-  // --------------------------------------------------------------- updater --
-  let updInfo = null;
+  // ---- Live Updater ----
   const UPD_STAGES = ["checking", "downloading", "verifying", "installing", "ready"];
   const mb = (n) => (n / 1048576).toFixed(1);
+
   function updLock(on) {
     updRunning = on;
     $("btn-upd-check").disabled = on;
     const b = $("btn-upd-install");
     if (b) b.disabled = on;
   }
+
   function showUpdProgress(ev) {
     lastUpd = ev;
     const st = ev.stage;
@@ -593,6 +675,7 @@
     const ib = $("btn-upd-install");
     if (ib && st === "ready") ib.hidden = true;
   }
+
   async function checkUpdate() {
     if (updRunning) return;
     const btn = $("btn-upd-check"), box = $("upd-box");
@@ -602,18 +685,17 @@
     box.replaceChildren(el("span", { class: "sub", text: t("upd_checking") }));
     try {
       const i = await invoke("check_update");
-      updInfo = i;
       if (!i.newer) {
         box.replaceChildren(el("b", { text: t("upd_uptodate") + " (v" + i.current + ")" }));
       } else {
         const kids = [el("b", { text: t("upd_new").replace("{v}", i.latest) }), el("div", { class: "sub", text: t("upd_kind") + ": " + (i.kind || "?") })];
         if (i.notes) kids.push(el("pre", { dir: "ltr", text: i.notes }));
         if (i.kind !== "manual" && i.asset_url) {
-          kids.push(el("button", { class: "btn small", id: "btn-upd-install", onclick: installUpdate, text: t("upd_install") }));
+          kids.push(el("button", { type: "button", class: "btn small", id: "btn-upd-install", onclick: installUpdate, text: t("upd_install") }));
         } else {
           kids.push(el("div", { class: "sub", text: t("upd_manual") }));
         }
-        if (i.manual_url) kids.push(" ", el("button", { class: "btn small ghost", onclick: () => copyText(i.manual_url), text: t("upd_copy_link") }));
+        if (i.manual_url) kids.push(" ", el("button", { type: "button", class: "btn small ghost", onclick: () => copyText(i.manual_url), text: t("upd_copy_link") }));
         box.replaceChildren(...kids);
       }
     } catch (e) {
@@ -621,6 +703,7 @@
     }
     btn.disabled = false;
   }
+
   async function installUpdate() {
     if (updRunning) return;
     updLock(true);
@@ -635,15 +718,14 @@
     if (updRunning) updLock(false);
   }
 
-  // ------------------------------------------- one-click IKEv2 prerequisites --
+  // ---- One-click IKEv2 prerequisites ----
   function renderIkeBox() {
     const box = $("ike-box"), ike = wsInfo.ike;
     if (!ike) { box.hidden = true; return; }
     const needs = !ike.ready;
     box.hidden = !(needs || ikeState === "installing" || ikeState === "ready" || ikeState === "error");
     if (box.hidden) return;
-    const state = ikeState === "idle" ? "missing" : ikeState;
-    box.dataset.state = state;
+    box.dataset.state = ikeState === "idle" ? "missing" : ikeState;
     const btn = $("btn-ike-install");
     let msg;
     if (ikeState === "installing") msg = t("ike_msg_installing").replace("{pm}", ike.manager || "apt/dnf/pacman");
@@ -656,6 +738,7 @@
     btn.disabled = ikeState === "installing";
     setT("btn-ike-install", t(ikeState === "installing" ? "ike_installing" : ikeState === "error" ? "ike_retry" : "ike_install"));
   }
+
   async function installIke() {
     if (ikeState === "installing") return;
     ikeState = "installing";
@@ -676,9 +759,8 @@
     await wsLoadAccounts();
   }
 
-  // ---------------------------------------------------- smart memory reset --
+  // ---- Smart memory reset ----
   function armed(btn, run) {
-    const label = btn.textContent;
     let timer = 0, on = false;
     btn.addEventListener("click", async () => {
       if (!on) {
@@ -692,17 +774,16 @@
       btn.textContent = t(btn.dataset.i18n);
       await run();
     });
-    return label;
   }
+
   async function resetMemory(warp) {
     try {
       const gone = await invoke("reset_memory", { warp });
       toast(gone.length ? t("mem_done") + ": " + gone.join(", ") : t("mem_nothing"));
     } catch (e) { toast(String(e), true); }
   }
-  function setSeg(id, v) {
-    document.querySelectorAll("#" + id + " button").forEach((b) => b.classList.toggle("on", b.dataset.v === v));
-  }
+
+  // ---- Settings Persistence & Banners ----
   function writeAll() {
     document.documentElement.dataset.theme = S.theme || "dark";
     setSeg("seg-mode", S.mode);
@@ -712,7 +793,7 @@
     setSeg("seg-lang", lang);
     renderToggles();
     buildSmart();
-    $("in-port").value = S.bridge_port;
+    $("in-port").value = String(S.bridge_port || 18180);
     $("in-lanpw").value = S.lan_password || "";
     $("in-ech").value = S.ech && S.ech !== "auto" ? S.ech : "";
     syncVisibility();
@@ -728,6 +809,7 @@
     renderWsLocations();
     updateBanner();
   }
+
   function syncRegionTexts() {
     const w = isWs(S.mode);
     $("psi-regions").hidden = w;
@@ -737,6 +819,7 @@
     title.textContent = t(title.dataset.i18n);
     $("region-hint").textContent = w ? t("ws_loc_hint") : S.mode === "chain" ? t("region_hint_chain") : t("region_hint_aether");
   }
+
   const SNAP_KEYS = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "lan_share", "race", "fragment", "ech", "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "windscribe_location", "windscribe_port", "windscribe_dns", "windscribe_protocol", "dns_servers", "ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains", "windscribe_direct_clean"];
   function snapshot() {
     return JSON.stringify(SNAP_KEYS.map((k) => S[k]));
@@ -748,6 +831,7 @@
       applied = JSON.stringify(a);
     }
   }
+
   let saveTimer = 0;
   async function flushSave(skipRouteRefresh) {
     clearTimeout(saveTimer);
@@ -764,6 +848,7 @@
       if (!skipRouteRefresh && !$("rt-out").hidden && $("rt-host").textContent) runRouteTest($("rt-host").textContent);
     } catch (e) { toast(String(e), true); }
   }
+
   function persist() {
     S.lang = lang;
     clearTimeout(saveTimer);
@@ -791,14 +876,14 @@
     }
   }
 
-  // -------------------------------------------------------------- Windscribe --
-  const fmtGB = (b) => (b / 1073741824).toFixed(1) + " GB";
+  // ---- Windscribe Account & Locations ----
   function placeWsCard() {
     if (!S) return;
     const slot = $(isWs(S.mode) && !ws.logged_in ? "ws-quick-slot" : "ws-settings-slot");
     const card = $("ws-card");
     if (card.parentElement !== slot) slot.append(card);
   }
+
   function renderWsAccount() {
     placeWsCard();
     $("ws-login").hidden = (!!ws.logged_in && !wsAdding) || !!wsCaptcha || !!wsCreated;
@@ -824,6 +909,7 @@
     setT("ws-usage", unl ? fmtGB(used) + " / " + t("ws_unlimited") : fmtGB(used) + " / " + fmtGB(max));
     setT("ws-reset", ws.last_reset ? t("ws_reset") + ": " + ws.last_reset : ws.exhausted ? t("ws_exhausted") : "");
   }
+
   function wsLoginResult(r) {
     if (r.captcha) {
       wsShowCaptcha(r.captcha);
@@ -855,32 +941,37 @@
       loadWsLocations(true);
     }
   }
+
   async function wsLoadAccounts() {
     try {
       const v = await invoke("ws_accounts");
       wsAccts = v.accounts || [];
       wsInfo = { strongswan: !!v.strongswan, install_hint: v.install_hint || "", ike: v.ike || null, ike_busy: !!v.ike_busy };
       if (wsInfo.ike_busy) ikeState = "installing";
-    } catch (_) { /* keep cached list */ }
+    } catch (_) {}
     renderWsAccount();
     renderWsLocations();
   }
+
   function renderWsAccounts() {
     const box = $("ws-accounts");
     box.replaceChildren(...wsAccts.map((a) => {
       const unl = !!a.unlimited, used = a.traffic_used || 0, max = a.traffic_max || 0;
       const usage = a.invalid ? t("wsa_expired")
         : (unl ? fmtGB(used) + " / " + t("ws_unlimited") : fmtGB(used) + " / " + fmtGB(max)) + (a.exhausted ? " · " + t("ws_exhausted") : "");
-      const meta = [a.plan === "pro" ? t("ws_plan_pro") : t("ws_plan_free"), a.kind === "hashed" ? t("wsa_hashed") : t("wsa_password"), usage].join(" · ");
+      const meta = el("small", {},
+        el("span", { text: [a.plan === "pro" ? t("ws_plan_pro") : t("ws_plan_free"), a.kind === "hashed" ? t("wsa_hashed") : t("wsa_password")].join(" · ") + " · " }),
+        el("bdi", { dir: "ltr", text: usage }));
       const btns = el("div", { class: "acct-btns" },
         a.active ? el("span", { class: "badge pro", text: t("wsa_active") })
-          : el("button", { class: "btn small", text: t("wsa_use"), onclick: () => wsAccountUse(a.id) }),
-        a.kind === "hashed" ? el("button", { class: "btn small ghost", text: t("wsa_copy_hash"), onclick: () => wsAccountCopyHash(a.id) }) : null,
-        el("button", { class: "btn small ghost", text: t("wsa_remove"), onclick: () => wsAccountRemove(a.id) }));
+          : el("button", { type: "button", class: "btn small", text: t("wsa_use"), onclick: () => wsAccountUse(a.id) }),
+        a.kind === "hashed" ? el("button", { type: "button", class: "btn small ghost", text: t("wsa_copy_hash"), onclick: () => wsAccountCopyHash(a.id) }) : null,
+        el("button", { type: "button", class: "btn small ghost", text: t("wsa_remove"), onclick: () => wsAccountRemove(a.id) }));
       return el("div", { class: "region acct" + (a.active ? " sel" : "") },
-        el("div", { class: "nm" }, el("span", { text: a.username || "—", dir: "ltr" }), el("small", { text: meta })), btns);
+        el("div", { class: "nm" }, el("span", { text: a.username || "—", dir: "ltr" }), meta), btns);
     }));
   }
+
   async function wsAccountUse(id) {
     try {
       const r = await invoke("ws_account_use", { id });
@@ -889,6 +980,7 @@
       renderWsAccount(); renderChip(); loadWsLocations(true);
     } catch (e) { toast(String(e), true); }
   }
+
   async function wsAccountRemove(id) {
     try {
       const r = await invoke("ws_account_remove", { id });
@@ -898,10 +990,12 @@
       renderWsAccount(); renderWsLocations(); renderChip();
     } catch (e) { toast(String(e), true); }
   }
+
   async function wsAccountCopyHash(id) {
     try { await copyText(await invoke("ws_account_reveal", { id })); }
     catch (e) { toast(String(e), true); }
   }
+
   async function wsAccountsRefresh() {
     const b = $("btn-wsa-refresh");
     b.disabled = true;
@@ -909,6 +1003,7 @@
     catch (e) { toast(String(e), true); }
     b.disabled = false;
   }
+
   async function wsHashLogin() {
     const hash = $("ws-hash").value.trim();
     if (!hash) return toast(t("wsh_fill"), true);
@@ -920,6 +1015,7 @@
     catch (e) { toast(String(e), true); }
     btn.disabled = false;
   }
+
   async function wsSignup() {
     const via = $("ws-via").checked;
     if (via && !(last && last.stage1 && last.phase === "connected")) return toast(t("ws_via_need"), true);
@@ -930,15 +1026,18 @@
     catch (e) { toast(String(e), true); }
     btn.disabled = false;
   }
+
   async function wsCreatedCopy() {
     if (!wsCreated) return;
     await copyText("user: " + wsCreated.username + "\npassword: " + wsCreated.password + "\nhash: " + wsCreated.hash);
   }
+
   function wsCreatedClose() {
     wsCreated = null;
     ["ws-created-user", "ws-created-pass", "ws-created-hash"].forEach((id) => setT(id, ""));
     renderWsAccount();
   }
+
   async function wsLogin() {
     wsFlow = "login";
     const user = $("ws-user").value.trim(), pass = $("ws-pass").value;
@@ -956,6 +1055,7 @@
   // ---- Windscribe CAPTCHA (ASCII digits & slider puzzle) ----
   const CS_W = 274, CS_KNOB = 32;
   let csDrag = null;
+
   function wsShowCaptcha(c) {
     wsCaptcha = c;
     const ascii = c.kind === "ascii";
@@ -973,6 +1073,7 @@
     } else wsSliderSetup(c);
     renderWsAccount();
   }
+
   function wsHideCaptcha() {
     if (!wsCaptcha) return;
     wsCaptcha = null;
@@ -982,6 +1083,7 @@
     $("ws-cs-piece").removeAttribute("src");
     renderWsAccount();
   }
+
   async function wsCaptchaSend(answer, trail) {
     const btns = ["btn-ws-captcha-ok", "btn-ws-captcha-new", "btn-ws-captcha-cancel"].map($);
     btns.forEach((b) => (b.disabled = true));
@@ -996,11 +1098,13 @@
     }
     btns.forEach((b) => (b.disabled = false));
   }
+
   function wsCaptchaOk() {
     const a = $("ws-captcha-answer").value.replace(/\s+/g, "");
     if (!a) return toast(t("ws_captcha_fill"), true);
     wsCaptchaSend(a, null);
   }
+
   async function wsCaptchaNew() {
     const b = $("btn-ws-captcha-new");
     b.disabled = true;
@@ -1008,10 +1112,12 @@
     catch (e) { toast(String(e), true); if (!/network error/i.test(String(e))) wsHideCaptcha(); }
     b.disabled = false;
   }
+
   async function wsCaptchaCancel() {
     wsHideCaptcha();
     try { await invoke(wsFlow === "signup" ? "ws_signup_cancel" : "ws_login_cancel"); } catch (_) {}
   }
+
   function wsSliderSetup(c) {
     csDrag = null;
     const bg = $("ws-cs-bg"), pc = $("ws-cs-piece");
@@ -1030,16 +1136,19 @@
     bg.src = "data:image/png;base64," + c.background;
     pc.src = "data:image/png;base64," + c.slider;
   }
+
   function wsSliderMove(left) {
     csDrag.left = left;
     $("ws-cs-piece").style.transform = "translateX(" + left + "px)";
     $("ws-cs-knob").style.transform = "translateX(" + left + "px)";
   }
+
   function wsSliderReset() {
     if (!csDrag) return;
     csDrag.trail = { x: [], y: [] };
     wsSliderMove(0);
   }
+
   function wsSliderBind() {
     const box = $("ws-cs");
     const pos = (e) => { const r = box.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
@@ -1074,6 +1183,7 @@
       e.addEventListener("pointercancel", up);
     }
   }
+
   async function wsRefresh() {
     const b = $("btn-ws-refresh");
     b.disabled = true;
@@ -1086,6 +1196,7 @@
     } catch (e) { toast(String(e), true); }
     b.disabled = false;
   }
+
   async function wsLogout() {
     try { wsSet(await invoke("ws_logout")); } catch (e) { return toast(String(e), true); }
     wsInv = null;
@@ -1095,6 +1206,7 @@
     renderWsLocations();
     renderChip();
   }
+
   async function loadWsLocations(refresh) {
     if (!ws.logged_in) { wsInv = null; renderWsLocations(); return; }
     try { wsInv = await invoke("ws_locations", { refresh: !!refresh }); }
@@ -1102,15 +1214,17 @@
     renderWsLocations();
     renderChip();
   }
+
   const wsCity = (dc) => dc.city + (dc.nick ? " · " + dc.nick : "");
   function wsFind(id) {
     if (!wsInv || !id) return null;
     for (const loc of wsInv.locations) for (const dc of loc.dcs) if (dc.id === id) return { loc, dc };
     return null;
   }
+
   function wsRow(loc, dc) {
     const fav = S.windscribe_favorites.includes(dc.id);
-    const star = el("button", { class: "star" + (fav ? " on" : ""), title: t("favorites"), "aria-label": "favorite" }, icon("star"));
+    const star = el("button", { type: "button", class: "star" + (fav ? " on" : ""), title: t("favorites"), "aria-label": "favorite" }, icon("star"));
     star.addEventListener("click", (ev) => {
       ev.stopPropagation();
       S.windscribe_favorites = fav ? S.windscribe_favorites.filter((x) => x !== dc.id) : [...S.windscribe_favorites, dc.id];
@@ -1133,13 +1247,23 @@
     });
     return row;
   }
+
+  function renderWsPorts(ports) {
+    const box = $("ws-port");
+    const sig = ports.join(",");
+    if (box.dataset.sig !== sig) {
+      box.dataset.sig = sig;
+      box.replaceChildren(...ports.map((p) =>
+        el("button", { type: "button", role: "radio", "data-v": String(p), text: String(p) })));
+    }
+    setSeg("ws-port", String(S.windscribe_port || 443));
+  }
+
   function renderWsLocations() {
     if (!S) return;
-    const sel = $("ws-port");
     const ports = (wsInv && wsInv.ports) || WS_PORTS;
-    if (sel.options.length !== ports.length) sel.replaceChildren(...ports.map((p) => el("option", { value: String(p), text: String(p) })));
-    sel.value = String(S.windscribe_port || 443);
-    $("ws-proto").value = S.windscribe_protocol || "auto";
+    renderWsPorts(ports);
+    setSeg("ws-proto", S.windscribe_protocol || "auto");
     const canInstall = !!(wsInfo.ike && wsInfo.ike.can_install);
     setT("ws-proto-hint", (S.windscribe_protocol === "ikev2" || S.windscribe_protocol === "auto") && !wsInfo.strongswan
       ? (canInstall ? t("wsp_ike_missing_btn") : t("wsp_ike_missing") + " " + wsInfo.install_hint) : t("wsp_hint"));
@@ -1160,8 +1284,8 @@
         if (favOnly && !isFav) continue;
         const hay = [loc.name, wsCountry(loc), faName(cc), cc, dc.city, dc.nick].map(norm).join(" ");
         if (q && !hay.includes(q)) continue;
-        (isFav ? favs : rows).push(wsRow(loc, dc));
-        if (isFav) rows.push(wsRow(loc, dc));
+        if (isFav) favs.push(wsRow(loc, dc));
+        rows.push(wsRow(loc, dc));
       }
     }
     const auto = el("div", { class: "region" + (!S.windscribe_location ? " sel" : ""), role: "option" },
@@ -1172,13 +1296,13 @@
     list.replaceChildren(auto, ...(rows.length ? rows : [el("div", { class: "empty", text: "—" })]));
   }
 
-  // ----------------------------------------------------------------- regions --
+  // ---- Psiphon Regions ----
   function regionRow(r) {
     const fav = S.favorites.includes(r.code);
     const fa = lang === "fa";
     const primary = fa ? faName(r.code) : r.name;
     const secondary = fa ? (r.code ? r.name : "") : r.code ? faName(r.code) : "";
-    const star = el("button", { class: "star" + (fav ? " on" : ""), title: t("favorites"), "aria-label": "favorite" }, icon("star"));
+    const star = el("button", { type: "button", class: "star" + (fav ? " on" : ""), title: t("favorites"), "aria-label": "favorite" }, icon("star"));
     star.addEventListener("click", (ev) => {
       ev.stopPropagation();
       S.favorites = fav ? S.favorites.filter((c) => c !== r.code) : [...S.favorites, r.code];
@@ -1199,6 +1323,7 @@
     });
     return row;
   }
+
   function renderRegions() {
     if (!S) return;
     const q = norm($("region-search").value.trim());
@@ -1213,7 +1338,7 @@
     $("region-list").replaceChildren(...(list.length ? list.map(regionRow) : [el("div", { class: "empty", text: "—" })]));
   }
 
-  // ------------------------------------------------------------------ status --
+  // ---- Telemetry, Topology Capsule & Status Rendering ----
   function drawSpark(id, arr, floor = 1024) {
     const pad = Array(Math.max(0, SPARK_N - arr.length)).fill(0).concat(arr.slice(-SPARK_N));
     const max = Math.max(floor, ...pad);
@@ -1225,6 +1350,7 @@
     svg.querySelector(".line").setAttribute("d", d);
     svg.querySelector(".area").setAttribute("d", d + " L120 34 L0 34 Z");
   }
+
   function renderLiveLanes(st) {
     const phase = st ? st.phase : "idle";
     const connected = phase === "connected";
@@ -1260,7 +1386,7 @@
         const port = st.ws_port ? " :" + st.ws_port : "";
         const via = activeMode === "aether_windscribe"
           ? " · " + (st.ws_via_aether ? t("ws_path_aether") : t("ws_path_direct"))
-          : " · " + (st.ws_engine === "kernel" ? t("ws_engine_kernel") : t("ws_engine_user"));
+          : " · " + wsEngineLabel(st);
         cleanText = proto + port + via;
       } else {
         const pName = S && S.windscribe_protocol ? (lang === "fa" ? wsProtoFa(S.windscribe_protocol) : S.windscribe_protocol) : "WireGuard";
@@ -1274,32 +1400,30 @@
     setT("tl-clean-st", cleanText);
     setT("tl-clean-cnt", connected ? String(st.lane_clean || 0) : "0");
   }
+
   let s2kind = "psi";
   function setNode(id, cls) {
     const n = $(id);
-    n.setAttribute("class", "node" + (id === "n-s2" ? " " + s2kind : "") + (cls ? " " + cls : ""));
+    if (!n) return;
+    n.className = "topo-node" + (id === "n-s2" ? " " + s2kind : "") + (cls ? " " + cls : "");
   }
+
   function layoutChain(direct) {
     if (chainDirect === direct) return;
     chainDirect = direct;
-    $("n-s1").style.display = direct ? "none" : "";
-    $("c-s1").style.display = direct ? "none" : "";
-    $("l-2").style.display = direct ? "none" : "";
-    $("f-2").style.display = direct ? "none" : "";
-    $("n-s2").setAttribute("transform", direct ? "translate(-120 0)" : "");
-    $("c-s2").setAttribute("x", direct ? "160" : "280");
-    const d3 = direct ? "M182 36H338" : "M302 36H338";
-    $("l-3").setAttribute("d", d3);
-    $("f-3").setAttribute("d", d3);
+    $("n-s1").hidden = direct;
+    $("f-2").hidden = direct;
   }
+
   function setFlow(id, state) {
-    $(id).setAttribute("class", "flow" + (state === "ok" ? " live" : state === "warn" ? " live warn" : ""));
+    const e = $(id);
+    if (e) e.className = "topo-link" + (state === "ok" ? " live" : state === "warn" ? " live warn" : "");
   }
 
   function renderStatus(st) {
     renderSmart();
     const phase = st ? st.phase : "idle";
-    $("ring").dataset.phase = phase;
+    $("hero-cockpit").dataset.phase = phase;
     $("pill").dataset.phase = phase;
     const label = t("st_" + phase);
     setT("state", label);
@@ -1313,13 +1437,16 @@
     const rb = $("btn-rotate");
     rb.hidden = !(st && st.phase === "connected" && st.stage2 && st.mode === "chain");
     rb.disabled = !!(st && st.switching);
+    $("sw-row").hidden = $("chip-region").hidden && rb.hidden;
+
     const on = phase !== "idle" && phase !== "error";
+    setT("btn-connect-label", on ? t("btn_disconnect") : t("btn_connect"));
     $("btn-connect").setAttribute("aria-label", on ? t("btn_disconnect") : t("btn_connect"));
     $("btn-connect").title = on ? t("btn_disconnect") : t("btn_connect");
     $("seg-routing").classList.toggle("disabled", !!(st && st.attached));
 
-    // chain diagram
-    const mode = st && st.mode ? st.mode : S && S.mode;
+    // Topology capsule bar
+    const mode = st && st.mode ? st.mode : (S && S.mode) || "aether";
     const chain = mode === "chain" || isWs(mode);
     const direct = mode === "windscribe";
     layoutChain(direct);
@@ -1336,12 +1463,17 @@
     setFlow("f-3", connected ? "ok" : "");
     setT("t-you", t("you"));
     setT("t-net", lang === "fa" ? "وب" : "Web");
-    setT("c-you", st && st.tun ? "TUN" : on ? "Proxy" : "");
-    setT("c-s1", st && st.tactic ? st.tactic : "");
+    setT("c-you", st && st.tun ? "TUN" : on ? "Proxy" : (S && S.routing === "tun" ? "TUN" : "Proxy"));
+    setT("c-s1", st && st.tactic ? st.tactic : direct ? "—" : "Aether");
     setT("c-s2", isWs(mode)
-      ? (st && st.ws_proto === "ikev2" ? "IKEv2 · " + t("ws_engine_kernel") : st && st.ws_port ? "WG " + st.ws_port + " · " + (st.ws_engine === "kernel" ? t("ws_engine_kernel") : t("ws_engine_user")) : "")
-      : chain ? (st && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : "") : "—");
-    setT("c-net", connected && st.exit_country ? st.exit_country : "");
+      ? (st && st.ws_proto === "ikev2" ? "IKEv2 · " + wsEngineLabel(st) : st && st.ws_port ? "WG " + st.ws_port + " · " + wsEngineLabel(st) : "Windscribe")
+      : chain ? (st && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : "Psiphon") : "—");
+    setT("c-net", connected && st.exit_country ? st.exit_country : "—");
+
+    const modeTitle = t("mode_" + mode);
+    const tunLabel = (st ? st.tun : S && S.routing === "tun") ? "TUN" : "Proxy";
+    setT("topo-summary", modeTitle + " · " + tunLabel);
+    setT("s-proto-badge", connected && st.ws_proto === "ikev2" ? "IKEv2" : connected && st.ws_port ? "WG :" + st.ws_port : tunLabel);
 
     renderLiveLanes(st);
 
@@ -1424,13 +1556,14 @@
     $("btn-connect").disabled = false;
     await poll();
   }
+
   async function doDisconnect() {
     try { await invoke("disconnect"); } catch (e) { toast(String(e), true); }
     applied = null;
     await poll();
   }
 
-  // ------------------------------------------------------------- diagnostics --
+  // ---- Diagnostics & Logs ----
   const CHECK_NAMES = {
     fa: {
       "system DNS resolves": "حل‌کردن DNS سیستم", "traffic is tunnelled": "عبور ترافیک از تونل", "latency / jitter / loss": "تأخیر / جیتر / افت بسته",
@@ -1442,6 +1575,7 @@
   function checkName(n) {
     return lang === "fa" && CHECK_NAMES.fa[n] ? CHECK_NAMES.fa[n] : n;
   }
+
   async function runDiag() {
     const btn = $("btn-diag");
     btn.disabled = true;
@@ -1468,6 +1602,7 @@
     try { logLines = await invoke("logs"); } catch (_) { return; }
     renderLogs();
   }
+
   function renderLogs() {
     const q = $("log-search").value.trim().toLowerCase();
     const box = $("log");
@@ -1484,6 +1619,7 @@
     box.replaceChildren(...rows);
     if (atEnd) box.scrollTop = box.scrollHeight;
   }
+
   function buildReport() {
     const L = ["Sepehr " + ($("ver").textContent || "") + " — sanitised report"];
     if (last) L.push(`state=${last.phase} mode=${last.mode} routing=${last.routing} tactic=${last.tactic || "-"} country=${last.exit_country || "-"}`);
@@ -1492,13 +1628,14 @@
     return L.join("\n");
   }
 
-  // -------------------------------------------------------------------- i18n --
+  // ---- i18n, Quick Ping & Route Tester ----
   function syncHeaderControls() {
     const theme = (S && S.theme) || document.documentElement.dataset.theme || "dark";
     const u = $("ic-quick-theme") && $("ic-quick-theme").querySelector("use");
     if (u) u.setAttribute("href", theme === "light" ? "#i-moon" : "#i-sun");
     setT("btn-quick-lang", lang === "fa" ? "EN" : "فا");
   }
+
   async function runQuickPing() {
     const btn = $("btn-quick-ping");
     btn.disabled = true;
@@ -1526,6 +1663,7 @@
     setT("btn-quick-ping-t", t("ping_quick"));
     btn.disabled = false;
   }
+
   async function runRouteTest(override) {
     const input = $("rt-in");
     const raw = override != null ? override : input.value;
@@ -1547,6 +1685,7 @@
       setT("rt-why", t("rt_rule_" + res.rule));
     } catch (e) { toast(String(e), true); }
   }
+
   function applyLang() {
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === "fa" ? "rtl" : "ltr";
@@ -1561,15 +1700,20 @@
     if (!$("rt-out").hidden && $("rt-host").textContent) runRouteTest($("rt-host").textContent);
   }
 
-  // -------------------------------------------------------------------- wiring --
+  // ---- Navigation & Event Wiring ----
   function showTab(name) {
     tab = name;
+    closeDnsMenu();
     document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("on", x.dataset.tab === name));
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
     if (name === "diag") refreshLogs();
     if (name === "regions" && S && isWs(S.mode) && ws.logged_in && !wsInv) loadWsLocations(false);
-    if (name === "settings" && ws.logged_in && Date.now() - wsStatusAt > 60000) { wsStatusAt = Date.now(); invoke("ws_status", { refresh: true }).then((v) => { wsSet(v); renderWsAccount(); }).catch(() => {}); }
+    if (name === "settings" && ws.logged_in && Date.now() - wsStatusAt > 60000) {
+      wsStatusAt = Date.now();
+      invoke("ws_status", { refresh: true }).then((v) => { wsSet(v); renderWsAccount(); }).catch(() => {});
+    }
   }
+
   async function refreshEnv() {
     const port = parseInt($("in-port").value, 10);
     if (!(port >= 1024 && port <= 65535)) return;
@@ -1586,7 +1730,14 @@
     });
     $("banner-btn").addEventListener("click", doConnect);
     $("ai-home").addEventListener("change", () => setAi($("ai-home").checked));
-    $("ws-clean-path").addEventListener("change", () => { S.windscribe_direct_clean = $("ws-clean-path").value !== "aether"; persist(); });
+    $("ws-clean-path").addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-v]");
+      if (!b || !S) return;
+      S.windscribe_direct_clean = b.dataset.v !== "aether";
+      setSeg("ws-clean-path", b.dataset.v);
+      persist();
+      renderStatus(last);
+    });
     $("ai-go-ws").addEventListener("click", () => document.querySelector('#seg-mode button[data-v="aether_windscribe"]').click());
     $("ai-go-psi").addEventListener("click", () => document.querySelector('#seg-mode button[data-v="chain"]').click());
     document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
@@ -1612,16 +1763,36 @@
     $("rule-add").addEventListener("click", addUnifiedRule);
     $("rule-in").addEventListener("keydown", (e) => { if (e.key === "Enter") addUnifiedRule(); });
     $("rule-in").addEventListener("input", () => $("rule-in").classList.remove("bad"));
-    $("dns-sel").addEventListener("change", dnsChanged);
+
+    // Custom accessible DNS dropdown (zero native <select>)
+    $("dns-dd-btn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      const dd = $("dns-dd"), menu = $("dns-dd-menu");
+      const open = menu.hidden;
+      menu.hidden = !open;
+      dd.classList.toggle("open", open);
+      $("dns-dd-btn").setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    $("dns-dd-menu").addEventListener("click", (e) => {
+      const opt = e.target.closest(".dd-opt[data-v]");
+      if (opt) dnsSelectOpt(opt.dataset.v);
+    });
+    document.addEventListener("click", (e) => {
+      const dd = $("dns-dd");
+      if (dd && !dd.contains(e.target)) closeDnsMenu();
+    });
     $("dns-custom").addEventListener("change", dnsCustom);
+
     armed($("btn-mem"), () => resetMemory(false));
     armed($("btn-mem-warp"), () => resetMemory(true));
     $("seg-mode").addEventListener("click", (e) => {
-      const b = e.target.closest("button"); if (!b) return;
-      if (b.dataset.v === S.mode) return;
+      const b = e.target.closest("button[data-v]");
+      if (!b || b.dataset.v === S.mode) return;
       const connected = last && last.phase === "connected";
       if (isWs(b.dataset.v) && !ws.logged_in && connected) return toast(t("ws_need_login"), true);
-      S.mode = b.dataset.v; setSeg("seg-mode", S.mode); renderChip();
+      S.mode = b.dataset.v;
+      setSeg("seg-mode", S.mode);
+      renderChip();
       syncRegionTexts();
       renderWsAccount();
       if (isWs(S.mode) && ws.logged_in && !wsInv) loadWsLocations(false);
@@ -1634,16 +1805,29 @@
       renderStatus(last);
     });
     $("seg-routing").addEventListener("click", (e) => {
-      const b = e.target.closest("button"); if (!b) return;
-      S.routing = b.dataset.v; setSeg("seg-routing", S.routing); persist();
+      const b = e.target.closest("button[data-v]");
+      if (!b) return;
+      S.routing = b.dataset.v;
+      setSeg("seg-routing", S.routing);
+      persist();
+      renderStatus(last);
     });
     $("seg-theme").addEventListener("click", (e) => {
-      const b = e.target.closest("button"); if (!b) return;
-      S.theme = b.dataset.v; document.documentElement.dataset.theme = S.theme; setSeg("seg-theme", S.theme); syncHeaderControls(); persist();
+      const b = e.target.closest("button[data-v]");
+      if (!b) return;
+      S.theme = b.dataset.v;
+      document.documentElement.dataset.theme = S.theme;
+      setSeg("seg-theme", S.theme);
+      syncHeaderControls();
+      persist();
     });
     $("seg-lang").addEventListener("click", (e) => {
-      const b = e.target.closest("button"); if (!b) return;
-      lang = b.dataset.v; S.lang = lang; persist(); applyLang();
+      const b = e.target.closest("button[data-v]");
+      if (!b) return;
+      lang = b.dataset.v;
+      S.lang = lang;
+      persist();
+      applyLang();
     });
     $("btn-quick-theme").addEventListener("click", () => {
       if (!S) return;
@@ -1680,7 +1864,9 @@
     });
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
-      if (wsCaptcha) wsCaptchaCancel();
+      if ($("dns-dd") && $("dns-dd").classList.contains("open")) {
+        closeDnsMenu();
+      } else if (wsCaptcha) wsCaptchaCancel();
       else if (document.activeElement === $("region-search") && $("region-search").value) {
         $("region-search").value = ""; renderRegions(); renderWsLocations();
       } else if (document.activeElement === $("rule-in") && $("rule-in").value) {
@@ -1702,7 +1888,21 @@
     $("btn-wsa-cancel").addEventListener("click", () => { wsAdding = false; renderWsAccount(); });
     $("btn-wsa-refresh").addEventListener("click", wsAccountsRefresh);
     $("ws-autoswitch").addEventListener("change", () => { S.windscribe_auto_switch = $("ws-autoswitch").checked; persist(); });
-    $("ws-proto").addEventListener("change", () => { S.windscribe_protocol = $("ws-proto").value; persist(); renderWsLocations(); });
+    $("ws-proto").addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-v]");
+      if (!b || !S) return;
+      S.windscribe_protocol = b.dataset.v;
+      setSeg("ws-proto", S.windscribe_protocol);
+      persist();
+      renderWsLocations();
+    });
+    $("ws-port").addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-v]");
+      if (!b || !S) return;
+      S.windscribe_port = parseInt(b.dataset.v, 10) || 443;
+      setSeg("ws-port", String(S.windscribe_port));
+      persist();
+    });
     $("ws-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") wsLogin(); });
     $("ws-2fa").addEventListener("keydown", (e) => { if (e.key === "Enter") wsLogin(); });
     $("btn-ws-captcha-ok").addEventListener("click", wsCaptchaOk);
@@ -1713,11 +1913,11 @@
     $("btn-ws-refresh").addEventListener("click", wsRefresh);
     $("btn-ws-logout").addEventListener("click", wsLogout);
     $("btn-ws-locs").addEventListener("click", () => loadWsLocations(true));
-    $("ws-port").addEventListener("change", () => { S.windscribe_port = parseInt($("ws-port").value, 10) || 443; persist(); });
     $("in-wsdns").addEventListener("change", () => {
       const v = $("in-wsdns").value.trim();
       if (v && !(validIp(v) && !v.includes("/"))) return toast(t("dns_bad"), true);
-      S.windscribe_dns = v; persist();
+      S.windscribe_dns = v;
+      persist();
     });
     $("in-port").addEventListener("input", refreshEnv);
     $("in-port").addEventListener("change", () => { S.bridge_port = parseInt($("in-port").value, 10) || 18180; persist(); refreshEnv(); });
@@ -1728,7 +1928,8 @@
     $("btn-copy-log").addEventListener("click", () => copyText(buildReport()));
     $("log-search").addEventListener("input", renderLogs);
     $("seg-level").addEventListener("click", (e) => {
-      const b = e.target.closest("button"); if (!b) return;
+      const b = e.target.closest("button[data-v]");
+      if (!b) return;
       logLevel = b.dataset.v;
       document.querySelectorAll("#seg-level button").forEach((x) => x.classList.toggle("on", x === b));
       renderLogs();
@@ -1759,6 +1960,7 @@
     envText = boot.env;
     $("ver").textContent = "v" + boot.version;
     $("ver2").textContent = "v" + boot.version;
+    if ($("rail-ver")) $("rail-ver").textContent = "v" + boot.version;
     $("env-box").textContent = envText;
     applyLang();
     $("upd-ver").textContent = "v" + boot.version;
@@ -1787,16 +1989,24 @@
         S = b.settings;
         if (!Array.isArray(S.favorites)) S.favorites = [];
         if (!Array.isArray(S.windscribe_favorites)) S.windscribe_favorites = [];
-        ["split_bypass_cidrs", "split_direct_domains", "split_block_domains", "route_aether_domains", "route_clean_domains"].forEach((k) => { if (!Array.isArray(S[k])) S[k] = []; });
+        ["split_bypass_cidrs", "split_direct_domains", "split_block_domains", "route_aether_domains", "route_clean_domains", "dns_servers"].forEach((k) => { if (!Array.isArray(S[k])) S[k] = []; });
         if (b.windscribe) wsSet(b.windscribe);
         writeAll();
         await poll();
       });
     }
   }
-  // test hook of `node check.js` (the flag is never set inside the app)
+
+  // Test hook for `node apps/desktop/ui/check.js` (never set inside the app)
   if (window.__SEPEHR_TEST__) {
-    window.__SEPEHR_TEST__.api = { msgFa, normDomain, validLaneDomain, applyUnifiedRule, setLang: (l) => { lang = l; } };
+    window.__SEPEHR_TEST__.api = {
+      msgFa,
+      normDomain,
+      validLaneDomain,
+      applyUnifiedRule,
+      wsEngineLabel,
+      setLang: (l) => { lang = l; },
+    };
   }
   document.addEventListener("DOMContentLoaded", () => init().catch((e) => toast(String(e), true)));
 })();

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.0 — Architectural Bento Cockpit UI & Linux WebKitGTK Root-Cause Fixes
+
+### Redesigned from Scratch — Bento Cockpit UI (`apps/desktop/ui/index.html`, `style.css`, `app.js`, `i18n.js`)
+* **Sculpted Architectural Hero Command Cockpit**: Replaced the legacy circular dial with a wide phase-reactive Hero Command Stage featuring an integrated status emblem, crisp status & diagnostic readout, sculpted **Power Action Capsule** (`#btn-connect`), phase-reactive gradient luminescence, GPU-light CSS wave sweep during connecting/connected states, a 2×2 connection architecture deck, and Tunnel Scope selector.
+* **Flush 12-Column Symmetric Bento Grid (1920×1080 & 520×840)**: Engineered a zero-void 12-column desktop Bento Grid (`max-width: 1380px`) pairing the Hero Cockpit with the **Network Exit Passport** and **AI Mode** card at matched height, followed by a full-width horizontal **Topology Capsule Rail**, equal-height **Live 3-Lane Matrix** and **Telemetry Sparklines**, and multi-column Bento layouts across **Servers**, **Routing**, **Settings**, and **Diagnostics** — collapsing cleanly to a single-column stack with bottom dock below `780px`.
+* **Sleek Horizontal Topology Capsule Rail (`#chain-topo`)**: Replaced the stretched SVG circles with crisp HTML/SVG node capsules (`You` ↔ `Aether` ↔ `Windscribe / Psiphon` ↔ `Web`) with directional RTL/LTR arrows and compact metadata pills that never clip or overflow.
+* **Signature Dual Themes ("Astral Nocturne" & "Porcelain Daylight")**: Rich surface hierarchy, subtle radial ambient depth, `Vazirmatn` typography with `tabular-nums`, and WebKitGTK-light animations (`transform` & `opacity` only, paused when hidden or reduced-motion).
+
+### Fixed — Linux WebKitGTK Rendering & Telemetry Accuracy (`apps/desktop/ui/`)
+* **Eliminated all white-on-white native `<select>` dropdowns**: Replaced every `<select>` (`ws-port`, `ws-proto`, `ws-clean-path`, and `dns-sel`) with tactile segmented pill groups and a custom accessible dropdown (`#dns-dd`) styled strictly with explicit theme surface/text colors.
+* **Locked down accidental whole-page text selection**: Enforced `user-select: none` and `-webkit-user-select: none` across `html, body` and non-selectable UI chrome/hidden SVG sprites, selectively enabling `user-select: text` / `-webkit-user-select: text` solely on inputs, live logs, terminal `env` box, route test results, diagnostics details, and copyable IPs/credentials.
+* **Fixed IKEv2 engine label & 3-Lane text wrapping (`wsEngineLabel`)**: `ws_engine === "ikev2"` and `ws_proto === "ikev2"` now accurately report **Linux kernel** («هستهٔ لینوکس») instead of falling back to userspace, and `.lane-tile small` wraps cleanly without ellipsis clipping (`IKEv2 :500 · هستهٔ لینوکس`).
+
+### Verified (`apps/desktop/ui/check.js`)
+* Updated `check.js` to enforce zero native `<select>` elements, `-webkit-user-select: none` / `user-select: none` coverage, zero `.innerHTML =`, `wsEngineLabel` IKEv2 kernel checks, i18n parity across 338 keys, unified custom rule validation, GPU rules, and `MSG_FA` accuracy.
+
 ## 0.8.0 — ground-up UI/UX redesign & unified Routing
 
 ### Redesigned — modern desktop UI/UX & dual-theme design system (`apps/desktop/ui/index.html`, `style.css`, `app.js`, `i18n.js`)
