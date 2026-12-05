@@ -20,6 +20,8 @@ if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
   exit 1
 fi
 export ANDROID_NDK_HOME="$NDK"
+export ANDROID_NDK_ROOT="$NDK"
+export ANDROID_NDK="$NDK"
 
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
 STRIP="$TOOLCHAIN/bin/llvm-strip"
@@ -48,7 +50,7 @@ git -C "$WORK/aether-repo" rev-parse HEAD > "$OUT_META/aether.commit"
 cp "$WORK/aether-repo/LICENSE" "$OUT_META/aether.LICENSE"
 (
   cd "$WORK/aether-repo/aether"
-  cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -p 26 build --release --locked
+  cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 26 build --release --locked
 )
 install -m755 "$WORK/aether-repo/aether/target/aarch64-linux-android/release/aether" "$JNI_DIR/arm64-v8a/libaether.so"
 install -m755 "$WORK/aether-repo/aether/target/armv7-linux-androideabi/release/aether" "$JNI_DIR/armeabi-v7a/libaether.so"
@@ -98,7 +100,7 @@ echo "::endgroup::"
 echo "::group::4/4 Building libsepehr_android.so (sepehr-android)"
 (
   cd "$ROOT_DIR"
-  cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -p 26 -o "$JNI_DIR" build --release --locked -p sepehr-android
+  cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 26 -o "$JNI_DIR" build --release --locked -p sepehr-android
 )
 echo "::endgroup::"
 
