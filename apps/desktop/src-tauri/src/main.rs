@@ -393,7 +393,7 @@ fn ws_login_cancel(app: State<'_, App>) {
 
 /// The saved account; `refresh` asks the API for the current plan and data usage.
 #[tauri::command]
-async fn ws_status(app: State<'_, App>, refresh: bool) -> Value {
+async fn ws_status(app: State<'_, App>, refresh: bool) -> Result<Value, String> {
     let mut err = Value::Null;
     if refresh && windscribe::Stored::load().is_some() {
         if let Err(e) = ws_api_for(&app, false).await.status().await {
@@ -403,7 +403,7 @@ async fn ws_status(app: State<'_, App>, refresh: bool) -> Value {
     let mut v = windscribe::public_view();
     v["error"] = err;
     v["accounts"] = wsaccounts::public_list()["accounts"].clone();
-    v
+    Ok(v)
 }
 
 // ---- accounts (v0.5.0) ----
@@ -463,12 +463,12 @@ async fn install_ike_prereqs(app: State<'_, App>, handle: AppHandle) -> Result<V
 
 /// Refresh plan and usage of every saved account (one request each).
 #[tauri::command]
-async fn ws_accounts_refresh(app: State<'_, App>) -> Value {
+async fn ws_accounts_refresh(app: State<'_, App>) -> Result<Value, String> {
     let api = ws_api_for(&app, false).await;
     let failed = wsaccounts::refresh_all(&api).await;
     let mut v = wsaccounts::public_list();
     v["failed"] = json!(failed);
-    v
+    Ok(v)
 }
 
 #[tauri::command]
@@ -793,7 +793,7 @@ async fn test_domain_route(
 }
 
 #[tauri::command]
-async fn quick_ping_test(app: State<'_, App>) -> Value {
+async fn quick_ping_test(app: State<'_, App>) -> Result<Value, String> {
     let st = current_status(&app).await;
     let bridge: Option<std::net::SocketAddr> = (st.phase == Phase::Connected)
         .then(|| st.bridge.parse().ok())
@@ -815,14 +815,14 @@ async fn quick_ping_test(app: State<'_, App>) -> Value {
     let summary = diagnose::summarize_pings(&samples);
     let vals: Vec<f64> = samples.iter().flatten().copied().collect();
     let best = vals.iter().copied().reduce(f64::min);
-    json!({
+    Ok(json!({
         "via": if bridge.is_some() { "tunnel" } else if st.phase == Phase::Connected { "kernel" } else { "direct" },
         "avg_ms": summary.map(|(a, _, _)| a),
         "jitter_ms": summary.map(|(_, j, _)| j),
         "loss_pct": summary.map(|(_, _, l)| l).unwrap_or(100.0),
         "best_ms": best,
         "samples": vals,
-    })
+    }))
 }
 
 #[tauri::command]
