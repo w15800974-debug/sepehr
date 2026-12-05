@@ -64,17 +64,33 @@ runs:
         distribution: "temurin"
         java-version: "17"
 
-    - name: Set up Android SDK & NDK 27
-      uses: android-actions/setup-android@v3
-
     - name: Install Android platform 35, build-tools 35, and NDK 27.2
       shell: bash
       run: |
-        yes | sdkmanager --licenses >/dev/null || true
-        sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
-        NDK_PATH="$ANDROID_HOME/ndk/27.2.12479018"
+        ANDROID_SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+        SDKMGR="$(find "$ANDROID_SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n1 || true)"
+        if [ -z "$SDKMGR" ]; then
+          SDKMGR="$(command -v sdkmanager || true)"
+        fi
+        if [ -z "$SDKMGR" ]; then
+          echo "Downloading Android cmdline-tools into $ANDROID_SDK..."
+          mkdir -p "$ANDROID_SDK/cmdline-tools"
+          curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o "$RUNNER_TEMP/cmdline-tools.zip"
+          unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$RUNNER_TEMP/cmdline-tmp"
+          rm -rf "$ANDROID_SDK/cmdline-tools/latest"
+          mv "$RUNNER_TEMP/cmdline-tmp/cmdline-tools" "$ANDROID_SDK/cmdline-tools/latest"
+          rm -rf "$RUNNER_TEMP/cmdline-tools.zip" "$RUNNER_TEMP/cmdline-tmp"
+          SDKMGR="$ANDROID_SDK/cmdline-tools/latest/bin/sdkmanager"
+        fi
+        yes | "$SDKMGR" --sdk_root="$ANDROID_SDK" --licenses >/dev/null || true
+        "$SDKMGR" --sdk_root="$ANDROID_SDK" --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+        NDK_PATH="$ANDROID_SDK/ndk/27.2.12479018"
+        test -d "$NDK_PATH"
+        echo "ANDROID_HOME=$ANDROID_SDK" >> "$GITHUB_ENV"
+        echo "ANDROID_SDK_ROOT=$ANDROID_SDK" >> "$GITHUB_ENV"
         echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
         echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+        echo "$ANDROID_SDK/platform-tools" >> "$GITHUB_PATH"
 
     - name: Set up Gradle 8.10.2
       uses: gradle/actions/setup-gradle@v4
