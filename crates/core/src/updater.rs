@@ -604,7 +604,18 @@ async fn download_to(
     let mut tracker = ProgressTracker::new(total);
     let started = Instant::now();
     let ms = |s: &Instant| s.elapsed().as_millis() as u64;
-    let mut f = tokio::fs::File::create(dest).await?;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts.open(dest).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Enforce 0600 even if umask is 0002 or an older group-writable file existed at `dest`.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await?;
+    }
     on(tracker.snapshot(0));
     loop {
         let chunk = match tokio::time::timeout(stall, r.chunk()).await {
@@ -707,6 +718,19 @@ fn safe_name(n: &str) -> bool {
 
 fn cache_dir() -> PathBuf {
     crate::paths::data_dir().join("updates")
+}
+
+/// Ensure `dir` exists and is readable/writable only by the owner (`0700`), regardless of the
+/// user's `umask` (e.g. `0002` on Ubuntu/Debian/Fedora) or any pre-existing looser mode.
+fn prepare_cache_dir(dir: &Path) -> Result<()> {
+    crate::paths::ensure_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("cannot secure {}", dir.display()))?;
+    }
+    Ok(())
 }
 
 // --------------------------------------------------------------- install --
@@ -815,6 +839,7 @@ async fn with_error_event<T>(
 ) -> Result<T> {
     let r = fut.await;
     if let Err(e) = &r {
+        crate::log::error("updater", &format!("{e:#}"));
         let mut ev = UpdateEvent::new(Stage::Error);
         ev.error = Some(format!("{e:#}"));
         report(ev);
@@ -883,7 +908,7 @@ async fn install_inner(
     };
     report(ev(Stage::Downloading));
     let dir = cache_dir();
-    crate::paths::ensure_dir(&dir)?;
+    prepare_cache_dir(&dir)?;
     let c = client(proxy)?;
     let sums = parse_sha256sums(&fetch_text(&c, &info.sums_url, MAX_SUMS_BYTES).await?);
 
@@ -1300,6 +1325,12 @@ mod tests {
         d
     }
 
+    fn write_private(path: &Path, data: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, data).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
     const NAME: &str = "sepehr_0.5.6_amd64.deb";
 
     #[test]
@@ -1396,7 +1427,7 @@ mod tests {
     fn a_plain_owned_file_is_accepted_and_hashed() {
         let d = private_dir("ok");
         let f = d.join(NAME);
-        std::fs::write(&f, b"abc").unwrap();
+        write_private(&f, b"abc");
         let h = open_package(f.to_str().unwrap(), NAME, uid()).unwrap();
         let mut out = Vec::new();
         let (n, hash) = copy_and_hash(h, &mut out, 1000).unwrap();
@@ -1435,7 +1466,7 @@ mod tests {
     fn hardlinks_wrong_names_and_foreign_owners_are_refused() {
         let d = private_dir("misc");
         let f = d.join(NAME);
-        std::fs::write(&f, b"abc").unwrap();
+        write_private(&f, b"abc");
         // wrong file name
         assert!(open_package(f.to_str().unwrap(), "sepehr_9.9.9_amd64.deb", uid()).is_err());
         // owner mismatch (a file of another uid)
@@ -1452,7 +1483,7 @@ mod tests {
         assert!(open_package(sub.to_str().unwrap(), "sepehr_0.5.7_amd64.deb", uid()).is_err());
         // an empty file is not plausible
         let empty = d.join("sepehr_0.5.8_amd64.deb");
-        std::fs::write(&empty, b"").unwrap();
+        write_private(&empty, b"");
         assert!(open_package(empty.to_str().unwrap(), "sepehr_0.5.8_amd64.deb", uid()).is_err());
         std::fs::remove_dir_all(d).ok();
     }
@@ -1462,20 +1493,70 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let d = private_dir("perm");
         let f = d.join(NAME);
-        std::fs::write(&f, b"abc").unwrap();
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(
-            open_package(f.to_str().unwrap(), NAME, uid()).is_err(),
-            "world-writable file"
-        );
+        write_private(&f, b"abc");
+        for mode in [0o660, 0o662, 0o666] {
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                open_package(f.to_str().unwrap(), NAME, uid()).is_err(),
+                "writable file mode {mode:o} must be refused"
+            );
+        }
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(
-            open_package(f.to_str().unwrap(), NAME, uid()).is_err(),
-            "world-writable directory"
-        );
+        for mode in [0o770, 0o772, 0o777] {
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                open_package(f.to_str().unwrap(), NAME, uid()).is_err(),
+                "writable directory mode {mode:o} must be refused"
+            );
+        }
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(d).ok();
+    }
+
+    #[tokio::test]
+    async fn v062_downloaded_package_and_cache_dir_are_secured_regardless_of_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("sepehr-umask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("updates");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Simulate a directory & existing file created under desktop Linux's umask 0002 (0775 / 0664).
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        prepare_cache_dir(&dir).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let dest = dir.join(NAME);
+        std::fs::write(&dest, b"stale").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o664)).unwrap();
+
+        let url = serve_once(
+            vec![b"package-bytes".to_vec()],
+            Duration::from_millis(1),
+            None,
+        )
+        .await;
+        download_to(
+            &plain_client(),
+            &url,
+            &dest,
+            10_000_000,
+            0,
+            Duration::from_secs(5),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Must succeed under any umask (even 0002) once prepared and downloaded.
+        assert!(open_package(dest.to_str().unwrap(), NAME, uid()).is_ok());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

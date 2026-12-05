@@ -119,6 +119,10 @@ for (const l of ["fa", "en"]) for (const ph of ["{d}", "{a}", "{c}"]) if (!windo
     for (const [i, o] of [["Example.COM", "example.com"], ["https://Chat.OpenAI.com:443/path?x=1", "chat.openai.com"], ["*.claude.ai", "claude.ai"], [" .foo.net. ", "foo.net"], ["user@host.example.org", "host.example.org"]]) if (n(i) !== o) fail("normDomain(" + i + ") = " + n(i) + ", want " + o);
     for (const g of ["example.com", "a-b.c.example.net", "xn--mgbaam7a8h.ir"]) if (!api.validLaneDomain(n(g))) fail("should be a valid lane domain: " + g);
     for (const b of ["", "localhost", "1.2.3.4", "10.0.0.0/8", "bad domain.com", "-x.com", "a..b.com", "exa$mple.com", "a".repeat(260) + ".com"]) if (api.validLaneDomain(n(b))) fail("should be rejected as a lane domain: " + b);
+    // v0.6.2: update rejection keeps the exact helper reason visible
+    api.setLang("fa");
+    const rej = api.msgFa("update rejected: the package is writable by other users");
+    if (!rej.includes("writable by other users")) fail("update rejection lost its reason: " + rej);
   }
 }
 

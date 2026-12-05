@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.2 — updater permissions fix under default Linux `umask 0002`
+
+### Fixed — in-app updater rejected downloaded packages on desktop Linux (`crates/core/src/updater.rs`, `crates/helper/src/update.rs`, `apps/desktop/ui/app.js`)
+* On distributions whose default user `umask` is `0002` (Ubuntu, Debian, Fedora), `download_to()` created `.deb`/`.rpm` files with `0664` (group-writable) and pre-existing `updates/` cache directories could remain group-writable (`0775`), causing `sepehr-helper` (`updater::open_package`) to reject the update with `update rejected: the package is writable by other users` / `the package directory is writable by other users`.
+* `install_inner()` (`prepare_cache_dir`) now explicitly enforces `0700` on `cache_dir()` (`~/.local/share/sepehr/updates`), and `download_to()` opens `dest` with mode `0600` and explicitly sets `0600` on the open file handle (fixing both fresh downloads and pre-existing `0664` files).
+* `open_package` still strictly rejects any group-writable (`0o020`) or world-writable (`0o002`) file or directory.
+* Updater errors and `sepehr-helper` package rejections are logged with their exact reason (`with_error_event` / `helper/update.rs`), and the Persian UI error message (`MSG_FA`) now preserves the exact rejection reason from the helper.
+* Updated `updater::tests` to run cleanly under `umask 0002` without needing `umask 022`, and added a dedicated test covering `prepare_cache_dir` + `download_to` + `open_package` under `0775`/`0664` modes.
+
 ## 0.6.1 — TUN bypass masquerade fix and direct Windscribe for Clean-IP / AI Mode
 
 ### Fixed — Iranian sites and direct destinations in TUN mode (`crates/helper/src/tun.rs`, `crates/core/src/tunshim.rs`, `crates/core/src/session.rs`)

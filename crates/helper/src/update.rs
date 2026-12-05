@@ -31,7 +31,9 @@ const UNIT: &str = "sepehr-pkg-install";
 const PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 fn reject(e: impl std::fmt::Display) -> anyhow::Error {
-    anyhow!("{REJECT_PREFIX}{e}")
+    let msg = format!("{REJECT_PREFIX}{e}");
+    eprintln!("sepehr-helper: {msg}");
+    anyhow!("{msg}")
 }
 
 /// Removes the staged package whatever happens.
