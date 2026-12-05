@@ -1,13 +1,47 @@
-//! Smart routes: Iran bypass + ad blocking with a fast index.
+//! Smart routes: Iran bypass + ad blocking + three-lane routing (v0.6.0) with a fast index.
 //!
 //! * domains: `HashSet` of suffix rules, looked up label by label
 //! * IPv4: sorted, merged `[start,end]` ranges + binary search
-use std::collections::HashSet;
+//!
+//! # Three lanes (v0.6.0)
+//!
+//! Every destination leaves through exactly one lane:
+//!
+//! * **Direct**: Iranian sites and the user's own direct domains, no tunnel at all;
+//! * **Aether**: fast, unmetered everyday traffic (YouTube, Telegram, ordinary browsing);
+//! * **Clean-IP**: AI services and IP-sensitive sites, through the clean engine (Windscribe or
+//!   Psiphon) so the shared Aether address is never what they see.
+//!
+//! The decision is made in two steps. [`RouteIndex::judge_host`] / [`judge_ip`](RouteIndex::judge_ip)
+//! apply the rules in this fixed priority order, the first hit wins:
+//!
+//! 1. blocked: ads/trackers and `split_block_domains`;
+//! 2. the user's own rules (`split_direct_domains`, `route_aether_domains`, `route_clean_domains`);
+//!    when several match, the **most specific** (longest) rule wins, a tie goes Direct > Clean-IP > Aether;
+//! 3. AI Mode (when on): the AI service list goes Clean-IP;
+//! 4. Iran bypass: Iranian domains / addresses go Direct;
+//! 5. the daily-traffic category (when on): YouTube, Telegram... go Aether;
+//! 6. otherwise [`Verdict::Proxy`], "the default route of the current mode".
+//!
+//! [`RouteIndex::lane_for`] then maps the verdict onto the engines that really exist. With one engine
+//! (Aether alone, Windscribe alone) there is no second lane: Aether and Clean-IP verdicts quietly use
+//! the one egress, nothing fails.
+use crate::config::{Mode, Settings};
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 const IRAN_DOMAINS: &str = include_str!("../../../assets/routing/iran_domains.txt");
 const IRAN_CIDR: &str = include_str!("../../../assets/routing/iran_cidr.txt");
 const ADS_DOMAINS: &str = include_str!("../../../assets/routing/ads_domains.txt");
+const AI_DOMAINS: &str = include_str!("../../../assets/routing/ai_domains.txt");
+const DAILY_DOMAINS: &str = include_str!("../../../assets/routing/daily_domains.txt");
+const DAILY_CIDR: &str = include_str!("../../../assets/routing/daily_cidr.txt");
+
+/// The two hosts of the connection gate always use the clean-IP/default egress (never the Aether
+/// lane), so the exit IP shown in the UI is the one the clean engine really gives.
+const GATE_HOSTS: [&str; 2] = ["cp.cloudflare.com", "www.cloudflare.com"];
 
 #[derive(Debug, Default, Clone)]
 pub struct DomainSet {
@@ -45,16 +79,23 @@ impl DomainSet {
 
     /// Suffix match: `a.b.example.ir` hits a rule `example.ir` or `ir`.
     pub fn matches(&self, host: &str) -> bool {
+        self.match_labels(host).is_some()
+    }
+
+    /// Suffix match that tells how specific the rule is: the number of labels of the longest
+    /// matching rule (`example.ir` = 2, `ir` = 1). Used to let the most specific rule win.
+    pub fn match_labels(&self, host: &str) -> Option<usize> {
+        if self.set.is_empty() {
+            return None;
+        }
         let h = host.trim_end_matches('.').to_ascii_lowercase();
         let mut cur: &str = &h;
         loop {
             if self.set.contains(cur) {
-                return true;
+                return Some(cur.split('.').count());
             }
-            match cur.find('.') {
-                Some(i) => cur = &cur[i + 1..],
-                None => return false,
-            }
+            let i = cur.find('.')?;
+            cur = &cur[i + 1..];
         }
     }
 }
@@ -169,15 +210,137 @@ impl CidrSet {
     }
 }
 
-/// What the bridge should do with a destination.
+/// What the rules say about a destination (before the engines are taken into account).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// Send through the tunnel chain.
+    /// No rule matched: the default route of the current mode (see [`RouteIndex::lane_for`]).
     Proxy,
     /// Connect directly, bypassing the tunnel.
     Direct,
     /// Refuse (ads/trackers).
     Block,
+    /// Fast unmetered lane: straight out of Aether (v0.6.0).
+    Aether,
+    /// Clean-IP lane: out of Windscribe / Psiphon (v0.6.0).
+    Clean,
+}
+
+/// The lane a connection really takes, once the engines that exist are known (v0.6.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Block,
+    Direct,
+    /// Straight out of Aether (only when a second engine exists, otherwise folded into `Clean`).
+    Aether,
+    /// The bridge's egress: Windscribe / Psiphon behind Aether, or the only engine there is.
+    Clean,
+}
+
+/// Which three-lane situation a settings/mode pair is in; the UI shows a hint for `SingleEngine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmartState {
+    /// Nothing asks for the smart lanes.
+    Off,
+    /// Two engines: all three lanes are live.
+    ThreeLane,
+    /// The user asked for AI Mode / Clean-IP rules but only one engine runs: everything keeps
+    /// working on that engine, the UI suggests Aether + Windscribe / Aether + Psiphon.
+    SingleEngine,
+}
+
+impl SmartState {
+    pub fn id(self) -> &'static str {
+        match self {
+            SmartState::Off => "",
+            SmartState::ThreeLane => "three",
+            SmartState::SingleEngine => "single",
+        }
+    }
+}
+
+/// Two engines run in this mode (Aether + Psiphon, Aether + Windscribe): the Aether lane exists.
+pub fn has_aether_lane(mode: Mode) -> bool {
+    matches!(mode, Mode::Chain | Mode::AetherWindscribe)
+}
+
+/// The address of the Aether lane for a mode: Aether's own SOCKS5 when a second engine exists.
+pub fn aether_lane_for(mode: Mode, stage1: std::net::SocketAddr) -> Option<std::net::SocketAddr> {
+    has_aether_lane(mode).then_some(stage1)
+}
+
+/// Did the user ask for the smart lanes at all, and can the mode serve them?
+pub fn smart_state(s: &Settings, mode: Mode) -> SmartState {
+    let clean_wanted = s.ai_mode || !s.route_clean_domains.is_empty();
+    let aether_wanted = s.route_aether_defaults || !s.route_aether_domains.is_empty();
+    if has_aether_lane(mode) {
+        if clean_wanted || aether_wanted {
+            SmartState::ThreeLane
+        } else {
+            SmartState::Off
+        }
+    } else if clean_wanted {
+        SmartState::SingleEngine
+    } else {
+        SmartState::Off
+    }
+}
+
+/// How long an address learned from a DNS answer keeps its lane.
+const LEARNED_TTL: Duration = Duration::from_secs(30 * 60);
+/// Upper bound of learned addresses (the map is pruned, then cleared, when it grows past this).
+const LEARNED_MAX: usize = 50_000;
+
+/// Addresses that DNS answers tied to a lane (v0.6.0).
+///
+/// In **TUN mode** the bridge sees an IP address, not a name (the tunnel hands over packets), so a
+/// domain rule such as "chatgpt.com -> Clean-IP" could not apply. The shim therefore records the
+/// addresses of every answer whose *name* (or CNAME target) has an Aether / Clean-IP verdict, and
+/// [`RouteIndex::judge_ip`] consults the map. Clean-IP is the safe lane (it works for every site),
+/// so on a shared address (CDN) Clean-IP wins over Aether and nothing ever downgrades it.
+/// Cloning shares the map (the shim and every bridge use one index).
+#[derive(Debug, Default, Clone)]
+pub struct LaneMap(Arc<RwLock<HashMap<Ipv4Addr, (Verdict, Instant)>>>);
+
+impl LaneMap {
+    /// Remember that `ips` belong to `lane` (only [`Verdict::Aether`] / [`Verdict::Clean`] are kept).
+    pub fn note(&self, lane: Verdict, ips: &[Ipv4Addr]) {
+        if !matches!(lane, Verdict::Aether | Verdict::Clean) || ips.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut m = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if m.len() + ips.len() > LEARNED_MAX {
+            m.retain(|_, (_, t)| now.duration_since(*t) < LEARNED_TTL);
+            if m.len() + ips.len() > LEARNED_MAX {
+                m.clear();
+            }
+        }
+        for ip in ips {
+            let keep_clean = matches!(
+                m.get(ip),
+                Some((Verdict::Clean, t)) if now.duration_since(*t) < LEARNED_TTL
+            );
+            if lane == Verdict::Aether && keep_clean {
+                continue;
+            }
+            m.insert(*ip, (lane, now));
+        }
+    }
+
+    pub fn get(&self, ip: Ipv4Addr) -> Option<Verdict> {
+        let m = self.0.read().unwrap_or_else(|e| e.into_inner());
+        m.get(&ip)
+            .filter(|(_, t)| t.elapsed() < LEARNED_TTL)
+            .map(|(v, _)| *v)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -190,6 +353,21 @@ pub struct RouteIndex {
     /// Extra user rules (`--route-direct`, `--route-block`).
     pub user_direct: DomainSet,
     pub user_block: DomainSet,
+    /// v0.6.0: user domains for the Aether and the Clean-IP lane.
+    pub user_aether: DomainSet,
+    pub user_clean: DomainSet,
+    /// v0.6.0: AI Mode and its service list (Clean-IP).
+    pub ai_mode: bool,
+    pub ai: DomainSet,
+    /// v0.6.0: the YouTube / Telegram / daily-traffic category (Aether), by name and by address.
+    pub aether_daily: bool,
+    pub daily: DomainSet,
+    pub daily_cidr: CidrSet,
+    /// v0.6.0: with two engines, traffic that matches no rule takes the Aether lane instead of the
+    /// clean-IP egress (AI Mode / Clean-IP rules on: only what must be clean uses the metered engine).
+    pub default_aether: bool,
+    /// v0.6.0: addresses learned from DNS answers (TUN mode), see [`LaneMap`].
+    pub learned: LaneMap,
 }
 
 impl RouteIndex {
@@ -205,22 +383,99 @@ impl RouteIndex {
             ads: DomainSet::parse(&pick("ads_domains.txt", ADS_DOMAINS)),
             bypass_iran,
             block_ads,
+            ai: DomainSet::parse(&pick("ai_domains.txt", AI_DOMAINS)),
+            daily: DomainSet::parse(&pick("daily_domains.txt", DAILY_DOMAINS)),
+            daily_cidr: CidrSet::parse(&pick("daily_cidr.txt", DAILY_CIDR)),
             ..Default::default()
         }
+    }
+
+    /// The whole index for a session: built-in lists plus every switch and user rule of `s`.
+    pub fn from_settings(s: &Settings) -> Self {
+        let mut r = Self::load(s.bypass_iran, s.block_ads);
+        r.apply_settings(s);
+        r
+    }
+
+    /// Switches and user rules of `s` (the lists themselves are left alone).
+    pub fn apply_settings(&mut self, s: &Settings) {
+        self.bypass_iran = s.bypass_iran;
+        self.block_ads = s.block_ads;
+        self.user_direct = DomainSet::parse(&s.split_direct_domains.join("\n"));
+        self.user_block = DomainSet::parse(&s.split_block_domains.join("\n"));
+        self.user_aether = DomainSet::parse(&s.route_aether_domains.join("\n"));
+        self.user_clean = DomainSet::parse(&s.route_clean_domains.join("\n"));
+        self.ai_mode = s.ai_mode;
+        self.aether_daily = s.route_aether_defaults;
+        self.default_aether = s.default_to_aether();
     }
 
     pub fn builtin_iran_cidrs() -> Vec<String> {
         CidrSet::parse(IRAN_CIDR).to_cidrs()
     }
 
+    /// The user's own rules for a host: the most specific one wins; on a tie Direct beats
+    /// Clean-IP beats Aether (when a name is in several lists with the same rule).
+    fn user_verdict(&self, host: &str) -> Option<Verdict> {
+        let hits = [
+            (self.user_direct.match_labels(host), 3, Verdict::Direct),
+            (self.user_clean.match_labels(host), 2, Verdict::Clean),
+            (self.user_aether.match_labels(host), 1, Verdict::Aether),
+        ];
+        hits.into_iter()
+            .filter_map(|(labels, rank, v)| labels.map(|l| (l, rank, v)))
+            .max_by_key(|&(l, rank, _)| (l, rank))
+            .map(|(_, _, v)| v)
+    }
+
+    /// The rules, in priority order (see the module docs): blocked, the user's rules, AI Mode,
+    /// Iran bypass, the daily category, then the mode's default route.
     pub fn judge_host(&self, host: &str) -> Verdict {
         if self.user_block.matches(host) || (self.block_ads && self.ads.matches(host)) {
             return Verdict::Block;
         }
-        if self.user_direct.matches(host) || (self.bypass_iran && self.iran_domains.matches(host)) {
+        if let Some(v) = self.user_verdict(host) {
+            return v;
+        }
+        let bare = host.trim_end_matches('.');
+        if GATE_HOSTS.iter().any(|g| bare.eq_ignore_ascii_case(g)) {
+            return Verdict::Clean;
+        }
+        if self.ai_mode && self.ai.matches(host) {
+            return Verdict::Clean;
+        }
+        if self.bypass_iran && self.iran_domains.matches(host) {
             return Verdict::Direct;
         }
+        if self.aether_daily && self.daily.matches(host) {
+            return Verdict::Aether;
+        }
         Verdict::Proxy
+    }
+
+    /// Map a verdict onto the lanes that exist. `has_aether` is true when a second engine runs, i.e.
+    /// Aether can carry traffic by itself next to the clean-IP egress. With one engine the Aether and
+    /// Clean-IP verdicts fall back to the only egress: nothing breaks.
+    pub fn lane_for(&self, v: Verdict, has_aether: bool) -> Lane {
+        match v {
+            Verdict::Block => Lane::Block,
+            Verdict::Direct => Lane::Direct,
+            Verdict::Clean => Lane::Clean,
+            Verdict::Aether => {
+                if has_aether {
+                    Lane::Aether
+                } else {
+                    Lane::Clean
+                }
+            }
+            Verdict::Proxy => {
+                if has_aether && self.default_aether {
+                    Lane::Aether
+                } else {
+                    Lane::Clean
+                }
+            }
+        }
     }
 
     /// Smart detection on a DNS answer: which of the returned `ips` must be sent direct.
@@ -269,10 +524,60 @@ impl RouteIndex {
         aliases.iter().any(|a| self.judge_host(a) == Verdict::Block)
     }
 
+    /// Record a DNS answer (v0.6.0, TUN mode): when the queried name - or a CNAME target of the
+    /// answer - has an Aether / Clean-IP verdict, its addresses take that lane from now on
+    /// ([`judge_ip`](Self::judge_ip)). Direct and blocked names are handled elsewhere (kernel set,
+    /// NXDOMAIN) and never recorded here. Returns the lane learned, if any.
+    pub fn learn_answer(
+        &self,
+        host: &str,
+        aliases: &[String],
+        ips: &[Ipv4Addr],
+    ) -> Option<Verdict> {
+        if !self.ai_mode
+            && !self.aether_daily
+            && self.user_aether.is_empty()
+            && self.user_clean.is_empty()
+        {
+            return None; // no rule can produce a lane: keep the shim free
+        }
+        let usable: Vec<Ipv4Addr> = ips
+            .iter()
+            .copied()
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
+            .collect();
+        if usable.is_empty() {
+            return None;
+        }
+        let mut verdict = self.judge_host(host);
+        if verdict == Verdict::Proxy {
+            let alias: Vec<Verdict> = aliases.iter().map(|a| self.judge_host(a)).collect();
+            verdict = if alias.contains(&Verdict::Clean) {
+                Verdict::Clean
+            } else if alias.contains(&Verdict::Aether) {
+                Verdict::Aether
+            } else {
+                Verdict::Proxy
+            };
+        }
+        if matches!(verdict, Verdict::Aether | Verdict::Clean) {
+            self.learned.note(verdict, &usable);
+            Some(verdict)
+        } else {
+            None
+        }
+    }
+
     pub fn judge_ip(&self, ip: std::net::IpAddr) -> Verdict {
         if let std::net::IpAddr::V4(v4) = ip {
             if self.bypass_iran && self.iran_cidr.contains(v4) {
                 return Verdict::Direct;
+            }
+            if let Some(v) = self.learned.get(v4) {
+                return v;
+            }
+            if self.aether_daily && self.daily_cidr.contains(v4) {
+                return Verdict::Aether;
             }
         }
         Verdict::Proxy
@@ -477,5 +782,399 @@ mod tests {
         assert!(r
             .direct_ips("vpn.my-office.example.net", &[], &junk)
             .is_empty());
+    }
+
+    // ---------------------------------------------------- v0.6.0: three lanes --
+
+    fn lanes(f: impl FnOnce(&mut Settings)) -> RouteIndex {
+        let mut s = Settings::default();
+        f(&mut s);
+        RouteIndex::from_settings(&s.sanitize())
+    }
+
+    #[test]
+    fn v060_priority_is_blocked_then_user_then_ai_then_iran_then_daily_then_default() {
+        let r = lanes(|s| {
+            s.ai_mode = true;
+            s.route_aether_defaults = true;
+            s.block_ads = true;
+            s.split_block_domains = vec!["blocked.example.net".into()];
+            s.split_direct_domains = vec!["chatgpt.com".into()];
+            s.route_clean_domains = vec!["youtube.com".into()];
+        });
+        // 1. blocked beats everything (even a user rule for the same name)
+        assert_eq!(r.judge_host("blocked.example.net"), Verdict::Block);
+        let r2 = lanes(|s| {
+            s.split_block_domains = vec!["chatgpt.com".into()];
+            s.split_direct_domains = vec!["chatgpt.com".into()];
+            s.ai_mode = true;
+        });
+        assert_eq!(r2.judge_host("chatgpt.com"), Verdict::Block);
+        // 2. a user rule beats AI Mode and the daily category
+        assert_eq!(r.judge_host("chatgpt.com"), Verdict::Direct);
+        assert_eq!(r.judge_host("www.youtube.com"), Verdict::Clean);
+        // 3. AI Mode beats the default
+        assert_eq!(r.judge_host("claude.ai"), Verdict::Clean);
+        // 4. Iran bypass beats the daily category and the default
+        assert_eq!(r.judge_host("digikala.ir"), Verdict::Direct);
+        // 5. the daily category
+        assert_eq!(r.judge_host("t.me"), Verdict::Aether);
+        // 6. nothing matched: the mode's default route
+        assert_eq!(r.judge_host("example.org"), Verdict::Proxy);
+    }
+
+    #[test]
+    fn v060_iran_bypass_beats_the_daily_category_and_ai_mode_beats_iran() {
+        // a daily-list name that is also Iranian stays direct
+        let mut r = lanes(|s| s.route_aether_defaults = true);
+        r.daily = DomainSet::parse("aparat.ir\nyoutube.com");
+        assert_eq!(r.judge_host("aparat.ir"), Verdict::Direct);
+        assert_eq!(r.judge_host("youtube.com"), Verdict::Aether);
+        // AI Mode is checked before the Iran bypass
+        let mut r = lanes(|s| s.ai_mode = true);
+        r.ai = DomainSet::parse("ai-service.ir");
+        assert_eq!(r.judge_host("ai-service.ir"), Verdict::Clean);
+    }
+
+    #[test]
+    fn v060_most_specific_user_rule_wins_and_ties_go_direct_clean_aether() {
+        let r = lanes(|s| {
+            s.split_direct_domains = vec!["example.com".into(), "same.org".into()];
+            s.route_clean_domains = vec!["ai.example.com".into(), "same.org".into()];
+            s.route_aether_domains = vec!["cdn.ai.example.com".into(), "same.org".into()];
+        });
+        assert_eq!(r.judge_host("www.example.com"), Verdict::Direct);
+        assert_eq!(r.judge_host("ai.example.com"), Verdict::Clean);
+        assert_eq!(r.judge_host("x.ai.example.com"), Verdict::Clean);
+        assert_eq!(r.judge_host("cdn.ai.example.com"), Verdict::Aether);
+        // identical rule in all three lists: Direct > Clean-IP > Aether
+        assert_eq!(r.judge_host("same.org"), Verdict::Direct);
+        let r = lanes(|s| {
+            s.route_clean_domains = vec!["same.org".into()];
+            s.route_aether_domains = vec!["same.org".into()];
+        });
+        assert_eq!(r.judge_host("same.org"), Verdict::Clean);
+    }
+
+    #[test]
+    fn v060_ai_mode_matches_the_main_ai_services_and_only_when_on() {
+        let on = lanes(|s| s.ai_mode = true);
+        let off = lanes(|_| {});
+        for h in [
+            "chatgpt.com",
+            "chat.openai.com",
+            "api.openai.com",
+            "auth.openai.com",
+            "cdn.oaistatic.com",
+            "files.oaiusercontent.com",
+            "sora.com",
+            "claude.ai",
+            "api.anthropic.com",
+            "console.anthropic.com",
+            "gemini.google.com",
+            "aistudio.google.com",
+            "generativelanguage.googleapis.com",
+            "notebooklm.google.com",
+            "www.perplexity.ai",
+            "pplx.ai",
+            "api2.cursor.sh",
+            "www.cursor.com",
+            "api.githubcopilot.com",
+            "copilot-proxy.githubusercontent.com",
+            "grok.com",
+            "api.x.ai",
+            "www.midjourney.com",
+            "CHATGPT.COM",
+            "chatgpt.com.",
+        ] {
+            assert_eq!(
+                on.judge_host(h),
+                Verdict::Clean,
+                "{h} must be Clean-IP in AI Mode"
+            );
+            assert_eq!(
+                off.judge_host(h),
+                Verdict::Proxy,
+                "{h} is a normal name with AI Mode off"
+            );
+        }
+        for h in [
+            "notopenai.com",
+            "openai.com.evil.example",
+            "www.google.com",
+            "mail.google.com",
+            "youtube.com",
+            "github.com",
+            "raw.githubusercontent.com",
+            "www.microsoft.com",
+            "digikala.ir",
+            "wikipedia.org",
+        ] {
+            assert_ne!(on.judge_host(h), Verdict::Clean, "{h} must not be Clean-IP");
+        }
+    }
+
+    #[test]
+    fn v060_builtin_lists_are_sane() {
+        let ai = DomainSet::parse(AI_DOMAINS);
+        let daily = DomainSet::parse(DAILY_DOMAINS);
+        assert!(ai.len() > 60, "AI list too small: {}", ai.len());
+        assert!(daily.len() > 50, "daily list too small: {}", daily.len());
+        // no broad entry that would drag ordinary traffic onto the metered engine
+        for broad in [
+            "google.com",
+            "googleapis.com",
+            "github.com",
+            "githubusercontent.com",
+            "microsoft.com",
+            "cloudflare.com",
+            "amazonaws.com",
+            "azure.com",
+            "com",
+            "ai",
+            "io",
+        ] {
+            assert!(!ai.matches(broad), "AI list must not cover {broad}");
+        }
+        // an AI service is never an Iranian name, and the daily list never holds an AI service
+        let iran = DomainSet::parse(IRAN_DOMAINS);
+        for line in AI_DOMAINS
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        {
+            assert!(!iran.matches(line.trim()), "{line} is in the Iran list");
+            assert!(!daily.matches(line.trim()), "{line} is in the daily list");
+        }
+        for must in [
+            "youtube.com",
+            "googlevideo.com",
+            "telegram.org",
+            "t.me",
+            "ytimg.com",
+        ] {
+            assert!(daily.matches(must), "{must} missing from the daily list");
+        }
+        // every Telegram block parses
+        let tg = CidrSet::parse(DAILY_CIDR);
+        assert!(tg.contains("149.154.167.51".parse().unwrap()));
+        assert!(tg.contains("91.108.56.10".parse().unwrap()));
+        assert!(!tg.contains("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn v060_telegram_addresses_take_the_aether_lane_by_ip() {
+        let r = lanes(|s| s.route_aether_defaults = true);
+        let tg: std::net::IpAddr = "149.154.167.91".parse().unwrap();
+        assert_eq!(r.judge_ip(tg), Verdict::Aether);
+        assert_eq!(r.judge_ip("8.8.8.8".parse().unwrap()), Verdict::Proxy);
+        // Iranian addresses are still direct
+        let iranian = Ipv4Addr::from(r.iran_cidr.ranges[0].0);
+        assert_eq!(r.judge_ip(iranian.into()), Verdict::Direct);
+        // category off: plain default
+        let off = lanes(|_| {});
+        assert_eq!(off.judge_ip(tg), Verdict::Proxy);
+    }
+
+    #[test]
+    fn v060_single_engine_never_breaks_it_falls_back_to_the_one_egress() {
+        let r = lanes(|s| {
+            s.ai_mode = true;
+            s.route_aether_defaults = true;
+            s.route_aether_domains = vec!["fast.example.net".into()];
+        });
+        for h in ["chatgpt.com", "t.me", "fast.example.net", "example.org"] {
+            let v = r.judge_host(h);
+            assert_eq!(
+                r.lane_for(v, false),
+                Lane::Clean,
+                "{h}: one engine, one lane"
+            );
+        }
+        // direct and blocked keep their meaning with one engine
+        assert_eq!(r.lane_for(Verdict::Direct, false), Lane::Direct);
+        assert_eq!(r.lane_for(Verdict::Block, false), Lane::Block);
+    }
+
+    #[test]
+    fn v060_two_engines_use_all_three_lanes() {
+        let r = lanes(|s| {
+            s.mode = Mode::AetherWindscribe;
+            s.ai_mode = true;
+            s.route_aether_defaults = true;
+        });
+        assert!(
+            r.default_aether,
+            "AI Mode makes Aether the default of a two-engine mode"
+        );
+        assert_eq!(r.lane_for(r.judge_host("chatgpt.com"), true), Lane::Clean);
+        assert_eq!(r.lane_for(r.judge_host("youtube.com"), true), Lane::Aether);
+        assert_eq!(r.lane_for(r.judge_host("example.org"), true), Lane::Aether);
+        assert_eq!(r.lane_for(r.judge_host("digikala.ir"), true), Lane::Direct);
+    }
+
+    #[test]
+    fn v060_v05x_behaviour_is_unchanged_when_no_smart_option_is_on() {
+        let r = lanes(|s| s.mode = Mode::AetherWindscribe);
+        assert!(!r.default_aether);
+        // everything that is not direct/blocked still goes through the second engine
+        for h in ["chatgpt.com", "youtube.com", "example.org"] {
+            assert_eq!(r.lane_for(r.judge_host(h), true), Lane::Clean);
+        }
+        assert_eq!(r.judge_host("digikala.ir"), Verdict::Direct);
+        // Aether domains alone do not move the default
+        let r = lanes(|s| s.route_aether_domains = vec!["fast.example.net".into()]);
+        assert_eq!(
+            r.lane_for(r.judge_host("fast.example.net"), true),
+            Lane::Aether
+        );
+        assert_eq!(r.lane_for(r.judge_host("example.org"), true), Lane::Clean);
+    }
+
+    #[test]
+    fn v060_the_connection_gate_always_uses_the_clean_egress() {
+        let r = lanes(|s| s.ai_mode = true);
+        for h in ["cp.cloudflare.com", "www.cloudflare.com"] {
+            assert_eq!(r.judge_host(h), Verdict::Clean);
+            assert_eq!(r.lane_for(Verdict::Clean, true), Lane::Clean);
+        }
+        // ...but a user rule can still override it
+        let r = lanes(|s| s.split_direct_domains = vec!["www.cloudflare.com".into()]);
+        assert_eq!(r.judge_host("www.cloudflare.com"), Verdict::Direct);
+    }
+
+    #[test]
+    fn v060_dns_detection_follows_the_same_priority() {
+        // an AI service is never a "direct name", the user's direct domain is
+        let r = lanes(|s| {
+            s.ai_mode = true;
+            s.split_direct_domains = vec!["office.example.net".into()];
+        });
+        let ip: Ipv4Addr = "93.184.216.34".parse().unwrap();
+        assert!(r.direct_ips("chatgpt.com", &[], &[ip]).is_empty());
+        assert_eq!(r.direct_ips("office.example.net", &[], &[ip]), vec![ip]);
+    }
+
+    #[test]
+    fn v060_smart_state_and_the_aether_lane_address() {
+        let stage1: std::net::SocketAddr = "127.0.0.1:1819".parse().unwrap();
+        let mut s = Settings::default();
+        for m in [
+            Mode::Aether,
+            Mode::Chain,
+            Mode::Windscribe,
+            Mode::AetherWindscribe,
+        ] {
+            assert_eq!(smart_state(&s, m), SmartState::Off, "{m:?}: nothing asked");
+        }
+        s.ai_mode = true;
+        assert_eq!(smart_state(&s, Mode::Aether), SmartState::SingleEngine);
+        assert_eq!(smart_state(&s, Mode::Windscribe), SmartState::SingleEngine);
+        assert_eq!(smart_state(&s, Mode::Chain), SmartState::ThreeLane);
+        assert_eq!(
+            smart_state(&s, Mode::AetherWindscribe),
+            SmartState::ThreeLane
+        );
+        s.ai_mode = false;
+        s.route_clean_domains = vec!["bank.example.net".into()];
+        assert_eq!(smart_state(&s, Mode::Aether), SmartState::SingleEngine);
+        // Aether-lane wishes alone are harmless with one engine (no hint)
+        s.route_clean_domains.clear();
+        s.route_aether_defaults = true;
+        assert_eq!(smart_state(&s, Mode::Aether), SmartState::Off);
+        assert_eq!(
+            smart_state(&s, Mode::AetherWindscribe),
+            SmartState::ThreeLane
+        );
+        assert_eq!(aether_lane_for(Mode::Aether, stage1), None);
+        assert_eq!(aether_lane_for(Mode::Windscribe, stage1), None);
+        assert_eq!(aether_lane_for(Mode::Chain, stage1), Some(stage1));
+        assert_eq!(
+            aether_lane_for(Mode::AetherWindscribe, stage1),
+            Some(stage1)
+        );
+        assert_eq!(SmartState::SingleEngine.id(), "single");
+    }
+
+    #[test]
+    fn v060_tun_dns_answers_teach_the_lanes_by_address() {
+        let r = lanes(|s| {
+            s.mode = Mode::AetherWindscribe;
+            s.ai_mode = true;
+            s.route_aether_defaults = true;
+        });
+        let openai: Ipv4Addr = "104.18.33.45".parse().unwrap();
+        let yt: Ipv4Addr = "142.250.185.78".parse().unwrap();
+        let other: Ipv4Addr = "93.184.216.34".parse().unwrap();
+        // before any answer an address is just default traffic
+        assert_eq!(r.judge_ip(openai.into()), Verdict::Proxy);
+        assert_eq!(
+            r.learn_answer("chatgpt.com", &[], &[openai]),
+            Some(Verdict::Clean)
+        );
+        assert_eq!(
+            r.learn_answer("www.youtube.com", &[], &[yt]),
+            Some(Verdict::Aether)
+        );
+        assert_eq!(r.learn_answer("example.org", &[], &[other]), None);
+        assert_eq!(r.judge_ip(openai.into()), Verdict::Clean);
+        assert_eq!(r.judge_ip(yt.into()), Verdict::Aether);
+        assert_eq!(r.judge_ip(other.into()), Verdict::Proxy);
+        // a CNAME hop into an AI name counts
+        let cdn: Ipv4Addr = "151.101.1.1".parse().unwrap();
+        assert_eq!(
+            r.learn_answer("chat.example.net", &["edge.openai.com".into()], &[cdn]),
+            Some(Verdict::Clean)
+        );
+        assert_eq!(r.judge_ip(cdn.into()), Verdict::Clean);
+        // an address shared by a Clean-IP and an Aether name stays Clean-IP, both ways round
+        let shared: Ipv4Addr = "104.16.1.1".parse().unwrap();
+        r.learn_answer("www.youtube.com", &[], &[shared]);
+        r.learn_answer("api.openai.com", &[], &[shared]);
+        r.learn_answer("www.youtube.com", &[], &[shared]);
+        assert_eq!(r.judge_ip(shared.into()), Verdict::Clean);
+        // loopback / unspecified answers are never learned
+        assert_eq!(
+            r.learn_answer("chatgpt.com", &[], &[Ipv4Addr::LOCALHOST]),
+            None
+        );
+        // Iranian addresses stay direct whatever was learned
+        let iranian = Ipv4Addr::from(r.iran_cidr.ranges[0].0);
+        r.learned.note(Verdict::Clean, &[iranian]);
+        assert_eq!(r.judge_ip(iranian.into()), Verdict::Direct);
+    }
+
+    #[test]
+    fn v060_nothing_is_learned_when_no_rule_can_make_a_lane() {
+        let r = lanes(|_| {});
+        let ip: Ipv4Addr = "104.18.33.45".parse().unwrap();
+        assert_eq!(r.learn_answer("chatgpt.com", &[], &[ip]), None);
+        assert!(r.learned.is_empty());
+        // blocked and direct names are never recorded as lanes
+        let r = lanes(|s| {
+            s.ai_mode = true;
+            s.block_ads = true;
+            s.split_block_domains = vec!["chatgpt.com".into()];
+            s.split_direct_domains = vec!["office.example.net".into()];
+        });
+        assert_eq!(r.learn_answer("chatgpt.com", &[], &[ip]), None);
+        assert_eq!(r.learn_answer("office.example.net", &[], &[ip]), None);
+        assert!(r.learned.is_empty());
+    }
+
+    #[test]
+    fn v060_the_learned_map_is_bounded() {
+        let m = LaneMap::default();
+        let ips: Vec<Ipv4Addr> = (0..LEARNED_MAX as u32)
+            .map(|i| Ipv4Addr::from(0x0b00_0000 + i))
+            .collect();
+        m.note(Verdict::Aether, &ips);
+        assert_eq!(m.len(), LEARNED_MAX);
+        m.note(Verdict::Clean, &["12.0.0.1".parse().unwrap()]);
+        assert!(m.len() <= LEARNED_MAX, "pruned instead of growing");
+        assert_eq!(m.get("12.0.0.1".parse().unwrap()), Some(Verdict::Clean));
+        // a lane other than Aether / Clean is ignored
+        let m = LaneMap::default();
+        m.note(Verdict::Direct, &["1.2.3.4".parse().unwrap()]);
+        assert!(m.is_empty());
     }
 }

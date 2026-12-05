@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.6.0 — smart three-lane routing (Direct / Aether / Clean-IP) and one-click AI Mode
+
+The main milestone of the 0.5.x series: every destination now leaves through exactly one of **three lanes**, in both System-proxy and
+full-TUN mode, and one switch (**AI Mode**) puts the AI services on a clean address without spending the Windscribe/Psiphon data
+on everyday traffic.
+
+### Added — three-lane routing engine (`crates/core/src/routes.rs`, `bridge.rs`, `tunshim.rs`, `session.rs`)
+* **Direct**: Iranian sites and the user's direct domains (no tunnel). **Aether**: fast, unmetered everyday traffic (YouTube, Telegram,
+  ordinary browsing). **Clean-IP**: AI services and IP-sensitive sites, through Windscribe or Psiphon.
+* Explicit rule priority, the first hit wins: **blocked / ads → the user's own rules → AI Mode → Iran bypass → the ready daily category →
+  the default route of the current mode** (`RouteIndex::judge_host` / `judge_ip`). Among the user's own rules the most specific
+  (longest) suffix wins; an identical rule in several lists goes Direct > Clean-IP > Aether.
+* `RouteIndex::lane_for(verdict, has_aether)` maps a verdict onto the engines that really exist, `routes::aether_lane_for(mode, stage1)`
+  says where the Aether lane is. **Two engines** (Aether + Windscribe, Aether + Psiphon): all three lanes are live, the Aether lane is
+  Aether's own SOCKS5, so that traffic never touches the clean engine's quota; with AI Mode or Clean-IP rules on, traffic that matches
+  no rule takes the Aether lane too (`Settings::default_to_aether`). **One engine** (Aether alone, Windscribe alone): there is no second
+  lane, Aether and Clean-IP verdicts quietly use the one egress and nothing fails.
+* An Aether lane that cannot be reached (Aether down, refused, timeout) retries once on the clean egress instead of dropping the
+  connection. The connection gate (`cp.cloudflare.com`, `www.cloudflare.com`) always uses the clean egress, so the shown exit IP is the clean one.
+* **TUN mode really works with the lanes**: the tunnel hands the bridge IP addresses, not names, so the shim now learns the lane of every
+  DNS answer whose name (or CNAME target) is an Aether / Clean-IP name (`RouteIndex::learn_answer`, `LaneMap`: 30 min TTL, bounded,
+  Clean-IP never downgraded on a shared CDN address) and `judge_ip` uses it. With a smart default the shim resolves names **through
+  Aether** (then the egress as a fallback), so DNS costs no clean-engine data. Telegram's address blocks are recognised by IP.
+* Aether + Windscribe in TUN used to prefer Kernel WireGuard, which sends *all* system traffic to Windscribe with no bridge on the data
+  path. When the lanes are wanted, `wsmode::kernel_allowed` is false and the userspace engine behind the bridge (hev TUN) is used, exactly
+  as in proxy mode (also on the Aether → Aether + Windscribe live switch). Setups without any smart option keep Kernel WireGuard as before.
+* The Aether lane follows live switches (`session::sync_aether_lane`), `Status` gained `smart` (`""`/`three`/`single`) and the lane
+  counters `lane_direct` / `lane_aether` / `lane_clean`; `Stats` counts `via_aether` / `via_clean`.
+* The helper needed no change: the lanes live above it (bridge + shim), the nftables and `ip rule` sets keep carrying only the Direct lane.
+
+### Added — AI Mode and the ready lists (`assets/routing/`)
+* `ai_domains.txt` (OpenAI/ChatGPT/Sora, Anthropic/Claude, Gemini/AI Studio/NotebookLM/Vertex, Perplexity, Cursor, GitHub Copilot and
+  Microsoft Copilot, xAI/Grok, Midjourney, Mistral, Poe, Character.AI, ... with their auth/API/CDN hosts; deliberately **no** broad names
+  such as `google.com` or `github.com`), `daily_domains.txt` (YouTube, Telegram, messengers, social networks, streaming, Wikipedia) and
+  `daily_cidr.txt` (Telegram data centres). Each can be overridden in `~/.local/share/sepehr/routing/`.
+* New settings, all `serde(default)`: `ai_mode`, `route_aether_defaults`, `route_aether_domains`, `route_clean_domains` (the Direct lane keeps
+  using `split_direct_domains`). A v0.5.x `settings.json` loads unchanged and behaves exactly as before; unknown keys are ignored in both
+  directions. The lists are cleaned and capped at 1000 entries each.
+* CLI: `--ai-mode`, `--aether-defaults`, `--aether-domain D`, `--clean-domain D`; a one-line note when only one engine runs.
+
+### Added — UI (`apps/desktop/ui`)
+* A one-click **AI Mode** switch on the home page, kept in step with the one at the top of the new **Smart routing** card in Settings
+  (fa RTL / en LTR). The card has the ready categories (AI services → Clean-IP, Iranian sites → Direct, YouTube/Telegram/daily → Aether),
+  and custom domains for each of the three lanes with input cleaning (URL, port, `*.` are stripped) and validation; a domain lives in one lane.
+* With one engine and AI Mode / a Clean-IP rule on, a short polite hint suggests Aether + Windscribe or Aether + Psiphon (one-tap
+  buttons), never an error. The live per-lane connection counters show with two engines.
+
+### Fixed — wrong protocol in the live connection text (`app.js`, `i18n.js`)
+`/^connecting to Windscribe/` always became «در حال اتصال به ویندسکرایب (WireGuard)…», even for IKEv2 or Auto. The core line names the real
+protocol; the UI now shows WireGuard, IKEv2 or «حالت خودکار» accordingly (and a line without a protocol never claims WireGuard); the
+status tile no longer falls back to "WireGuard" when the protocol is unknown. `check.js` runs the translator on all of these lines.
+
+### Tests
+Priority order, AI-domain matching, list sanity (no broad entries, no overlap with the Iran list), single-engine fallback, two-engine lanes
+with real fake engines through the bridge, dead Aether lane fallback, TUN DNS lane learning and DNS-through-Aether, `kernel_allowed`,
+v0.5.7 settings compatibility (read, write back, disk round trip, unknown keys), CLI flags, and the UI translator/validator.
+
 ## 0.5.7 — smart routing and Iranian bypass in Kernel TUN (DNS-only resolver, comprehensive Iran database)
 
 ### Fixed/Added — DNS-only resolver for `sepehrwg0` and `sepehrike0` (`crates/core/src/localdns.rs`, `crates/helper/src/tun.rs`)

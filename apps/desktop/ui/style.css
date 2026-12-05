@@ -267,3 +267,20 @@ select.input { appearance: auto; }
 #ws-created { border: 1px solid var(--accent); border-radius: 12px; padding: 10px; margin: 8px 0; }
 .created-row { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin: 4px 0; }
 .created-row code { user-select: all; overflow-wrap: anywhere; background: var(--field); padding: 2px 8px; border-radius: 8px; }
+
+/* ---- v0.6.0: AI Mode card and the three lanes ---- */
+.ai-card { margin-bottom: 12px; padding-top: 6px; padding-bottom: 8px; }
+.row.nb { border-top: 0; }
+.ai-card .hint, .smart-note .hint { text-align: start; margin: 2px 0 6px; }
+.smart-note { padding: 8px 10px; border-radius: 12px; background: color-mix(in srgb, var(--warn) 12%, transparent); }
+p.smart-note { margin: 6px 0; color: var(--text); }
+.lane-badge { display: inline-block; margin-inline-start: 6px; padding: 1px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 700; vertical-align: middle; color: #04121a; }
+.lane-badge.direct { background: var(--idle); }
+.lane-badge.aether { background: var(--accent); }
+.lane-badge.clean { background: var(--warn); }
+.lane-block { padding-top: 10px; }
+.lane-block .row-t b { display: flex; align-items: center; gap: 6px; }
+.input.bad { border-color: var(--bad); }
+.tag.lane-direct { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--idle) 60%, transparent); }
+.tag.lane-aether { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent); }
+.tag.lane-clean { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 60%, transparent); }

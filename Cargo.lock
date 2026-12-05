@@ -3448,7 +3448,7 @@ dependencies = [
 
 [[package]]
 name = "sepehr-cli"
-version = "0.5.7"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -3459,7 +3459,7 @@ dependencies = [
 
 [[package]]
 name = "sepehr-core"
-version = "0.5.7"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3477,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "sepehr-desktop"
-version = "0.5.7"
+version = "0.6.0"
 dependencies = [
  "sepehr-core",
  "serde",
@@ -3490,7 +3490,7 @@ dependencies = [
 
 [[package]]
 name = "sepehr-helper"
-version = "0.5.7"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "libc",

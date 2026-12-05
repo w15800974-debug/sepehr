@@ -1,13 +1,14 @@
 //! The local bridge: one port that speaks **both** HTTP (CONNECT / absolute-form)
 //! and SOCKS5 (first byte `0x05` selects SOCKS), in front of the chain.
 //!
-//! * smart routes: ad block + Iran bypass decided here, before Psiphon sees anything
+//! * smart routes: ad block + Iran bypass + the three lanes (Direct / Aether / Clean-IP, v0.6.0)
+//!   are decided here, before Psiphon or Windscribe see anything
 //! * optional LAN sharing with username/password (never open without a password)
 //! * counts bytes for the live status card and feeds the adaptive uplink limiter
 //! * reports SOCKS5 reply codes of stage 2 to [`psiphon::Health`]
 //! * SOCKS5 UDP ASSOCIATE is served by [`tunshim`] when TUN mode asks for it
 use crate::psiphon::Health;
-use crate::routes::{RouteIndex, Verdict};
+use crate::routes::{Lane, RouteIndex};
 use crate::socks::{self, SocksError, Target};
 use crate::tunshim::{self, Shim};
 use crate::uplink::Uplink;
@@ -27,12 +28,18 @@ pub struct Stats {
     pub active: AtomicU64,
     pub blocked: AtomicU64,
     pub direct: AtomicU64,
+    /// v0.6.0: connections that took the Aether lane / the Clean-IP lane (egress).
+    pub via_aether: AtomicU64,
+    pub via_clean: AtomicU64,
 }
 
 pub struct BridgeConfig {
     pub listen: SocketAddr,
     /// Where proxied traffic goes (stage 2 in chain mode, stage 1 otherwise).
     pub egress: Arc<RwLock<SocketAddr>>,
+    /// v0.6.0: Aether's own SOCKS5, the fast lane, **only when a second engine runs** (Aether +
+    /// Psiphon / Windscribe). `None` = one engine: the Aether verdicts use `egress` as well.
+    pub aether: Arc<RwLock<Option<SocketAddr>>>,
     pub routes: Arc<RouteIndex>,
     /// Required (user, password) — mandatory when `listen` is not loopback.
     pub auth: Option<(String, String)>,
@@ -45,11 +52,16 @@ pub struct BridgeConfig {
 pub struct BridgeHandle {
     pub addr: SocketAddr,
     stop: tokio::sync::watch::Sender<bool>,
+    stats: Arc<Stats>,
 }
 
 impl BridgeHandle {
     pub fn stop(&self) {
         let _ = self.stop.send(true);
+    }
+    /// The counters this bridge feeds (shared with its [`BridgeConfig`]).
+    pub fn stats(&self) -> &Arc<Stats> {
+        &self.stats
     }
 }
 
@@ -88,6 +100,7 @@ async fn start_with(cfg: BridgeConfig, direct: bool) -> anyhow::Result<BridgeHan
     let listener = TcpListener::bind(cfg.listen).await?;
     let addr = listener.local_addr()?;
     let (tx, mut rx) = tokio::sync::watch::channel(false);
+    let stats = cfg.stats.clone();
     let ctx = Arc::new(Ctx { cfg, direct });
     tokio::spawn(async move {
         loop {
@@ -102,7 +115,11 @@ async fn start_with(cfg: BridgeConfig, direct: bool) -> anyhow::Result<BridgeHan
             }
         }
     });
-    Ok(BridgeHandle { addr, stop: tx })
+    Ok(BridgeHandle {
+        addr,
+        stop: tx,
+        stats,
+    })
 }
 
 fn is_private(ip: IpAddr) -> bool {
@@ -134,31 +151,39 @@ async fn handle(ctx: Arc<Ctx>, s: TcpStream, peer: SocketAddr) {
     ctx.cfg.stats.active.fetch_sub(1, Ordering::Relaxed);
 }
 
+/// SOCKS5 reply codes after which the Aether lane may retry on the clean egress: Aether itself failed
+/// (general failure / not allowed by the ruleset / timeout), not the destination.
+fn lane_failure_is_ours(rep: u8) -> bool {
+    matches!(rep, 0x01 | 0x02 | 0x06)
+}
+
 /// Decide and connect. Err(rep) is a SOCKS5 reply code.
 async fn open(ctx: &Ctx, target: &Target, from_lan: bool) -> Result<TcpStream, u8> {
     let routes = &ctx.cfg.routes;
-    let mut verdict = match target {
+    let verdict = match target {
         Target::Domain(d, _) => routes.judge_host(d),
         Target::Ip(a) => routes.judge_ip(a.ip()),
     };
+    let aether = *ctx.cfg.aether.read().unwrap_or_else(|e| e.into_inner());
+    let mut lane = routes.lane_for(verdict, aether.is_some());
     // Private destinations connect directly, but never on behalf of LAN guests (SSRF).
     if let Target::Ip(a) = target {
         if is_private(a.ip()) {
             if from_lan {
                 return Err(0x02);
             }
-            verdict = Verdict::Direct;
+            lane = Lane::Direct;
         }
     }
-    if ctx.direct && verdict == Verdict::Proxy {
-        verdict = Verdict::Direct;
+    if ctx.direct && matches!(lane, Lane::Clean | Lane::Aether) {
+        lane = Lane::Direct;
     }
-    match verdict {
-        Verdict::Block => {
+    match lane {
+        Lane::Block => {
             ctx.cfg.stats.blocked.fetch_add(1, Ordering::Relaxed);
             Err(0x02)
         }
-        Verdict::Direct => {
+        Lane::Direct => {
             ctx.cfg.stats.direct.fetch_add(1, Ordering::Relaxed);
             let addr = match target {
                 Target::Ip(a) => *a,
@@ -179,25 +204,54 @@ async fn open(ctx: &Ctx, target: &Target, from_lan: bool) -> Result<TcpStream, u
                 Err(_) => Err(0x06),
             }
         }
-        Verdict::Proxy => {
-            let egress = *ctx.cfg.egress.read().unwrap_or_else(|e| e.into_inner());
-            match socks::connect_via(egress, target, Duration::from_secs(25)).await {
+        Lane::Aether => {
+            // `lane_for` only returns Aether when the address exists
+            let Some(a) = aether else {
+                return open_clean(ctx, target).await;
+            };
+            match socks::connect_via(a, target, Duration::from_secs(15)).await {
                 Ok(s) => {
-                    if let Some(h) = &ctx.cfg.health {
-                        h.on_ok();
-                    }
+                    ctx.cfg.stats.via_aether.fetch_add(1, Ordering::Relaxed);
                     Ok(s)
                 }
-                Err(SocksError::Rep(r)) => {
-                    if let Some(h) = &ctx.cfg.health {
-                        h.on_reply(r);
+                Err(e) => {
+                    let rep = match e {
+                        SocksError::Rep(r) => r,
+                        SocksError::Timeout => 0x06,
+                        _ => 0x01,
+                    };
+                    // a lane that cannot be reached never costs the user the connection
+                    if lane_failure_is_ours(rep) {
+                        open_clean(ctx, target).await
+                    } else {
+                        Err(rep)
                     }
-                    Err(r)
                 }
-                Err(SocksError::Timeout) => Err(0x06),
-                Err(_) => Err(0x01),
             }
         }
+        Lane::Clean => open_clean(ctx, target).await,
+    }
+}
+
+/// The clean/default lane: through the bridge's egress (stage 2, or the only engine).
+async fn open_clean(ctx: &Ctx, target: &Target) -> Result<TcpStream, u8> {
+    let egress = *ctx.cfg.egress.read().unwrap_or_else(|e| e.into_inner());
+    match socks::connect_via(egress, target, Duration::from_secs(25)).await {
+        Ok(s) => {
+            ctx.cfg.stats.via_clean.fetch_add(1, Ordering::Relaxed);
+            if let Some(h) = &ctx.cfg.health {
+                h.on_ok();
+            }
+            Ok(s)
+        }
+        Err(SocksError::Rep(r)) => {
+            if let Some(h) = &ctx.cfg.health {
+                h.on_reply(r);
+            }
+            Err(r)
+        }
+        Err(SocksError::Timeout) => Err(0x06),
+        Err(_) => Err(0x01),
     }
 }
 
@@ -524,6 +578,7 @@ mod tests {
         start(BridgeConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             egress: Arc::new(RwLock::new(egress)),
+            aether: Default::default(),
             routes: Arc::new(RouteIndex::load(false, false)),
             auth,
             shim: None,
@@ -590,6 +645,7 @@ mod tests {
         let b = start(BridgeConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             egress: Arc::new(RwLock::new(eg)),
+            aether: Default::default(),
             routes: Arc::new(routes),
             auth: None,
             shim: None,
@@ -633,6 +689,7 @@ mod tests {
         let cfg = |listen: &str, auth: Option<(String, String)>| BridgeConfig {
             listen: listen.parse().unwrap(),
             egress: Arc::new(RwLock::new(dead)),
+            aether: Default::default(),
             routes: routes.clone(),
             auth,
             shim: None,
@@ -684,6 +741,7 @@ mod tests {
         let r = start(BridgeConfig {
             listen: "0.0.0.0:0".parse().unwrap(),
             egress: Arc::new(RwLock::new(eg)),
+            aether: Default::default(),
             routes: Arc::new(RouteIndex::default()),
             auth: None,
             shim: None,
@@ -726,5 +784,198 @@ mod tests {
         );
         assert_eq!(split_host_port("a.com", 80), Some(("a.com".into(), 80)));
         assert_eq!(split_host_port("[::1]:99", 80), Some(("::1".into(), 99)));
+    }
+
+    // ------------------------------------------------ v0.6.0: three lanes --
+
+    /// A fake engine that says which one it is: after a successful CONNECT it first sends `tag`,
+    /// then echoes.
+    async fn tagged_engine(tag: u8) -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut g = [0u8; 3];
+                    if s.read_exact(&mut g).await.is_err() {
+                        return;
+                    }
+                    s.write_all(&[5, 0]).await.ok();
+                    let mut h = [0u8; 3];
+                    s.read_exact(&mut h).await.ok();
+                    let _ = socks::read_target(&mut s).await;
+                    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok();
+                    s.write_all(&[tag]).await.ok();
+                    let mut b = [0u8; 64];
+                    while let Ok(n) = s.read(&mut b).await {
+                        if n == 0 || s.write_all(&b[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    async fn lane_bridge(
+        settings: crate::config::Settings,
+        aether: Option<SocketAddr>,
+        egress: SocketAddr,
+    ) -> BridgeHandle {
+        start(BridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            egress: Arc::new(RwLock::new(egress)),
+            aether: Arc::new(RwLock::new(aether)),
+            routes: Arc::new(RouteIndex::from_settings(&settings.sanitize())),
+            auth: None,
+            shim: None,
+            uplink: Uplink::new(),
+            stats: Arc::new(Stats::default()),
+            health: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Which engine answered a CONNECT to `host`: the tag byte it sends first.
+    async fn lane_of(b: &BridgeHandle, host: &str) -> Result<u8, u8> {
+        match socks::connect_via(
+            b.addr,
+            &Target::Domain(host.into(), 443),
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(mut s) => {
+                let mut t = [0u8; 1];
+                s.read_exact(&mut t).await.unwrap();
+                Ok(t[0])
+            }
+            Err(SocksError::Rep(r)) => Err(r),
+            Err(_) => Err(0xff),
+        }
+    }
+
+    #[tokio::test]
+    async fn two_engines_send_each_destination_through_exactly_one_lane() {
+        let aether = tagged_engine(b'A').await;
+        let clean = tagged_engine(b'C').await;
+        let settings = crate::config::Settings {
+            mode: crate::config::Mode::AetherWindscribe,
+            ai_mode: true,
+            route_aether_defaults: true,
+            route_aether_domains: vec!["fast.example.net".into()],
+            route_clean_domains: vec!["bank.example.net".into()],
+            ..Default::default()
+        };
+        let b = lane_bridge(settings, Some(aether), clean).await;
+        // AI services and the user's clean-IP domains: the clean engine
+        assert_eq!(lane_of(&b, "chatgpt.com").await, Ok(b'C'));
+        assert_eq!(lane_of(&b, "api.anthropic.com").await, Ok(b'C'));
+        assert_eq!(lane_of(&b, "bank.example.net").await, Ok(b'C'));
+        // YouTube / Telegram, the user's Aether domain and everything else: Aether (quota safe)
+        assert_eq!(lane_of(&b, "www.youtube.com").await, Ok(b'A'));
+        assert_eq!(lane_of(&b, "fast.example.net").await, Ok(b'A'));
+        assert_eq!(lane_of(&b, "news.example.org").await, Ok(b'A'));
+        // the connection gate always measures the clean egress
+        assert_eq!(lane_of(&b, "www.cloudflare.com").await, Ok(b'C'));
+        let st = &b.stats();
+        assert_eq!(st.via_clean.load(Ordering::Relaxed), 4);
+        assert_eq!(st.via_aether.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn two_engines_without_smart_options_behave_like_v05x() {
+        let aether = tagged_engine(b'A').await;
+        let clean = tagged_engine(b'C').await;
+        let settings = crate::config::Settings {
+            mode: crate::config::Mode::AetherWindscribe,
+            ..Default::default()
+        };
+        let b = lane_bridge(settings, Some(aether), clean).await;
+        for h in ["chatgpt.com", "youtube.com", "news.example.org"] {
+            assert_eq!(lane_of(&b, h).await, Ok(b'C'), "{h}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_engine_folds_every_lane_into_the_one_egress_without_errors() {
+        let only = tagged_engine(b'C').await;
+        let settings = crate::config::Settings {
+            ai_mode: true,
+            route_aether_defaults: true,
+            route_aether_domains: vec!["fast.example.net".into()],
+            route_clean_domains: vec!["bank.example.net".into()],
+            ..Default::default()
+        };
+        let b = lane_bridge(settings, None, only).await;
+        for h in [
+            "chatgpt.com",
+            "youtube.com",
+            "fast.example.net",
+            "bank.example.net",
+            "news.example.org",
+        ] {
+            assert_eq!(lane_of(&b, h).await, Ok(b'C'), "{h}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_aether_lane_falls_back_to_the_clean_engine() {
+        let clean = tagged_engine(b'C').await;
+        let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let settings = crate::config::Settings {
+            mode: crate::config::Mode::Chain,
+            route_aether_defaults: true,
+            ..Default::default()
+        };
+        let b = lane_bridge(settings, Some(dead), clean).await;
+        assert_eq!(lane_of(&b, "www.youtube.com").await, Ok(b'C'));
+    }
+
+    #[tokio::test]
+    async fn the_direct_lane_and_blocking_still_work_next_to_the_other_lanes() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = echo.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut b = [0u8; 16];
+                    while let Ok(n) = s.read(&mut b).await {
+                        if n == 0 || s.write_all(&b[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let aether = tagged_engine(b'A').await;
+        let clean = tagged_engine(b'C').await;
+        let settings = crate::config::Settings {
+            mode: crate::config::Mode::AetherWindscribe,
+            ai_mode: true,
+            split_direct_domains: vec!["localhost".into()],
+            split_block_domains: vec!["blocked.example.net".into()],
+            ..Default::default()
+        };
+        let b = lane_bridge(settings, Some(aether), clean).await;
+        // direct: the echo server answers by itself, no engine tag
+        let mut s = socks::connect_via(
+            b.addr,
+            &Target::Domain("localhost".into(), echo_port),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        s.write_all(b"ping").await.unwrap();
+        let mut r = [0u8; 4];
+        s.read_exact(&mut r).await.unwrap();
+        assert_eq!(&r, b"ping");
+        assert_eq!(lane_of(&b, "blocked.example.net").await, Err(2));
+        assert_eq!(b.stats().direct.load(Ordering::Relaxed), 1);
+        assert_eq!(b.stats().blocked.load(Ordering::Relaxed), 1);
     }
 }

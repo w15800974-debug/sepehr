@@ -1,0 +1,98 @@
+# AI services for "AI Mode" (v0.6.0) -> the Clean-IP lane (Windscribe / Psiphon).
+#
+# These services limit or block the shared Aether exit address, so with AI Mode on they leave through
+# the clean-IP engine instead. Suffix rules: an entry covers the name and every name under it.
+# Only names that are specific to an AI product are listed (never google.com, github.com or
+# microsoft.com as a whole): the rest of that traffic stays on the fast Aether lane.
+# A user's own custom rules always win over this list; user data can override it with
+# ~/.local/share/sepehr/routing/ai_domains.txt.
+
+# --- OpenAI / ChatGPT / Sora (web, API, login, assets, feature flags)
+openai.com
+chatgpt.com
+chat.com
+ai.com
+oaistatic.com
+oaiusercontent.com
+sora.com
+openaiapi-site.azureedge.net
+featuregates.org
+statsig.com
+statsigapi.net
+chatgpt.livekit.cloud
+
+# --- Anthropic / Claude (web, API, console, artifacts, login)
+anthropic.com
+claude.ai
+claude.com
+claudeusercontent.com
+clau.de
+
+# --- Google Gemini / AI Studio / NotebookLM / Vertex (names specific to AI products)
+gemini.google.com
+gemini.google
+bard.google.com
+aistudio.google.com
+ai.google.dev
+ai.google
+makersuite.google.com
+notebooklm.google.com
+notebooklm.google
+labs.google
+jules.google.com
+stitch.withgoogle.com
+deepmind.google
+deepmind.com
+generativelanguage.googleapis.com
+aiplatform.googleapis.com
+firebasevertexai.googleapis.com
+cloudaicompanion.googleapis.com
+aisandbox-pa.googleapis.com
+proactivebackend-pa.googleapis.com
+robinfrontend-pa.googleapis.com
+alkalimakersuite-pa.clients6.google.com
+# Google sign-in used by the services above (low volume)
+accounts.google.com
+
+# --- Perplexity
+perplexity.ai
+perplexity.com
+pplx.ai
+pplx-res.cloudinary.com
+
+# --- Cursor (editor, API, auth, downloads)
+cursor.com
+cursor.sh
+cursorapi.com
+cursor-cdn.com
+anysphere.co
+
+# --- GitHub Copilot / Microsoft Copilot
+githubcopilot.com
+copilot.github.com
+copilot-proxy.githubusercontent.com
+copilot-telemetry.githubusercontent.com
+copilot.microsoft.com
+
+# --- xAI / Grok
+x.ai
+grok.com
+grokipedia.com
+
+# --- Midjourney
+midjourney.com
+
+# --- Other widely used AI services that block shared addresses
+mistral.ai
+cohere.com
+cohere.ai
+poe.com
+character.ai
+groq.com
+openrouter.ai
+elevenlabs.io
+runwayml.com
+stability.ai
+suno.com
+windsurf.com
+codeium.com

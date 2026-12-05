@@ -16,7 +16,7 @@ use crate::localdns::{self, LocalResolver};
 use crate::memory::{self, Memory};
 use crate::plan::{self, Context, Dpi, Knowledge, Quality, Tactic};
 use crate::psiphon::{self, Psiphon, PsiphonSpec};
-use crate::routes::RouteIndex;
+use crate::routes::{self, RouteIndex};
 use crate::tunshim::{self, BypassMsg, Shim};
 use crate::uplink::{self, Uplink};
 use crate::wgudp::{Relay, Upstream};
@@ -110,6 +110,13 @@ pub struct Status {
     pub ws_location: String,
     /// Windscribe protocol in use: `"wireguard"` or `"ikev2"`; empty when not used (v0.5.0).
     pub ws_proto: String,
+    /// v0.6.0 smart lanes: `""` (not asked), `"three"` (Direct / Aether / Clean-IP all live with two
+    /// engines) or `"single"` (AI Mode / Clean-IP rules asked, one engine: the UI shows a hint).
+    pub smart: String,
+    /// v0.6.0 lane counters: connections that went direct / through Aether / through the clean egress.
+    pub lane_direct: u64,
+    pub lane_aether: u64,
+    pub lane_clean: u64,
 }
 
 pub struct Session {
@@ -198,6 +205,17 @@ struct Live {
     /// The hev-socks5-tunnel parameters of the TUN (kept to restore it after a live
     /// switch back from Kernel WireGuard).
     tun_params: Option<ipc::UpParams>,
+    /// v0.6.0: the Aether lane of the bridges (Aether's SOCKS5 while two engines run, else `None`).
+    aether_lane: Arc<RwLock<Option<SocketAddr>>>,
+}
+
+/// Point the bridges' Aether lane at Aether when two engines run, and at nothing otherwise; follows
+/// every live switch (v0.6.0). Returns the smart state to publish.
+fn sync_aether_lane(live: &Live, settings: &Settings) -> &'static str {
+    let mode = live_mode(live);
+    let addr = routes::aether_lane_for(mode, live.stage1);
+    *live.aether_lane.write().unwrap_or_else(|e| e.into_inner()) = addr;
+    routes::smart_state(settings, mode).id()
 }
 
 fn live_mode(live: &Live) -> Mode {
@@ -670,7 +688,7 @@ async fn hot_add_windscribe(
     let stage1 = live.stage1;
     let bridge_addr = live.bridges[0].addr;
     let cfg = wsmode::fetch_config(settings, Some(stage1)).await?;
-    if live.tun && wsmode::kernel_possible() {
+    if live.tun && wsmode::kernel_possible() && wsmode::kernel_allowed(settings, true) {
         let relay = Relay::start(Upstream::Socks5(stage1), cfg.endpoint_ip, cfg.port).await?;
         let started = {
             let h = live
@@ -878,6 +896,10 @@ async fn handle_command(
                 _ => hot_remove_windscribe(settings, live, tx).await,
             };
             publish(tx, |s| s.switching.clear());
+            if r.is_ok() {
+                let smart = sync_aether_lane(live, settings);
+                publish(tx, |s| s.smart = smart.into());
+            }
             if let Err(f) = r {
                 if f.restart {
                     settings.mode = Mode::Aether;
@@ -1036,6 +1058,9 @@ async fn monitor(
                         s.quic_rejected = sh.stats.quic_rejected.load(Ordering::Relaxed);
                         s.udp_dropped = sh.stats.udp_dropped.load(Ordering::Relaxed);
                     }
+                    s.lane_direct = live.stats.direct.load(Ordering::Relaxed);
+                    s.lane_aether = live.stats.via_aether.load(Ordering::Relaxed);
+                    s.lane_clean = live.stats.via_clean.load(Ordering::Relaxed);
                     s.stage1 = true;
                 });
             }
@@ -1205,10 +1230,15 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
         }
         _ => None,
     };
+    let aether_lane = Arc::new(RwLock::new(routes::aether_lane_for(mode, stage1)));
+    publish(tx, |s| {
+        s.smart = routes::smart_state(settings, mode).id().into();
+    });
     let plan = Plan {
         kernel,
         use_aether,
         local_dns,
+        aether_lane: aether_lane.clone(),
         // Windscribe alone has no marked process: the userspace engine's UDP socket to the
         // node must never be routed into the TUN
         keep_direct: match (&ws, use_aether) {
@@ -1246,6 +1276,7 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
                 stage1,
                 ws,
                 tun_params,
+                aether_lane,
             })
         }
         Err(e) => {
@@ -1264,6 +1295,8 @@ struct Plan {
     /// Windscribe alone on a kernel tunnel: the DNS-only resolver must run, and this is the
     /// resolver inside the tunnel it forwards to (v0.5.7).
     local_dns: Option<Ipv4Addr>,
+    /// v0.6.0: shared Aether lane of every bridge (see [`sync_aether_lane`]).
+    aether_lane: Arc<RwLock<Option<SocketAddr>>>,
 }
 
 type Built = (
@@ -1293,12 +1326,8 @@ async fn finish_establish(
     let egress = Arc::new(RwLock::new(egress_addr));
     let stats = Arc::new(Stats::default());
     let uplink_h = Uplink::new();
-    let mut route_index = RouteIndex::load(settings.bypass_iran, settings.block_ads);
-    route_index.user_direct =
-        crate::routes::DomainSet::parse(&settings.split_direct_domains.join("\n"));
-    route_index.user_block =
-        crate::routes::DomainSet::parse(&settings.split_block_domains.join("\n"));
-    let routes = Arc::new(route_index);
+    // v0.6.0: the built-in lists plus every switch and rule of the settings, the three lanes included
+    let routes = Arc::new(RouteIndex::from_settings(settings));
     // always Some: the same Health is used if Psiphon is added live later
     let health_opt = Some(health);
 
@@ -1308,6 +1337,7 @@ async fn finish_establish(
             bridge::start(BridgeConfig {
                 listen: ([127, 0, 0, 1], settings.bridge_port).into(),
                 egress: egress.clone(),
+                aether: plan.aether_lane.clone(),
                 routes: routes.clone(),
                 auth: None,
                 shim: None,
@@ -1330,6 +1360,7 @@ async fn finish_establish(
         let cfg = BridgeConfig {
             listen: ([0, 0, 0, 0], port).into(),
             egress: egress.clone(),
+            aether: plan.aether_lane.clone(),
             routes: routes.clone(),
             auth: Some(("sepehr".into(), settings.lan_password.clone())),
             shim: None,
@@ -1369,10 +1400,12 @@ async fn finish_establish(
             bypass_tx,
             resolvers,
         );
+        s.set_aether_lane(plan.aether_lane.clone());
         bridges.push(
             bridge::start(BridgeConfig {
                 listen: ([127, 0, 0, 1], SHIM_PORT).into(),
                 egress: egress.clone(),
+                aether: plan.aether_lane.clone(),
                 routes: routes.clone(),
                 auth: None,
                 shim: Some(s.clone()),

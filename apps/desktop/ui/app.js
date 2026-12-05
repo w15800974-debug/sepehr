@@ -98,7 +98,9 @@
     [/^network changed$/, "شبکه تغییر کرد؛ اتصال مجدد…"],
     [/^woke from sleep$/, "سیستم از خواب بیدار شد؛ اتصال مجدد…"],
     [/^stage 2: Windscribe/, "مرحله ۲: ویندسکرایب (WireGuard از مسیر اتر)…"],
-    [/^connecting to Windscribe/, "در حال اتصال به ویندسکرایب (WireGuard)…"],
+    // v0.6.0: the core names the protocol it really connects with (WireGuard / IKEv2 / Auto); never claim WireGuard for the others
+    [/^connecting to Windscribe \((WireGuard|IKEv2|Auto)\)/i, (m) => "در حال اتصال به ویندسکرایب (" + wsProtoFa(m[1]) + ")…"],
+    [/^connecting to Windscribe/, "در حال اتصال به ویندسکرایب…"],
     [/Windscribe did not answer on any WireGuard port/, "ویندسکرایب روی هیچ‌کدام از پورت‌های WireGuard (443، 80، 53، 123، 1194، 65142) پاسخ نداد؛ فیلترینگ یا قطعی شبکه."],
     [/Windscribe did not pass the connection gate/, "ویندسکرایب آزمایش اتصال را پاس نکرد."],
     [/Windscribe stopped answering/, "ویندسکرایب پاسخ نمی‌دهد (هندشیک WireGuard کهنه شد)؛ اتصال مجدد…"],
@@ -152,7 +154,13 @@
     [/Windscribe: API error (\d+)/i, (m) => "ویندسکرایب: خطای سرور (کد " + m[1] + ")؛ کمی بعد دوباره امتحان کنید."],
   ];
   // English: the same errors, without the transport details
+  // the protocol named in the connect line: WireGuard and IKEv2 as they are, Auto = chosen by the network probe
+  function wsProtoFa(name) {
+    const n = String(name || "").toLowerCase();
+    return n === "ikev2" ? "IKEv2" : n === "wireguard" ? "WireGuard" : "حالت خودکار";
+  }
   const MSG_EN = [
+    [/^connecting to Windscribe \(Auto\)/i, "connecting to Windscribe (protocol: auto)…"],
     [/SHA-256 mismatch/i, "SHA-256 check failed: the file does not match the official SHA256SUMS.txt. It was deleted and nothing was installed."],
     [/update rejected/i, "The helper refused this package for security reasons (path, name, version or hash). Nothing was installed."],
     [/download stalled/i, "The download stalled (no data for 30 s). Check your internet connection and try again."],
@@ -239,7 +247,6 @@
 
   // ---------------------------------------------------------------- settings --
   const MAIN = [
-    { k: "bypass_iran", i: "o_iran" },
     { k: "block_ads", i: "o_ads" },
     { k: "kill_switch", i: "o_ks" },
     { k: "anti_webrtc", i: "o_webrtc" },
@@ -384,6 +391,119 @@
     if (list.length && !list.every(validIp) || list.some((x) => x.includes("/"))) return toast(t("dns_bad"), true);
     S.dns_servers = list.slice(0, 4);
     persist();
+  }
+
+  // ------------------------------------------- v0.6.0: AI Mode + three lanes --
+  // Direct / Aether / Clean-IP: every destination takes exactly one lane. The Direct list is the same
+  // `split_direct_domains` as the split-tunnelling card; the other two are new (serde defaults, so
+  // an old settings file simply has them empty).
+  const LANES = [
+    { id: "direct", key: "split_direct_domains" },
+    { id: "aether", key: "route_aether_domains" },
+    { id: "clean", key: "route_clean_domains" },
+  ];
+  const MAX_LANE = 1000;
+  const twoEngines = (m) => m === "chain" || m === "aether_windscribe";
+  const laneList = (key) => (Array.isArray(S[key]) ? S[key] : (S[key] = []));
+  const laneBadge = (id) => el("span", { class: "lane-badge " + id, text: t("lane_" + id) });
+  const laneTags = {};
+
+  // a clean, bare host name from whatever the user pasted ("https://Example.com/path" -> "example.com")
+  function normDomain(v) {
+    return String(v || "").trim().toLowerCase()
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//, "")
+      .split(/[\/?#]/)[0]
+      .replace(/^[^@]*@/, "")
+      .replace(/:\d+$/, "")
+      .replace(/^\*\./, "")
+      .replace(/^\.+|\.+$/g, "");
+  }
+  function validLaneDomain(d) {
+    return d.length > 0 && d.length <= 253 && d.includes(".") && DOMAIN.test(d) && !validIp(d);
+  }
+  // true when only one engine runs but AI Mode / a Clean-IP rule was asked for (a hint, never an error)
+  function smartSingle() {
+    if (!S) return false;
+    if (last && last.attached && last.smart) return last.smart === "single";
+    return !!(S.ai_mode || laneList("route_clean_domains").length) && !twoEngines(S.mode);
+  }
+  function setAi(on) {
+    S.ai_mode = !!on;
+    persist();
+  }
+  function smartRow(d) {
+    const input = el("input", { type: "checkbox", "data-k": d.k });
+    if (d.ai) input.setAttribute("data-ai", "1");
+    input.checked = !!S[d.k];
+    input.addEventListener("change", () => {
+      if (d.ai) setAi(input.checked);
+      else { S[d.k] = input.checked; persist(); }
+    });
+    return el("div", { class: "row" },
+      el("div", { class: "row-t" }, el("b", {}, t(d.i), laneBadge(d.lane)), el("small", { text: t(d.i + "_d") })),
+      el("label", { class: "switch" }, input, el("span", { class: "track" }), el("span", { class: "knob" })));
+  }
+  function addLane(L, input) {
+    const d = normDomain(input.value);
+    if (!d) return;
+    if (!validLaneDomain(d)) { input.classList.add("bad"); return toast(t("lane_bad"), true); }
+    // a domain lives in exactly one lane: adding it here takes it out of the others
+    LANES.forEach((o) => { if (o.id !== L.id) S[o.key] = laneList(o.key).filter((x) => x !== d); });
+    const list = laneList(L.key);
+    if (!list.includes(d)) {
+      if (list.length >= MAX_LANE) return toast(t("lane_full"), true);
+      list.push(d);
+    }
+    input.value = "";
+    input.classList.remove("bad");
+    persist();
+    renderLanes();
+    renderSplit();
+  }
+  function buildLanes() {
+    $("lanes-box").replaceChildren(...LANES.map((L) => {
+      const input = el("input", { class: "input", dir: "ltr", placeholder: t("lane_ph"), spellcheck: "false", autocapitalize: "off", autocomplete: "off" });
+      input.addEventListener("keydown", (e) => { if (e.key === "Enter") addLane(L, input); });
+      input.addEventListener("input", () => input.classList.remove("bad"));
+      laneTags[L.id] = el("div", { class: "tags" });
+      return el("div", { class: "row col lane-block" },
+        el("div", { class: "row-t" }, el("b", {}, t("lane_" + L.id), laneBadge(L.id)), el("small", { text: t("lane_" + L.id + "_d") })),
+        el("div", { class: "add-row" }, input, el("button", { class: "btn small", onclick: () => addLane(L, input) }, t("split_add"))),
+        laneTags[L.id]);
+    }));
+  }
+  function renderLanes() {
+    if (!S) return;
+    LANES.forEach((L) => {
+      const box = laneTags[L.id];
+      if (!box) return;
+      box.replaceChildren(...laneList(L.key).map((v) => el("span", { class: "tag lane-" + L.id },
+        el("span", { text: v }),
+        el("button", { title: "×", onclick: () => { S[L.key] = laneList(L.key).filter((x) => x !== v); persist(); renderLanes(); renderSplit(); } }, "×"))));
+    });
+  }
+  function buildSmart() {
+    $("smart-toggles").replaceChildren(
+      smartRow({ k: "ai_mode", i: "cat_ai", lane: "clean", ai: true }),
+      smartRow({ k: "bypass_iran", i: "cat_iran", lane: "direct" }),
+      smartRow({ k: "route_aether_defaults", i: "cat_daily", lane: "aether" }));
+    buildLanes();
+  }
+  // the home toggle, the settings toggle and both hints always show the same state
+  function renderSmart() {
+    if (!S) return;
+    document.querySelectorAll("input[data-ai]").forEach((i) => { i.checked = !!S.ai_mode; });
+    const single = smartSingle();
+    $("ai-note").hidden = !single;
+    $("smart-note").hidden = !single;
+    if (single) { $("ai-note-t").textContent = t("smart_single"); $("smart-note").textContent = t("smart_single"); }
+    const state = $("ai-state");
+    state.hidden = !(S.ai_mode && !single);
+    if (!state.hidden) state.textContent = t("ai_state_on");
+    const ls = $("lane-stats");
+    const show = !!(last && last.phase === "connected" && last.smart === "three");
+    ls.hidden = !show;
+    if (show) ls.textContent = t("lane_stats").replace("{d}", last.lane_direct || 0).replace("{a}", last.lane_aether || 0).replace("{c}", last.lane_clean || 0);
   }
 
   // --------------------------------------------------------------- updater --
@@ -548,11 +668,14 @@
     setSeg("seg-theme", S.theme || "dark");
     setSeg("seg-lang", lang);
     renderToggles();
+    buildSmart();
     $("in-port").value = S.bridge_port;
     $("in-lanpw").value = S.lan_password || "";
     $("in-ech").value = S.ech && S.ech !== "auto" ? S.ech : "";
     syncVisibility();
     renderSplit();
+    renderLanes();
+    renderSmart();
     renderDns();
     renderChip();
     $("routing-hint").textContent = S.routing === "tun" ? t("hint_tun") : t("hint_proxy");
@@ -572,7 +695,7 @@
     title.textContent = t(title.dataset.i18n);
     $("region-hint").textContent = w ? t("ws_loc_hint") : S.mode === "chain" ? t("region_hint_chain") : t("region_hint_aether");
   }
-  const SNAP_KEYS = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "lan_share", "race", "fragment", "ech", "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "windscribe_location", "windscribe_port", "windscribe_dns", "windscribe_protocol", "dns_servers"];
+  const SNAP_KEYS = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "lan_share", "race", "fragment", "ech", "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "windscribe_location", "windscribe_port", "windscribe_dns", "windscribe_protocol", "dns_servers", "ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains"];
   function snapshot() {
     return JSON.stringify(SNAP_KEYS.map((k) => S[k]));
   }
@@ -594,6 +717,8 @@
         S = saved;
         refreshLan();
         renderSplit();
+        renderLanes();
+        renderSmart();
         renderChip();
         syncRegionTexts();
         updateBanner();
@@ -601,6 +726,7 @@
     }, 250);
     updateBanner();
     $("routing-hint").textContent = S.routing === "tun" ? t("hint_tun") : t("hint_proxy");
+    renderSmart();
   }
 
   function updateBanner() {
@@ -1082,6 +1208,7 @@
   }
 
   function renderStatus(st) {
+    renderSmart();
     const phase = st ? st.phase : "idle";
     $("ring").dataset.phase = phase;
     $("pill").dataset.phase = phase;
@@ -1140,7 +1267,7 @@
     cc.title = code;
     setT("s-ping", connected && st.ping_ms ? st.ping_ms.toFixed(0) + " ms / " + st.jitter_ms.toFixed(0) + " ms" : dash);
     setT("s-up-t", connected ? fmtTime(st.uptime_s) : dash);
-    setT("s-tactic", connected && st.tactic ? st.tactic : connected && st.ws_engine ? (st.ws_proto === "ikev2" ? "IKEv2" : "WireGuard") : dash);
+    setT("s-tactic", connected && st.tactic ? st.tactic : connected && st.ws_engine ? (st.ws_proto === "ikev2" ? "IKEv2" : st.ws_proto === "wireguard" ? "WireGuard" : dash) : dash);
     setT("s-down", connected ? fmtRate(st.down_bps) : dash);
     setT("s-upl", connected ? fmtRate(st.up_bps) : dash);
     setT("s-rx", connected ? "Σ " + fmtBytes(st.rx_total) : "");
@@ -1298,6 +1425,10 @@
       on ? doDisconnect() : doConnect();
     });
     $("banner-btn").addEventListener("click", doConnect);
+    $("ai-home").addEventListener("change", () => setAi($("ai-home").checked));
+    // the hint's shortcuts do exactly what a click on the mode switch does (live switch when connected)
+    $("ai-go-ws").addEventListener("click", () => document.querySelector('#seg-mode button[data-v="aether_windscribe"]').click());
+    $("ai-go-psi").addEventListener("click", () => document.querySelector('#seg-mode button[data-v="chain"]').click());
     document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
     $("chip-region").addEventListener("click", () => showTab("regions"));
     $("btn-rotate").addEventListener("click", async () => {
@@ -1406,7 +1537,7 @@
     wire();
     const boot = await invoke("bootstrap");
     S = boot.settings;
-    ["favorites", "windscribe_favorites", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "dns_servers"].forEach((k) => { if (!Array.isArray(S[k])) S[k] = []; });
+    ["favorites", "windscribe_favorites", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "dns_servers", "route_aether_domains", "route_clean_domains"].forEach((k) => { if (!Array.isArray(S[k])) S[k] = []; });
     regions = boot.regions;
     wsSet(boot.windscribe);
     wsStatusAt = Date.now();
@@ -1444,11 +1575,16 @@
         S = b.settings;
         if (!Array.isArray(S.favorites)) S.favorites = [];
         if (!Array.isArray(S.windscribe_favorites)) S.windscribe_favorites = [];
+        ["split_bypass_cidrs", "split_direct_domains", "split_block_domains", "route_aether_domains", "route_clean_domains"].forEach((k) => { if (!Array.isArray(S[k])) S[k] = []; });
         if (b.windscribe) wsSet(b.windscribe);
         writeAll();
         await poll();
       });
     }
+  }
+  // test hook of `node check.js` (the flag is never set inside the app)
+  if (window.__SEPEHR_TEST__) {
+    window.__SEPEHR_TEST__.api = { msgFa, normDomain, validLaneDomain, setLang: (l) => { lang = l; } };
   }
   document.addEventListener("DOMContentLoaded", () => init().catch((e) => toast(String(e), true)));
 })();

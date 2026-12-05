@@ -79,6 +79,22 @@
           </div>
         </div>
 
+        <div class="card glass ai-card" id="ai-card">
+          <div class="row nb">
+            <div class="row-t"><b data-i18n="ai_title">حالت هوش مصنوعی</b><small data-i18n="ai_desc">...</small></div>
+            <label class="switch"><input type="checkbox" id="ai-home" data-ai="1" /><span class="track"></span><span class="knob"></span></label>
+          </div>
+          <p class="hint" id="ai-state" hidden></p>
+          <div class="smart-note" id="ai-note" hidden>
+            <p class="hint" id="ai-note-t"></p>
+            <div class="sw-row">
+              <button class="btn small ghost" id="ai-go-ws" data-i18n="mode_aether_windscribe">اتر + ویندسکرایب</button>
+              <button class="btn small ghost" id="ai-go-psi" data-i18n="mode_chain">اتر + سایفون</button>
+            </div>
+          </div>
+          <p class="hint" id="lane-stats" hidden></p>
+        </div>
+
         <div id="ws-quick-slot"></div>
 
         <div class="card glass chain-card">
@@ -311,6 +327,17 @@
               <button data-v="en">English</button>
             </div>
           </div>
+        </div>
+
+        <div class="card glass" id="smart-card">
+          <h3 data-i18n="smart_title">مسیریابی هوشمند</h3>
+          <p class="hint" data-i18n="smart_hint">...</p>
+          <div id="smart-toggles"></div>
+          <p class="hint smart-note" id="smart-note" hidden></p>
+          <div class="row col nb">
+            <div class="row-t"><b data-i18n="lane_title">دامنه‌های سفارشی هر مسیر</b></div>
+          </div>
+          <div id="lanes-box"></div>
         </div>
 
         <div class="card glass">

@@ -1,0 +1,81 @@
+# Everyday heavy traffic for the "YouTube / Telegram / daily traffic" category (v0.6.0) -> the Aether lane.
+#
+# Fast and unmetered: with two engines (Aether + Windscribe or Aether + Psiphon) this traffic leaves
+# straight through Aether and never touches the monthly quota of the clean-IP engine.
+# Suffix rules. The user's own rules and AI Mode are checked before this list, and Iranian names
+# (direct) are checked before it too. Override with ~/.local/share/sepehr/routing/daily_domains.txt.
+
+# --- YouTube and Google video delivery
+youtube.com
+youtu.be
+youtube-nocookie.com
+youtubekids.com
+youtubei.googleapis.com
+ytimg.com
+ggpht.com
+googlevideo.com
+withyoutube.com
+
+# --- Telegram
+telegram.org
+telegram.me
+telegram.dog
+t.me
+telegra.ph
+graph.org
+telesco.pe
+tdesktop.com
+telegram-cdn.org
+cdn-telegram.org
+tg.dev
+
+# --- Messengers
+whatsapp.com
+whatsapp.net
+signal.org
+discord.com
+discord.gg
+discordapp.com
+discordapp.net
+discordcdn.com
+
+# --- Social media and their CDNs
+instagram.com
+cdninstagram.com
+facebook.com
+fbcdn.net
+fb.com
+twitter.com
+x.com
+twimg.com
+t.co
+reddit.com
+redd.it
+redditmedia.com
+redditstatic.com
+tiktok.com
+tiktokcdn.com
+pinterest.com
+pinimg.com
+linkedin.com
+licdn.com
+medium.com
+
+# --- Streaming
+twitch.tv
+ttvnw.net
+jtvnw.net
+netflix.com
+nflxvideo.net
+nflximg.net
+nflxext.com
+spotify.com
+scdn.co
+spotifycdn.com
+soundcloud.com
+vimeo.com
+vimeocdn.com
+
+# --- Reference
+wikipedia.org
+wikimedia.org

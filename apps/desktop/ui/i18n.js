@@ -83,6 +83,19 @@ window.I18N = {
     ike_title: "پیش‌نیازهای IKEv2", ike_install: "نصب پیش‌نیازهای IKEv2", ike_installing: "در حال نصب…", ike_retry: "تلاش دوباره",
     ike_msg_missing: "ناقص است: {m}", ike_msg_installing: "در حال نصب بسته‌ها با {pm} و راه‌اندازی مجدد strongSwan…", ike_msg_ready: "آمادهٔ استفاده", ike_msg_ready_helper: "آمادهٔ استفاده · نصب بدون پرسیدن رمز", ike_msg_ready_pkexec: "آمادهٔ استفاده · نصب با تأیید رمز مدیر سیستم",
     ike_msg_manual: "مدیر بستهٔ پشتیبانی‌شده پیدا نشد؛ دستی نصب کنید:", ike_failed: "نصب پیش‌نیازهای IKEv2 ناموفق بود", wsp_ike_missing_btn: "IKEv2 به strongSwan (و افزونه‌هایش) نیاز دارد که کامل نیست؛ تا آن موقع WireGuard استفاده می‌شود. با دکمهٔ زیر یک‌کلیکی نصب کنید.",
+
+    // ---- 0.6.0 smart three-lane routing + AI Mode ----
+    ai_title: "حالت هوش مصنوعی", ai_desc: "ChatGPT، Claude، Gemini و دیگر سرویس‌های هوش مصنوعی با آی‌پی تمیز باز می‌شوند؛ یوتیوب و تلگرام از اتر رایگان و نامحدود می‌روند و سایت‌های ایرانی مستقیم.",
+    ai_state_on: "فعال: هوش مصنوعی ← آی‌پی تمیز · ترافیک روزمره ← اتر · سایت‌های ایرانی ← مستقیم",
+    smart_single: "فعلاً فقط یک موتور فعال است، برای همین همه‌چیز از همان یک موتور می‌گذرد و هیچ‌چیز قطع نمی‌شود. برای آی‌پی تمیز جدا (و حفظ حجم ویندسکرایب) «اتر + ویندسکرایب» یا «اتر + سایفون» را انتخاب کنید.",
+    smart_title: "مسیریابی هوشمند", smart_hint: "هر مقصد دقیقاً از یک مسیر می‌گذرد. اولویت: مسدود/تبلیغات ← قواعد شما ← حالت هوش مصنوعی ← ایران و دسته‌های آماده ← مسیر پیش‌فرض حالت فعلی. تغییرها با اتصال بعدی اعمال می‌شوند.",
+    cat_ai: "سرویس‌های هوش مصنوعی", cat_ai_d: "OpenAI، Claude، Gemini، Perplexity، Cursor، Copilot، Grok، Midjourney و احراز هویت/API آن‌ها ← آی‌پی تمیز",
+    cat_iran: "سایت‌های ایرانی", cat_iran_d: "مستقیم و بدون فیلترشکن باز می‌شوند",
+    cat_daily: "یوتیوب، تلگرام و ترافیک روزمره", cat_daily_d: "از اتر رایگان و نامحدود؛ حجم ویندسکرایب/سایفون مصرف نمی‌شود",
+    lane_direct: "مستقیم", lane_aether: "اتر", lane_clean: "آی‌پی تمیز",
+    lane_direct_d: "سایت‌های ایرانی و دامنه‌های دلخواه شما، بدون فیلترشکن", lane_aether_d: "سریع و نامحدود؛ مناسب ترافیک سنگین", lane_clean_d: "ویندسکرایب/سایفون؛ برای سایت‌های حساس به آی‌پی",
+    lane_title: "دامنه‌های سفارشی هر مسیر", lane_ph: "example.com", lane_bad: "یک دامنهٔ معتبر وارد کنید (مثل example.com)", lane_full: "در هر مسیر حداکثر ۱۰۰۰ دامنه ممکن است",
+    lane_stats: "اتصال‌ها: مستقیم {d} · اتر {a} · آی‌پی تمیز {c}",
   },
   en: {
     app: "Sepehr", tab_home: "Home", tab_regions: "Regions", tab_settings: "Settings", tab_diag: "Diagnostics",
@@ -167,6 +180,19 @@ window.I18N = {
     ike_title: "IKEv2 prerequisites", ike_install: "Install IKEv2 prerequisites", ike_installing: "Installing…", ike_retry: "Try again",
     ike_msg_missing: "Incomplete: {m}", ike_msg_installing: "Installing packages with {pm} and restarting strongSwan…", ike_msg_ready: "Ready to use", ike_msg_ready_helper: "Ready to use · installed without a password prompt", ike_msg_ready_pkexec: "Ready to use · installed with the administrator password",
     ike_msg_manual: "No supported package manager was found; install manually:", ike_failed: "Installing the IKEv2 prerequisites failed", wsp_ike_missing_btn: "IKEv2 needs strongSwan (and its plugins), which are incomplete; WireGuard is used until then. Install them with one click below.",
+
+    // ---- 0.6.0 smart three-lane routing + AI Mode ----
+    ai_title: "AI Mode", ai_desc: "ChatGPT, Claude, Gemini and other AI services open from a clean IP; YouTube and Telegram stay on free, unlimited Aether; Iranian sites go direct.",
+    ai_state_on: "On: AI → clean IP · everyday traffic → Aether · Iranian sites → direct",
+    smart_single: "Only one engine is running, so everything simply uses it and nothing breaks. For a separate clean IP (and to save Windscribe data) choose “Aether + Windscribe” or “Aether + Psiphon”.",
+    smart_title: "Smart routing", smart_hint: "Every destination takes exactly one lane. Priority: blocked/ads → your rules → AI Mode → Iran and the ready categories → the current mode's default. Changes apply on the next connection.",
+    cat_ai: "AI services", cat_ai_d: "OpenAI, Claude, Gemini, Perplexity, Cursor, Copilot, Grok, Midjourney and their login/API hosts → clean IP",
+    cat_iran: "Iranian sites", cat_iran_d: "Opened directly, without the tunnel",
+    cat_daily: "YouTube, Telegram and everyday traffic", cat_daily_d: "Through free, unlimited Aether; no Windscribe/Psiphon data is used",
+    lane_direct: "Direct", lane_aether: "Aether", lane_clean: "Clean IP",
+    lane_direct_d: "Iranian sites and your own domains, without the tunnel", lane_aether_d: "Fast and unlimited; for heavy traffic", lane_clean_d: "Windscribe/Psiphon; for IP-sensitive sites",
+    lane_title: "Custom domains per lane", lane_ph: "example.com", lane_bad: "Enter a valid domain (like example.com)", lane_full: "At most 1000 domains per lane",
+    lane_stats: "Connections: direct {d} · Aether {a} · Clean IP {c}",
   },
 };
 

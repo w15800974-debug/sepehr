@@ -235,3 +235,38 @@ app ──data─────────► kernel ─► sepehrwg0 / sepehrike
 * `assets/routing/iran_domains.txt` / `iran_cidr.txt` were rebuilt (see the file headers for the sources); `routes.rs` tests pin what they must contain.
 * Not covered: Aether + Windscribe on Kernel WireGuard still hands the system resolver to Windscribe (the hot switch Aether -> Aether + Windscribe
   would also need to start/stop the resolver live).
+
+
+## Three-lane routing and AI Mode (v0.6.0)
+
+```text
+                          RouteIndex::judge_host(name) / judge_ip(addr)        Verdict
+ blocked (ads, split_block) ─► Block                                           Block
+ user rules  (split_direct / route_clean / route_aether, most specific wins)   Direct | Clean | Aether
+ AI Mode     (ai_domains.txt)                                                  Clean
+ Iran bypass (iran_domains / iran_cidr)                                        Direct
+ daily       (daily_domains.txt, daily_cidr.txt; route_aether_defaults)        Aether
+ nothing matched                                                               Proxy  (= the mode's default)
+                                              │
+                    RouteIndex::lane_for(verdict, has_aether)
+                                              ▼
+   Direct ─► connect straight         Aether ─► Aether's SOCKS5 (stage 1)      Clean ─► egress (Windscribe / Psiphon)
+                                       (only with two engines, else = Clean;
+                                        retries on Clean when Aether is unreachable)
+```
+
+* Two engines = `Mode::Chain` and `Mode::AetherWindscribe` (`routes::has_aether_lane`). `BridgeConfig.aether` is the shared
+  `Arc<RwLock<Option<SocketAddr>>>` of the Aether lane: `Some(stage1)` with two engines, `None` with one. `session::sync_aether_lane`
+  re-points it after every live switch; `Plan.aether_lane` hands the same object to every bridge and to the shim.
+* `Settings::default_to_aether()` (AI Mode or Clean-IP domains on) makes unmatched traffic take the Aether lane with two engines; without
+  it the v0.5.x default (everything through the second engine) stays. The category toggles never change the default on their own.
+* **Proxy mode** sees names (SOCKS5h / CONNECT), so `judge_host` decides. **TUN mode** hands the bridge addresses, so the shim records the
+  lane of each DNS answer (`RouteIndex::learn_answer` → `LaneMap`, 30 min, 50k entries) and `judge_ip` consults it; Clean-IP is never
+  downgraded on a shared CDN address. With a smart default the shim resolves through Aether first (`Shim::dns_hops`).
+* Kernel WireGuard cannot split lanes (it sends everything to Windscribe, no bridge on the path), so `wsmode::kernel_allowed(settings,
+  via_aether)` is false whenever `smart_state` is `ThreeLane` next to Aether: the userspace engine behind the bridge and the hev TUN
+  are used instead (connect and the Aether → Aether + Windscribe hot switch). Windscribe alone / IKEv2 keep the kernel path: one engine.
+* The helper is untouched: it only ever sees the Direct lane (`bypass_cidrs`, `@dyn_bypass4`).
+* The connection gate hosts are pinned to the clean egress so the exit IP shown is the clean one.
+* Compatibility: all new settings are `serde(default)`; a v0.5.x file loads with every new feature off and behaves identically.
+

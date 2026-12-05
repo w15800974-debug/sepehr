@@ -106,6 +106,14 @@ pub struct Settings {
     pub windscribe_protocol: String,
     /// Switch to the next saved Windscribe account when the data of this one runs out (v0.5.0).
     pub windscribe_auto_switch: bool,
+    /// v0.6.0 "AI Mode": the AI services (OpenAI, Claude, Gemini, ...) go through the Clean-IP lane.
+    pub ai_mode: bool,
+    /// v0.6.0: the built-in YouTube / Telegram / daily-traffic category goes through the Aether lane.
+    pub route_aether_defaults: bool,
+    /// v0.6.0: user domains that always take the Aether lane / the Clean-IP lane (suffix match).
+    /// (The Direct lane's own list is `split_direct_domains`, unchanged since v0.5.x.)
+    pub route_aether_domains: Vec<String>,
+    pub route_clean_domains: Vec<String>,
 }
 
 impl Default for Settings {
@@ -140,11 +148,25 @@ impl Default for Settings {
             windscribe_dns: String::new(),
             windscribe_protocol: "auto".into(),
             windscribe_auto_switch: true,
+            ai_mode: false,
+            route_aether_defaults: false,
+            route_aether_domains: vec![],
+            route_clean_domains: vec![],
         }
     }
 }
 
+/// Upper bound of each custom lane list (v0.6.0): keeps the file and the index small.
+pub const MAX_ROUTE_DOMAINS: usize = 1000;
+
 impl Settings {
+    /// With two engines, does traffic that matches no rule take the Aether lane (v0.6.0)? True when
+    /// the user wants something kept clean (AI Mode or Clean-IP domains): then only that goes through
+    /// the metered clean engine. Otherwise the v0.5.x default (everything through the second engine).
+    pub fn default_to_aether(&self) -> bool {
+        self.ai_mode || !self.route_clean_domains.is_empty()
+    }
+
     /// Validate everything that ends up in a command line, JSON or firewall rule.
     pub fn sanitize(mut self) -> Self {
         self.region = regions::normalize(&self.region);
@@ -157,6 +179,10 @@ impl Settings {
         self.split_bypass_cidrs.retain(|c| valid_cidr(c));
         self.split_direct_domains = clean_domains(&self.split_direct_domains);
         self.split_block_domains = clean_domains(&self.split_block_domains);
+        self.route_aether_domains = clean_domains(&self.route_aether_domains);
+        self.route_aether_domains.truncate(MAX_ROUTE_DOMAINS);
+        self.route_clean_domains = clean_domains(&self.route_clean_domains);
+        self.route_clean_domains.truncate(MAX_ROUTE_DOMAINS);
         let mut seen_dns = std::collections::HashSet::new();
         self.dns_servers
             .retain(|d| d.parse::<std::net::Ipv4Addr>().is_ok() && seen_dns.insert(d.clone()));
@@ -373,5 +399,179 @@ mod tests {
         assert!(j.contains("\"mode\":\"chain\"") && j.contains("\"routing\":\"tun\""));
         let back: Settings = serde_json::from_str("{\"mode\":\"chain\"}").unwrap();
         assert_eq!(back.mode, Mode::Chain);
+    }
+
+    // --------------------------------------------- v0.6.0: settings compatibility --
+
+    /// A realistic `settings.json` written by v0.5.7 (no v0.6.0 key at all).
+    const V057_SETTINGS: &str = r#"{
+        "mode": "aether_windscribe",
+        "routing": "tun",
+        "region": "DE",
+        "bridge_port": 18180,
+        "lan_share": false,
+        "lan_password": "",
+        "bypass_iran": true,
+        "block_ads": true,
+        "kill_switch": true,
+        "anti_webrtc": false,
+        "set_system_proxy": true,
+        "fragment": false,
+        "ech": null,
+        "auto_reconnect": true,
+        "race": true,
+        "split_bypass_uids": [1001],
+        "split_bypass_cidrs": ["203.0.113.0/24"],
+        "split_direct_domains": ["office.example.net"],
+        "split_block_domains": ["tracker.example.net"],
+        "dns_servers": ["1.1.1.1"],
+        "lang": "en",
+        "favorites": ["NL"],
+        "theme": "light",
+        "windscribe_location": 12,
+        "windscribe_port": 1194,
+        "windscribe_favorites": [3, 4],
+        "windscribe_dns": "9.9.9.9",
+        "windscribe_protocol": "ikev2",
+        "windscribe_auto_switch": false
+    }"#;
+
+    #[test]
+    fn v060_reads_a_v057_settings_file_and_keeps_every_old_value() {
+        let s: Settings = serde_json::from_str(V057_SETTINGS).unwrap();
+        let s = s.sanitize();
+        // everything the old file said is kept
+        assert_eq!(s.mode, Mode::AetherWindscribe);
+        assert_eq!(s.routing, Routing::Tun);
+        assert_eq!(s.region, "DE");
+        assert!(s.bypass_iran && s.block_ads && s.kill_switch);
+        assert_eq!(s.split_bypass_uids, vec![1001]);
+        assert_eq!(s.split_bypass_cidrs, vec!["203.0.113.0/24"]);
+        assert_eq!(s.split_direct_domains, vec!["office.example.net"]);
+        assert_eq!(s.split_block_domains, vec!["tracker.example.net"]);
+        assert_eq!((s.lang.as_str(), s.theme.as_str()), ("en", "light"));
+        assert_eq!(s.windscribe_port, 1194);
+        assert_eq!(s.windscribe_protocol, "ikev2");
+        assert!(!s.windscribe_auto_switch);
+        // the new keys take their safe defaults: nothing changes for an upgraded user
+        assert!(!s.ai_mode);
+        assert!(!s.route_aether_defaults);
+        assert!(s.route_aether_domains.is_empty() && s.route_clean_domains.is_empty());
+        assert!(
+            !s.default_to_aether(),
+            "v0.5.x two-engine routing stays as it was"
+        );
+    }
+
+    #[test]
+    fn v060_old_and_minimal_files_still_load() {
+        for j in [
+            "{}",
+            r#"{"mode":"chain"}"#,
+            r#"{"lang":"fa","theme":"dark"}"#,
+        ] {
+            let s: Settings = serde_json::from_str(j).unwrap();
+            assert!(!s.ai_mode && s.route_clean_domains.is_empty(), "{j}");
+        }
+        // a file from a FUTURE version with keys we do not know is read too (forward compatible)
+        let s: Settings =
+            serde_json::from_str(r#"{"ai_mode":true,"from_the_future":{"x":1},"mode":"chain"}"#)
+                .unwrap();
+        assert!(s.ai_mode);
+        assert_eq!(s.mode, Mode::Chain);
+    }
+
+    #[test]
+    fn v060_new_fields_roundtrip_and_old_fields_are_still_written() {
+        let s = Settings {
+            ai_mode: true,
+            route_aether_defaults: true,
+            route_aether_domains: vec!["fast.example.net".into()],
+            route_clean_domains: vec!["bank.example.net".into()],
+            split_direct_domains: vec!["office.example.net".into()],
+            ..Default::default()
+        };
+        let j = serde_json::to_string_pretty(&s).unwrap();
+        for key in [
+            "\"ai_mode\": true",
+            "\"route_aether_defaults\": true",
+            "\"route_aether_domains\"",
+            "\"route_clean_domains\"",
+            // a v0.5.x reader still finds the keys it knows
+            "\"split_direct_domains\"",
+            "\"windscribe_protocol\"",
+            "\"bypass_iran\"",
+        ] {
+            assert!(j.contains(key), "missing {key} in {j}");
+        }
+        let back: Settings = serde_json::from_str(&j).unwrap();
+        assert!(back.ai_mode && back.route_aether_defaults);
+        assert_eq!(back.route_aether_domains, vec!["fast.example.net"]);
+        assert_eq!(back.route_clean_domains, vec!["bank.example.net"]);
+        assert_eq!(back.split_direct_domains, vec!["office.example.net"]);
+        assert!(back.default_to_aether());
+    }
+
+    #[test]
+    fn v060_sanitize_cleans_and_limits_the_lane_lists() {
+        let s = Settings {
+            route_aether_domains: vec![
+                " YouTube.com ".into(),
+                "*.youtube.com".into(),
+                "bad domain; rm -rf /".into(),
+                "".into(),
+                "-nope.com".into(),
+                "ok-site.net.".into(),
+            ],
+            route_clean_domains: (0..MAX_ROUTE_DOMAINS + 50)
+                .map(|i| format!("site{i}.example.net"))
+                .collect(),
+            ..Default::default()
+        }
+        .sanitize();
+        assert_eq!(s.route_aether_domains, vec!["youtube.com", "ok-site.net"]);
+        assert_eq!(s.route_clean_domains.len(), MAX_ROUTE_DOMAINS);
+    }
+
+    #[test]
+    fn v060_only_a_wish_for_a_clean_ip_moves_the_default_lane() {
+        let mut s = Settings::default();
+        assert!(!s.default_to_aether());
+        s.route_aether_defaults = true;
+        s.route_aether_domains = vec!["a.example.net".into()];
+        assert!(
+            !s.default_to_aether(),
+            "Aether-side options keep the v0.5.x default"
+        );
+        s.route_clean_domains = vec!["b.example.net".into()];
+        assert!(s.default_to_aether());
+        s.route_clean_domains.clear();
+        s.ai_mode = true;
+        assert!(s.default_to_aether());
+    }
+
+    #[test]
+    fn v060_save_and_load_roundtrip_on_disk_with_an_old_file_first() {
+        let dir = std::env::temp_dir().join(format!("sepehr-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("SEPEHR_DATA_DIR", &dir);
+        // 1. an old file on disk loads
+        std::fs::write(paths::config_file(), V057_SETTINGS).unwrap();
+        let old = Settings::load();
+        assert_eq!(old.mode, Mode::AetherWindscribe);
+        assert!(!old.ai_mode);
+        // 2. the new build saves it back with the new keys and the old values
+        let mut s = old.clone();
+        s.ai_mode = true;
+        s.route_clean_domains = vec!["bank.example.net".into()];
+        s.save().unwrap();
+        let again = Settings::load();
+        assert!(again.ai_mode);
+        assert_eq!(again.route_clean_domains, vec!["bank.example.net"]);
+        assert_eq!(again.split_direct_domains, old.split_direct_domains);
+        assert_eq!(again.windscribe_location, 12);
+        std::env::remove_var("SEPEHR_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

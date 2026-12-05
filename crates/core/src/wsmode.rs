@@ -11,7 +11,7 @@
 //!   to the **userspace** engine ([`crate::wgstack`]) automatically.
 //! * System proxy: the userspace engine; its SOCKS5 port is the bridge's egress.
 //! * Port fallback: the chosen port first, then the other WireGuard ports of Windscribe.
-use crate::config::Settings;
+use crate::config::{Mode, Settings};
 use crate::ipc::{self, Request, UpParams, WgParams};
 use crate::routes::RouteIndex;
 use crate::wgstack::WgUser;
@@ -575,6 +575,17 @@ pub async fn start_kernel(
     }
 }
 
+/// May Kernel WireGuard carry this session (v0.6.0)? Not when the three lanes are wanted next to
+/// Aether: the kernel interface would send **everything** to Windscribe and no bridge would sit on the
+/// data path, so neither the Aether lane nor the Clean-IP split could work in TUN. Then the
+/// userspace engine (behind the bridge, with the hev TUN) is used, exactly like the proxy mode.
+/// Without any smart option (every v0.5.x setup) nothing changes.
+pub fn kernel_allowed(settings: &Settings, via_aether: bool) -> bool {
+    !(via_aether
+        && crate::routes::smart_state(settings, Mode::AetherWindscribe)
+            == crate::routes::SmartState::ThreeLane)
+}
+
 /// The WireGuard path: Kernel WireGuard in TUN mode, the userspace engine otherwise or as fallback.
 async fn connect_wg(
     settings: &Settings,
@@ -584,7 +595,14 @@ async fn connect_wg(
     tun: bool,
 ) -> Result<WsLive> {
     let location = cfg.host.clone();
-    if tun {
+    let kernel_ok = kernel_allowed(settings, aether.is_some());
+    if tun && !kernel_ok {
+        log::info(
+            TAG,
+            "smart lanes (AI Mode / Aether / Clean-IP rules): using the userspace WireGuard engine behind the bridge so every lane works in TUN",
+        );
+    }
+    if tun && kernel_ok {
         if let Some(h) = helper {
             if kernel_possible() {
                 let relay = match aether {
@@ -1237,5 +1255,36 @@ mod tests {
             dns: "10.255.255.2".into(),
         };
         assert_eq!(ike_params(&s, &ike).dns_local, Some(crate::LOCAL_DNS_PORT));
+    }
+
+    #[test]
+    fn v060_kernel_wireguard_is_skipped_only_when_the_lanes_need_the_bridge() {
+        let plain = Settings::default();
+        // v0.5.x behaviour: kernel WireGuard stays allowed, with or without Aether
+        assert!(kernel_allowed(&plain, true));
+        assert!(kernel_allowed(&plain, false));
+        // AI Mode / Clean-IP / Aether rules next to Aether need the userspace engine + bridge in TUN
+        for s in [
+            Settings {
+                ai_mode: true,
+                ..Default::default()
+            },
+            Settings {
+                route_clean_domains: vec!["bank.example.net".into()],
+                ..Default::default()
+            },
+            Settings {
+                route_aether_defaults: true,
+                ..Default::default()
+            },
+            Settings {
+                route_aether_domains: vec!["fast.example.net".into()],
+                ..Default::default()
+            },
+        ] {
+            assert!(!kernel_allowed(&s, true), "{s:?}");
+            // Windscribe alone has one engine only: the kernel path stays (no lane to split)
+            assert!(kernel_allowed(&s, false), "{s:?}");
+        }
     }
 }

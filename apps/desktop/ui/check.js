@@ -79,4 +79,46 @@ for (const k of ["upd_st_checking", "upd_st_downloading", "upd_st_verifying", "u
 for (const s of ["SHA-256 mismatch", "cannot reach GitHub", "download stalled", "update rejected", "installation failed", "no supported package manager"]) if (!js.includes(s)) fail("msgFa lacks a translation for: " + s);
 if (!/ike\.can_install/.test(js) || !/ike\.manager/.test(js)) fail("the IKEv2 box must use the readiness the backend reports");
 
+
+// v0.6.0: AI Mode, the three lanes and the honest Windscribe protocol in the live status line
+for (const id of ["ai-card", "ai-home", "ai-state", "ai-note", "ai-note-t", "ai-go-ws", "ai-go-psi", "lane-stats", "smart-card", "smart-toggles", "smart-note", "lanes-box"]) if (!ids.has(id)) fail("index.html lacks #" + id);
+for (const k of ["ai_title", "ai_desc", "ai_state_on", "smart_single", "smart_title", "smart_hint", "cat_ai", "cat_iran", "cat_daily", "lane_direct", "lane_aether", "lane_clean", "lane_title", "lane_bad", "lane_stats"]) if (!fa.includes(k)) fail("missing i18n key " + k);
+for (const k of ["ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains", "split_direct_domains"]) if (!js.includes('"' + k + '"')) fail("app.js must use the setting " + k);
+if (!/SNAP_KEYS = \[[^\]]*"ai_mode"[^\]]*"route_clean_domains"/.test(js)) fail("the lane settings must be part of the reconnect snapshot");
+// the home AI toggle comes before the stats and the settings card sits above the main toggles
+if (html.indexOf('id="ai-home"') < 0 || html.indexOf('id="ai-home"') > html.indexOf('id="view-regions"')) fail("the AI Mode switch belongs on the home page");
+if (html.indexOf('id="smart-card"') > html.indexOf('id="toggles"')) fail("the smart routing card belongs above the main toggles");
+// bilingual: every new i18n pair exists in both languages with the {d}/{a}/{c} placeholders intact
+for (const l of ["fa", "en"]) for (const ph of ["{d}", "{a}", "{c}"]) if (!window.I18N[l].lane_stats.includes(ph)) fail("lane_stats lacks " + ph + " in " + l);
+
+{
+  const vm = require("vm");
+  const win = { I18N: window.I18N, FA_COUNTRIES: window.FA_COUNTRIES, __SEPEHR_TEST__: {} };
+  const ctx = vm.createContext({ window: win, document: { addEventListener() {} }, console });
+  vm.runInContext(js, ctx);
+  const api = win.__SEPEHR_TEST__.api;
+  if (!api) fail("the test hook did not run");
+  else {
+    api.setLang("fa");
+    const fa_ = (m) => api.msgFa(m);
+    // the connect line names the protocol the core really connects with
+    const wg = fa_("connecting to Windscribe (WireGuard)…");
+    const ike = fa_("connecting to Windscribe (IKEv2)…");
+    const auto = fa_("connecting to Windscribe (Auto)…");
+    if (!wg.includes("WireGuard")) fail("WireGuard line lost its protocol: " + wg);
+    if (!ike.includes("IKEv2") || ike.includes("WireGuard")) fail("IKEv2 must never read WireGuard: " + ike);
+    if (auto.includes("WireGuard") || auto.includes("IKEv2") || !auto.includes("ویندسکرایب")) fail("Auto must not name a protocol: " + auto);
+    if (fa_("connecting to Windscribe…").includes("WireGuard")) fail("a line without a protocol must not claim WireGuard");
+    if (!fa_("stage 2: Windscribe (WireGuard through Aether)…").includes("WireGuard")) fail("through Aether the protocol is WireGuard");
+    api.setLang("en");
+    if (/WireGuard/.test(api.msgFa("connecting to Windscribe (IKEv2)…"))) fail("English IKEv2 line mentions WireGuard");
+    if (api.msgFa("connecting to Windscribe (Auto)…") === "connecting to Windscribe (Auto)…") fail("English Auto line should be readable");
+    // lane domain input: normalised and validated
+    const n = api.normDomain;
+    for (const [i, o] of [["Example.COM", "example.com"], ["https://Chat.OpenAI.com:443/path?x=1", "chat.openai.com"], ["*.claude.ai", "claude.ai"], [" .foo.net. ", "foo.net"], ["user@host.example.org", "host.example.org"]]) if (n(i) !== o) fail("normDomain(" + i + ") = " + n(i) + ", want " + o);
+    for (const g of ["example.com", "a-b.c.example.net", "xn--mgbaam7a8h.ir"]) if (!api.validLaneDomain(n(g))) fail("should be a valid lane domain: " + g);
+    for (const b of ["", "localhost", "1.2.3.4", "10.0.0.0/8", "bad domain.com", "-x.com", "a..b.com", "exa$mple.com", "a".repeat(260) + ".com"]) if (api.validLaneDomain(n(b))) fail("should be rejected as a lane domain: " + b);
+  }
+}
+
 console.log("UI checks passed (" + fa.length + " strings, " + ids.size + " elements)");

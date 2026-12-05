@@ -61,6 +61,12 @@ CONNECT OPTIONS:
   --split-cidr CIDR            (TUN) let this destination bypass the tunnel (repeatable)
   --direct-domain DOMAIN       always connect to this domain (and subdomains) directly (repeatable)
   --block-domain DOMAIN        always refuse this domain (and subdomains) (repeatable)
+  --ai-mode                    AI Mode (v0.6.0): OpenAI, Claude, Gemini, Perplexity, Cursor, Copilot, Grok,
+                               Midjourney... use the Clean-IP lane; with two engines everything else
+                               leaves through Aether, so the Windscribe/Psiphon quota is kept for them
+  --aether-defaults            YouTube, Telegram and other heavy daily traffic always leave through Aether
+  --aether-domain DOMAIN       always use the fast Aether lane for this domain (repeatable)
+  --clean-domain DOMAIN        always use the Clean-IP lane (Windscribe / Psiphon) for this domain (repeatable)
   --dns IPV4                   (TUN) resolver for the virtual DNS, e.g. 1.1.1.1 (repeatable, max 4)
   --no-race                    try tactics one by one instead of the parallel race
   --no-reconnect               do not reconnect automatically
@@ -297,6 +303,10 @@ fn parse_connect(args: &[String]) -> Result<(Settings, bool, bool)> {
             "--split-cidr" => s.split_bypass_cidrs.push(val(&mut i, "--split-cidr")?),
             "--direct-domain" => s.split_direct_domains.push(val(&mut i, "--direct-domain")?),
             "--block-domain" => s.split_block_domains.push(val(&mut i, "--block-domain")?),
+            "--ai-mode" => s.ai_mode = true,
+            "--aether-defaults" => s.route_aether_defaults = true,
+            "--aether-domain" => s.route_aether_domains.push(val(&mut i, "--aether-domain")?),
+            "--clean-domain" => s.route_clean_domains.push(val(&mut i, "--clean-domain")?),
             "--dns" => s.dns_servers.push(val(&mut i, "--dns")?),
             "--no-race" => s.race = false,
             "--no-reconnect" => s.auto_reconnect = false,
@@ -347,6 +357,15 @@ async fn connect(args: &[String]) -> Result<i32> {
         settings.routing,
         regions::name(&settings.region)
     );
+    if sepehr_core::routes::smart_state(&settings, settings.mode)
+        == sepehr_core::routes::SmartState::SingleEngine
+    {
+        println!(
+            "note: AI Mode / Clean-IP rules need two engines to use a separate clean address. \
+             With one engine everything simply uses it; for the full effect pick `--mode chain` \
+             (Aether + Psiphon) or `--mode aether-windscribe` (Aether + Windscribe)."
+        );
+    }
     if settings.lan_share {
         println!(
             "LAN share password: {}  (user: sepehr, port {})",
@@ -1037,6 +1056,30 @@ mod tests {
         assert_eq!(s.region, "DE");
         assert_eq!(s.routing, Routing::Tun);
         assert!(!detach);
+    }
+
+    #[test]
+    fn v060_ai_mode_and_lane_options_parse_and_are_cleaned() {
+        let (s, _, _) = parse_connect(&a(&[
+            "--mode",
+            "aether-windscribe",
+            "--ai-mode",
+            "--aether-defaults",
+            "--aether-domain",
+            "Fast.Example.NET",
+            "--clean-domain",
+            "*.bank.example.net",
+            "--clean-domain",
+            "bad domain; x",
+        ]))
+        .unwrap();
+        assert!(s.ai_mode && s.route_aether_defaults);
+        assert_eq!(s.route_aether_domains, vec!["fast.example.net"]);
+        assert_eq!(s.route_clean_domains, vec!["bank.example.net"]);
+        assert!(
+            parse_connect(&a(&["--aether-domain"])).is_err(),
+            "a value is required"
+        );
     }
 
     #[test]
