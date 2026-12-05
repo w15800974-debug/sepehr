@@ -1,0 +1,45 @@
+name: android
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/core/**
+      - crates/sepehr-android/**
+      - apps/android/**
+      - scripts/build-android-libs.sh
+      - .github/actions/build-android/**
+      - .github/workflows/android.yml
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/core/**
+      - crates/sepehr-android/**
+      - apps/android/**
+      - scripts/build-android-libs.sh
+      - .github/actions/build-android/**
+      - .github/workflows/android.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-android
+        with:
+          out-dir: dist-android
+          keystore-b64: ${{ secrets.SEPEHR_KEYSTORE_B64 }}
+          keystore-pass: ${{ secrets.SEPEHR_KEYSTORE_PASS }}
+          key-alias: ${{ secrets.SEPEHR_KEY_ALIAS }}
+          key-pass: ${{ secrets.SEPEHR_KEY_PASS }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sepehr-android-apks
+          path: dist-android/*

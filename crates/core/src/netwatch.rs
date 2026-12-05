@@ -1,7 +1,9 @@
-//! Network-change and wake-from-sleep detection. Event-driven when possible
-//! (rtnetlink through `ip monitor`, logind `PrepareForSleep` through `busctl`),
-//! always backed by a polling fingerprint of the default route and a wall-clock
-//! jump detector, so it also works on minimal systems.
+//! Network-change and wake-from-sleep detection.
+//! * Linux: rtnetlink through `ip monitor`, logind `PrepareForSleep` through `busctl`,
+//!   backed by `/proc/net/route` polling and wall-clock jump detection.
+//! * Android: `ConnectivityManager` callbacks pushed via [`notify_network_changed`],
+//!   plus wall-clock jump detection for device sleep/wake.
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,7 +14,22 @@ pub enum Event {
     Resumed,
 }
 
+static ANDROID_POKE: OnceLock<tokio::sync::broadcast::Sender<()>> = OnceLock::new();
+
+fn android_poke_tx() -> &'static tokio::sync::broadcast::Sender<()> {
+    ANDROID_POKE.get_or_init(|| {
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        tx
+    })
+}
+
+/// Signal active session watchers (used on Android from `ConnectivityManager.NetworkCallback`).
+pub fn notify_network_changed() {
+    let _ = android_poke_tx().send(());
+}
+
 /// Fingerprint of the physical network: default route + oper state of its interface.
+#[cfg(not(target_os = "android"))]
 pub fn fingerprint() -> String {
     let route = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
     let mut parts = vec![];
@@ -29,6 +46,7 @@ pub fn fingerprint() -> String {
 }
 
 /// A hint from an event source; the fingerprint decides whether it matters.
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Poke {
     /// Route / link change reported by the kernel (`ip monitor`).
@@ -38,12 +56,14 @@ enum Poke {
 }
 
 /// `ip -4 monitor route link`: every line is a kernel (rtnetlink) notification.
+#[cfg(not(target_os = "android"))]
 fn classify_ip_monitor(_state: &mut bool, line: &str) -> Option<Poke> {
     (!line.trim().is_empty()).then_some(Poke::Net)
 }
 
 /// `busctl monitor` output for logind's `PrepareForSleep(b)`: the header line
 /// names the member, a later line carries `BOOLEAN true|false;`.
+#[cfg(not(target_os = "android"))]
 fn classify_prepare_for_sleep(awaiting: &mut bool, line: &str) -> Option<Poke> {
     if line.contains("Member=PrepareForSleep") {
         *awaiting = true;
@@ -58,8 +78,10 @@ fn classify_prepare_for_sleep(awaiting: &mut bool, line: &str) -> Option<Poke> {
 
 /// Aborts the event-source tasks (and, through `kill_on_drop`, their child
 /// processes) when the watcher goes away.
+#[cfg(not(target_os = "android"))]
 struct Sources(Vec<tokio::task::JoinHandle<()>>);
 
+#[cfg(not(target_os = "android"))]
 impl Drop for Sources {
     fn drop(&mut self) {
         for h in &self.0 {
@@ -68,8 +90,10 @@ impl Drop for Sources {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 type Classifier = fn(&mut bool, &str) -> Option<Poke>;
 
+#[cfg(not(target_os = "android"))]
 fn spawn_source(
     cmd: &str,
     args: &[&str],
@@ -106,6 +130,7 @@ fn spawn_source(
 /// Event-driven where the system allows it (rtnetlink via `ip monitor`, logind
 /// `PrepareForSleep` via `busctl`), with the old polling loop always running
 /// as a safe fallback (slower when an event source is alive).
+#[cfg(not(target_os = "android"))]
 pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
     let (poke_tx, mut poke_rx) = tokio::sync::mpsc::unbounded_channel::<Poke>();
     let mut sources = Sources(vec![]);
@@ -181,7 +206,55 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
     }
 }
 
-#[cfg(test)]
+/// Android network/resume watcher driven by `ConnectivityManager` callbacks + sleep detection.
+#[cfg(target_os = "android")]
+pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
+    let mut rx = android_poke_tx().subscribe();
+    let mut last_wall = SystemTime::now();
+    let mut last_mono = Instant::now();
+    let mut pending_since: Option<Instant> = None;
+    loop {
+        let wait = if pending_since.is_some() {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(5)
+        };
+        let mut net_poked = false;
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            r = rx.recv() => {
+                if r.is_ok() {
+                    net_poked = true;
+                }
+            }
+        }
+        let wall_gap = SystemTime::now()
+            .duration_since(last_wall)
+            .unwrap_or_default();
+        let mono_gap = last_mono.elapsed();
+        last_wall = SystemTime::now();
+        last_mono = Instant::now();
+        if wall_gap > mono_gap + Duration::from_secs(10) {
+            if tx.send(Event::Resumed).await.is_err() {
+                return;
+            }
+            pending_since = None;
+            continue;
+        }
+        if net_poked {
+            pending_since = Some(Instant::now());
+        } else if let Some(since) = pending_since {
+            if since.elapsed() >= Duration::from_secs(2) {
+                pending_since = None;
+                if tx.send(Event::NetworkChanged).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
 

@@ -1,0 +1,183 @@
+//! Dynamic loader and runner for `libhev_socks5_tunnel.so` on Android.
+//!
+//! Android 10+ enforces W^X (`noexec`) on app data directories, so `hev-socks5-tunnel`
+//! is packaged as a shared library inside `jniLibs/<abi>/libhev_socks5_tunnel.so`
+//! and invoked in-process with the `tun_fd` granted by `VpnService.Builder.establish()`.
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+/// Build the `hev-socks5-tunnel` YAML configuration pointing at `127.0.0.1:<port>`.
+/// `tunnel.ipv6` is intentionally omitted: Android `VpnService` routes `::/0` into `tun_fd`
+/// as an IPv6 sinkhole while `tunshim` suppresses `AAAA` queries, preventing IPv6 leaks.
+pub fn build_hev_yaml(mtu: u32, socks_port: u16) -> String {
+    format!(
+        "tunnel:\n  name: tun0\n  mtu: {mtu}\n  multi-queue: false\n  ipv4: 198.18.0.1\nsocks5:\n  port: {socks_port}\n  address: 127.0.0.1\n  udp: 'udp'\nmisc:\n  task-stack-size: 24576\n  tcp-buffer-size: 65536\n  connect-timeout: 8000\n  read-write-timeout: 60000\n  log-file: stderr\n  log-level: warn\n"
+    )
+}
+
+pub struct HevRunner {
+    running: Arc<AtomicBool>,
+    join: Mutex<Option<JoinHandle<i32>>>,
+    #[cfg(target_os = "android")]
+    quit_fn: Option<unsafe extern "C" fn()>,
+}
+
+// SAFETY: `quit_fn` is a function pointer into a `dlopen(..., RTLD_GLOBAL | RTLD_NOW)` library
+// that remains loaded for the lifetime of the process.
+unsafe impl Send for HevRunner {}
+unsafe impl Sync for HevRunner {}
+
+impl Default for HevRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HevRunner {
+    pub fn new() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            join: Mutex::new(None),
+            #[cfg(target_os = "android")]
+            quit_fn: None,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn start(
+        &mut self,
+        native_lib_dir: Option<&PathBuf>,
+        mtu: u32,
+        socks_port: u16,
+        tun_fd: i32,
+    ) -> anyhow::Result<()> {
+        use anyhow::{anyhow, bail};
+        use std::ffi::{c_char, c_int, c_uchar, c_uint, CString};
+
+        if tun_fd < 0 {
+            bail!("invalid TUN file descriptor: {tun_fd}");
+        }
+        self.stop();
+
+        let mut candidates = Vec::new();
+        if let Some(dir) = native_lib_dir {
+            candidates.push(dir.join("libhev_socks5_tunnel.so"));
+            candidates.push(dir.join("libhev-socks5-tunnel.so"));
+        }
+        candidates.push(PathBuf::from("libhev_socks5_tunnel.so"));
+        candidates.push(PathBuf::from("libhev-socks5-tunnel.so"));
+
+        let mut handle = std::ptr::null_mut();
+        for p in &candidates {
+            let Ok(cp) = CString::new(p.to_string_lossy().as_bytes()) else {
+                continue;
+            };
+            // SAFETY: valid NUL-terminated path string; RTLD_NOW resolves symbols at load time.
+            let h = unsafe { libc::dlopen(cp.as_ptr(), libc::RTLD_NOW) };
+            if !h.is_null() {
+                handle = h;
+                break;
+            }
+        }
+        if handle.is_null() {
+            return Err(anyhow!(
+                "failed to load libhev_socks5_tunnel.so from {:?}",
+                native_lib_dir
+            ));
+        }
+
+        let sym_main = CString::new("hev_socks5_tunnel_main_from_str").unwrap();
+        let sym_quit = CString::new("hev_socks5_tunnel_quit").unwrap();
+        // SAFETY: `handle` is a valid `dlopen` handle; symbols match `hev-main.h`.
+        let main_ptr = unsafe { libc::dlsym(handle, sym_main.as_ptr()) };
+        let quit_ptr = unsafe { libc::dlsym(handle, sym_quit.as_ptr()) };
+        if main_ptr.is_null() || quit_ptr.is_null() {
+            return Err(anyhow!(
+                "libhev_socks5_tunnel.so lacks hev_socks5_tunnel_main_from_str/quit"
+            ));
+        }
+        type FnMainFromStr = unsafe extern "C" fn(*const c_uchar, c_uint, c_int) -> c_int;
+        type FnQuit = unsafe extern "C" fn();
+        // SAFETY: verified non-null symbols matching `hev-main.h`.
+        let main_fn: FnMainFromStr = unsafe { std::mem::transmute(main_ptr) };
+        let quit_fn: FnQuit = unsafe { std::mem::transmute(quit_ptr) };
+        self.quit_fn = Some(quit_fn);
+
+        // Duplicate `tun_fd` so `hev` closes its copy cleanly on exit without invalidating
+        // Kotlin's `ParcelFileDescriptor`.
+        // SAFETY: `tun_fd >= 0` validated above.
+        let dup_fd = unsafe { libc::dup(tun_fd) };
+        if dup_fd < 0 {
+            return Err(anyhow!(
+                "dup(tun_fd) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let yaml = build_hev_yaml(mtu, socks_port).into_bytes();
+        let running = self.running.clone();
+        running.store(true, Ordering::SeqCst);
+        let j = std::thread::Builder::new()
+            .name("sepehr-hev".into())
+            .spawn(move || {
+                let len = yaml.len() as c_uint;
+                let rc = unsafe { main_fn(yaml.as_ptr(), len, dup_fd) };
+                let _ = c_char::from(0);
+                running.store(false, Ordering::SeqCst);
+                rc
+            })
+            .map_err(|e| {
+                running.store(false, Ordering::SeqCst);
+                unsafe { libc::close(dup_fd) };
+                anyhow!("failed to spawn sepehr-hev thread: {e}")
+            })?;
+        *self.join.lock().unwrap_or_else(|e| e.into_inner()) = Some(j);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn start(
+        &mut self,
+        _native_lib_dir: Option<&PathBuf>,
+        _mtu: u32,
+        _socks_port: u16,
+        _tun_fd: i32,
+    ) -> anyhow::Result<()> {
+        self.running.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        #[cfg(target_os = "android")]
+        if self.running.load(Ordering::SeqCst) {
+            if let Some(q) = self.quit_fn {
+                // SAFETY: `q` comes from a loaded shared library that stays resident.
+                unsafe { q() };
+            }
+        }
+        if let Some(j) = self.join.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = j.join();
+        }
+        self.running.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hev_yaml_points_to_shim_and_disables_ipv6() {
+        let y = build_hev_yaml(1280, 18181);
+        assert!(y.contains("mtu: 1280"));
+        assert!(y.contains("port: 18181"));
+        assert!(y.contains("address: 127.0.0.1"));
+        assert!(y.contains("udp: 'udp'"));
+        assert!(!y.contains("ipv6:"));
+    }
+}

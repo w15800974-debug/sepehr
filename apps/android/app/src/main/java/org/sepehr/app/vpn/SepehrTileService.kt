@@ -1,0 +1,80 @@
+package org.sepehr.app.vpn
+
+import android.app.PendingIntent
+import android.content.Intent
+import android.net.VpnService
+import android.os.Build
+import android.service.quicksettings.Tile
+import android.service.quicksettings.TileService
+import org.json.JSONObject
+import org.sepehr.app.MainActivity
+import org.sepehr.app.NativeCore
+
+class SepehrTileService : TileService() {
+    override fun onStartListening() {
+        super.onStartListening()
+        syncTile()
+    }
+
+    override fun onClick() {
+        super.onClick()
+        val phase = currentPhase()
+        val active = phase == "connected" || phase == "connecting" || phase == "reconnecting"
+        if (active) {
+            SepehrVpnService.stop(this)
+            syncTile(Tile.STATE_INACTIVE, "")
+            return
+        }
+
+        val prepare = VpnService.prepare(this)
+        if (prepare == null) {
+            SepehrVpnService.start(this, null)
+            syncTile(Tile.STATE_ACTIVE, "…")
+        } else {
+            openMainActivity()
+        }
+    }
+
+    private fun openMainActivity() {
+        val intent = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val pi = PendingIntent.getActivity(
+                this,
+                3,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            startActivityAndCollapse(pi)
+        } else {
+            @Suppress("DEPRECATION")
+            startActivityAndCollapse(intent)
+        }
+    }
+
+    private fun currentPhase(): String {
+        return runCatching {
+            val res = JSONObject(NativeCore.getStatusJson())
+            res.optJSONObject("data")?.optString("phase", "idle") ?: "idle"
+        }.getOrDefault("idle")
+    }
+
+    private fun syncTile(forcedState: Int? = null, forcedSubtitle: String? = null) {
+        val tile = qsTile ?: return
+        val status = runCatching {
+            val res = JSONObject(NativeCore.getStatusJson())
+            res.optJSONObject("data")
+        }.getOrNull()
+        val phase = status?.optString("phase", "idle") ?: "idle"
+        val active = phase == "connected" || phase == "connecting" || phase == "reconnecting"
+        tile.state = forcedState ?: if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.subtitle = forcedSubtitle ?: when (phase) {
+                "connected" -> status?.optString("exit_country").orEmpty().ifBlank { "Connected" }
+                "connecting" -> "Connecting…"
+                "reconnecting" -> "Reconnecting…"
+                else -> ""
+            }
+        }
+        tile.updateTile()
+    }
+}

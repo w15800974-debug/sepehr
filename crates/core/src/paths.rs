@@ -1,8 +1,28 @@
 //! Filesystem layout. Everything persistent lives under `~/.local/share/sepehr`
-//! — never `/tmp`, because a lost WARP identity means a new device
-//! registration on every boot and Cloudflare rate-limits that.
+//! on Linux or `<filesDir>/sepehr` on Android — never `/tmp`, because a lost
+//! WARP identity means a new device registration on every boot and Cloudflare
+//! rate-limits that.
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
+static DATA_DIR_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
+static LIBEXEC_DIR_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Configure the app-private data and native library directories (used by Android JNI init).
+/// Stores persistent Sepehr state inside `files_dir/sepehr`.
+pub fn set_app_dirs(files_dir: PathBuf, libexec_dir: PathBuf) {
+    let data = if files_dir.file_name().and_then(|n| n.to_str()) == Some("sepehr") {
+        files_dir
+    } else {
+        files_dir.join("sepehr")
+    };
+    *DATA_DIR_OVERRIDE.write().unwrap_or_else(|e| e.into_inner()) = Some(data);
+    *LIBEXEC_DIR_OVERRIDE
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(libexec_dir);
+}
+
+#[cfg(not(target_os = "android"))]
 fn home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -10,16 +30,30 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/var/tmp"))
 }
 
-/// `$XDG_DATA_HOME/sepehr` or `~/.local/share/sepehr`.
+/// `$SEPEHR_DATA_DIR`, Android `filesDir/sepehr`, `$XDG_DATA_HOME/sepehr`, or `~/.local/share/sepehr`.
 pub fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("SEPEHR_DATA_DIR") {
         return PathBuf::from(d);
     }
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home().join(".local/share"));
-    base.join("sepehr")
+    if let Some(d) = DATA_DIR_OVERRIDE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return d;
+    }
+    #[cfg(target_os = "android")]
+    {
+        PathBuf::from("/data/local/tmp/sepehr")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home().join(".local/share"));
+        base.join("sepehr")
+    }
 }
 
 /// Per-user runtime dir (control socket, pid files).
@@ -110,29 +144,39 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Directories searched for helper binaries (`aether`, `psiphon-tunnel-core`,
-/// `hev-socks5-tunnel`, `sepehr-helper`).
+/// `hev-socks5-tunnel`, `sepehr-helper` on Linux, or `lib*.so` in `nativeLibraryDir` on Android).
 pub fn libexec_dirs() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Some(d) = std::env::var_os("SEPEHR_LIBEXEC") {
         v.push(PathBuf::from(d));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            v.push(dir.to_path_buf());
-            v.push(dir.join("libexec"));
-            v.push(dir.join("../libexec/sepehr"));
-            v.push(dir.join("../lib/sepehr"));
-            v.push(dir.join("../lib/Sepehr"));
-        }
+    if let Some(d) = LIBEXEC_DIR_OVERRIDE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        v.push(d);
     }
-    v.push(data_dir().join("bin"));
-    for d in [
-        "/usr/libexec/sepehr",
-        "/usr/lib/sepehr",
-        "/usr/local/libexec/sepehr",
-        "/opt/sepehr",
-    ] {
-        v.push(PathBuf::from(d));
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                v.push(dir.to_path_buf());
+                v.push(dir.join("libexec"));
+                v.push(dir.join("../libexec/sepehr"));
+                v.push(dir.join("../lib/sepehr"));
+                v.push(dir.join("../lib/Sepehr"));
+            }
+        }
+        v.push(data_dir().join("bin"));
+        for d in [
+            "/usr/libexec/sepehr",
+            "/usr/lib/sepehr",
+            "/usr/local/libexec/sepehr",
+            "/opt/sepehr",
+        ] {
+            v.push(PathBuf::from(d));
+        }
     }
     v
 }
@@ -170,5 +214,25 @@ mod tests {
     #[test]
     fn config_lives_outside_psiphon_datastore() {
         assert!(!psiphon_config_file().starts_with(psiphon_data_dir()));
+    }
+
+    #[test]
+    fn app_dir_overrides_work_when_env_unset() {
+        let prev = std::env::var_os("SEPEHR_DATA_DIR");
+        std::env::remove_var("SEPEHR_DATA_DIR");
+        set_app_dirs(
+            PathBuf::from("/data/user/0/org.sepehr.app/files"),
+            PathBuf::from("/data/app/org.sepehr.app/lib/arm64"),
+        );
+        assert_eq!(
+            data_dir(),
+            PathBuf::from("/data/user/0/org.sepehr.app/files/sepehr")
+        );
+        assert!(libexec_dirs().contains(&PathBuf::from("/data/app/org.sepehr.app/lib/arm64")));
+        *DATA_DIR_OVERRIDE.write().unwrap() = None;
+        *LIBEXEC_DIR_OVERRIDE.write().unwrap() = None;
+        if let Some(p) = prev {
+            std::env::set_var("SEPEHR_DATA_DIR", p);
+        }
     }
 }

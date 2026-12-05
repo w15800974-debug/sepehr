@@ -14,7 +14,7 @@
   var REPO = 'w15800974-debug/sepehr';
   var REPO_URL = 'https://github.com/' + REPO;
   var RELEASES = REPO_URL + '/releases/latest';
-  var FALLBACK_VER = '0.9.0';
+  var FALLBACK_VER = '0.10.0';
 
   /* ================= i18n ================= */
   var lang = root.lang === 'en' ? 'en' : 'fa';
@@ -22,9 +22,9 @@
   var EN = {
     skip: 'Skip to content', brand: 'Sepehr',
     nav_sim: 'Routing simulator', nav_modes: 'Modes', nav_feat: 'Features', nav_dl: 'Download', nav_faq: 'FAQ',
-    badge: 'New Bento Cockpit UI',
-    h1a: 'Native, open-source', h1b: 'smart circumvention', h1c: 'built for Linux',
-    lead: 'Sepehr is a native Linux client for Aether, with optional Psiphon and Windscribe modes, smart 3-lane routing and a one-click AI Mode. Built with Rust and Tauri v2 — no Electron.',
+    badge: 'Official Android + Linux release',
+    h1a: 'Native, open-source', h1b: 'smart circumvention', h1c: 'for Linux & Android',
+    lead: 'Sepehr is a native Linux & rootless Android (8–16) client for Aether, with optional Psiphon and Windscribe modes, smart 3-lane routing and a one-click AI Mode — shared Rust core.',
     cta_dl: 'Download latest release', cta_gh: 'View on GitHub',
     lg_direct: 'Direct', lg_aether: 'Aether', lg_clean: 'Clean-IP', lg_block: 'Blocked',
     st_modes: 'connection modes', st_lanes: 'smart lanes', st_regions: 'Psiphon regions', st_open: 'fully open source',
@@ -42,7 +42,7 @@
     mo_sub: 'Switching live between Aether and Aether + Psiphon or Aether + Windscribe never drops Aether.',
     sc_title: 'System proxy or full TUN tunnel?', sc_sub: 'All four modes support both. See what happens to each app’s traffic.',
     ap_browser: 'Browser', ap_tg: 'Telegram', ap_game: 'Game / CLI',
-    ft_eyebrow: 'Real features up to v0.9.0', ft_title: 'Everything a serious client needs',
+    ft_eyebrow: 'Real features up to v0.10.0', ft_title: 'Everything a serious client needs',
     ft_sub: 'From WireGuard and IKEv2 engines to a 5-step updater — all in one light, native app.',
     b1_t: 'WireGuard & IKEv2 engines', b1_p: 'WireGuard on the Linux kernel or a fast userspace stack (1 MiB TCP windows, 2 MiB UDP buffers), plus IKEv2 with one-click strongSwan prerequisites.',
     b2_t: 'One-click AI Mode', b2_p: 'AI services leave through a clean IP without spending Windscribe or Psiphon data on everything else.',
@@ -58,17 +58,17 @@
     dl_eyebrow: 'Download & install', dl_title: 'Latest release, straight from GitHub',
     dl_sub: 'Release info is read live from GitHub Releases. If the API is rate-limited, the releases page is used instead.',
     dl_latest: 'Latest release', dl_all: 'All files on GitHub', copy: 'Copy',
-    dl_note: 'Packages enable sepehr-helper.socket and add the installing user to the sepehr group — log out and in once. Releases are built on Ubuntu 24.04 (glibc ≥ 2.38).',
+    dl_note: 'Android (rootless, API 26–35): install the APK matching your device (arm64-v8a for most phones). Linux packages enable sepehr-helper.socket and add your user to the sepehr group (Ubuntu 24.04+ / glibc >= 2.38).',
     cli_t: 'A complete CLI for power users',
     faq_eyebrow: 'Frequently asked', faq_title: 'Honest and transparent',
-    q1: 'What exactly is Sepehr?', a1: 'A native Linux client for Aether (anti-DPI with MASQUE, WireGuard, gool and mim) with optional Psiphon and Windscribe modes. The whole project is Rust + Tauri v2.',
+    q1: 'What exactly is Sepehr?', a1: 'A native Linux & Android client for Aether (anti-DPI with MASQUE, WireGuard, gool and mim) with optional Psiphon and Windscribe modes, sharing a Rust core across Tauri v2 and rootless Android VpnService.',
     q2: 'What does it deliberately not have?', a2: 'Tor, Xray/V2Ray, manual configs, an AI chat, preset profiles and autostart at boot — deliberately left out to stay simple and dependable.',
-    q3: 'Do I need root for TUN?', a3: 'The GUI and CLI never run as root. TUN mode uses sepehr-helper (Polkit/systemd), so install the .deb/.rpm/.tar.gz. AppImage suits the system proxy.',
-    q4: 'Are downloaded files verified?', a4: 'Yes. The updater only downloads from GitHub’s own HTTPS URLs and installs nothing unless the SHA-256 matches SHA256SUMS.txt.',
+    q3: 'Do I need root for TUN?', a3: 'Never! On Android it uses standard VpnService and userspace WireGuard with zero root. On Linux, TUN uses sepehr-helper (Polkit/systemd) from .deb/.rpm/.tar.gz.',
+    q4: 'Are downloaded files verified?', a4: 'Yes. Releases publish SHA256SUMS.txt covering both Linux packages and Android APKs, and the Linux updater verifies SHA-256 before installing.',
     q5: 'Which distributions does it run on?', a5: 'Releases are built on Ubuntu 24.04, so glibc ≥ 2.38 is required: Ubuntu 24.04+, Debian 13, Fedora 39+ and Arch.',
-    foot_tag: 'Native, open-source, smart Linux circumvention.',
+    foot_tag: 'Native, open-source, smart Linux & Android circumvention.',
     f_repo: 'GitHub repository', f_rel: 'Releases', f_chg: 'Changelog', f_iss: 'Report an issue', f_lic: 'MIT license',
-    f_copy: '© 2026 Sepehr contributors · MIT license', f_font: 'Vazirmatn font (OFL) · made with ♥ for Linux'
+    f_copy: '© 2026 Sepehr contributors · MIT license', f_font: 'Vazirmatn font (OFL) · made with ♥ for Linux & Android'
   };
   var D = {
     st_idle: ['قطع', 'Off'], st_conn: ['در حال اتصال', 'Connecting'], st_on: ['متصل', 'Connected'],
@@ -102,6 +102,10 @@
     acc_out: ['تمام', 'out'], acc_act: ['فعال', 'active'],
     up1: ['بررسی ریلیز', 'Check release'], up2: ['دانلود', 'Download'], up3: ['راستی‌آزمایی SHA-256', 'Verify SHA-256'], up4: ['نصب', 'Install'], up5: ['راه‌اندازی مجدد', 'Restart'],
     dl_btn: ['دانلود', 'Download'], dl_page: ['صفحهٔ ریلیز', 'Release page'], dl_loading: ['در حال خواندن…', 'Loading…'],
+    os_apk_arm64: ['اندروید arm64-v8a', 'Android arm64-v8a'],
+    os_apk_armv7: ['اندروید armeabi-v7a', 'Android 32-bit'],
+    os_apk_x86_64: ['اندروید x86_64', 'Android x86_64'],
+    os_apk_univ: ['اندروید جامع', 'Android Universal'],
     os_deb: ['Debian / Ubuntu', 'Debian / Ubuntu'], os_rpm: ['Fedora / RHEL', 'Fedora / RHEL'], os_app: ['AppImage', 'AppImage'], os_tar: ['Portable', 'Portable'],
     it_sums: ['بررسی SHA-256', 'Verify SHA-256'],
     cli1: ['اتر ← سایفون (آلمان)، کل سیستم از sepehr0', 'Aether → Psiphon (Germany), the whole system via sepehr0'],
@@ -142,7 +146,7 @@
     });
     $$('.brand-name small').forEach(function (s) { s.textContent = lang === 'en' ? 'سپهر' : 'Sepehr'; });
     var lbl = $('#langLbl'); if (lbl) lbl.textContent = lang === 'en' ? 'فا' : 'EN';
-    doc.title = lang === 'en' ? 'Sepehr — native, open-source, smart Linux circumvention' : 'سپهر — فیلترشکن بومی، متن‌باز و هوشمند لینوکس | Sepehr';
+    doc.title = lang === 'en' ? 'Sepehr — native, open-source Linux & Android circumvention' : 'سپهر — فیلترشکن بومی، متن‌باز و هوشمند لینوکس و اندروید | Sepehr';
     try { localStorage.setItem('sepehr-lang', lang); } catch (e) {}
     if (!silent) langHooks.forEach(function (f) { f(); });
   }
@@ -742,8 +746,12 @@
   /* ================= download hub ================= */
   function initDownload() {
     var grid = $('#dlGrid'); if (!grid) return;
-    var state = { ver: FALLBACK_VER, tag: 'v' + FALLBACK_VER, date: null, assets: {}, live: false, tab: 'deb' };
+    var state = { ver: FALLBACK_VER, tag: 'v' + FALLBACK_VER, date: null, assets: {}, live: false, tab: 'apk' };
     var KINDS = [
+      { id: 'apk_arm64', os: 'os_apk_arm64', ext: 'arm64-v8a.apk', re: /arm64-v8a\.apk$/i, cmd: function (v, n) { return 'adb install -r ' + (n || 'sepehr-android-arm64-v8a.apk'); } },
+      { id: 'apk_armv7', os: 'os_apk_armv7', ext: 'armeabi-v7a.apk', re: /armeabi-v7a\.apk$/i, cmd: function (v, n) { return 'adb install -r ' + (n || 'sepehr-android-armeabi-v7a.apk'); } },
+      { id: 'apk_x86_64', os: 'os_apk_x86_64', ext: 'x86_64.apk', re: /x86_64\.apk$/i, cmd: function (v, n) { return 'adb install -r ' + (n || 'sepehr-android-x86_64.apk'); } },
+      { id: 'apk_univ', os: 'os_apk_univ', ext: 'universal.apk', re: /universal\.apk$/i, cmd: function (v, n) { return 'adb install -r ' + (n || 'sepehr-android-universal.apk'); } },
       { id: 'deb', os: 'os_deb', ext: '.deb', re: /\.deb$/i, icon: 'package', cmd: function (v, n) { return 'sudo apt install ./' + (n || 'sepehr_' + v + '_amd64.deb'); } },
       { id: 'rpm', os: 'os_rpm', ext: '.rpm', re: /\.rpm$/i, icon: 'package', cmd: function (v, n) { return 'sudo dnf install ./' + (n || 'sepehr-' + v + '-1.x86_64.rpm'); } },
       { id: 'app', os: 'os_app', ext: '.AppImage', re: /\.appimage$/i, icon: 'cpu', cmd: function (v, n) { n = n || 'Sepehr-' + v + '-x86_64.AppImage'; return 'chmod +x ' + n + ' && ./' + n; } },
@@ -772,19 +780,28 @@
       $('#heroDl').href = state.url || RELEASES;
     }
     var tabsEl = $('#installTabs'), cmdEl = $('#installCmd');
+    var INSTALL_TABS = [
+      { id: 'apk', label: '.apk' },
+      { id: 'deb', label: '.deb' },
+      { id: 'rpm', label: '.rpm' },
+      { id: 'app', label: '.AppImage' },
+      { id: 'tar', label: '.tar.gz' },
+      { id: 'sums', label: 'SHA-256' }
+    ];
     function renderInstall() {
       tabsEl.textContent = '';
-      KINDS.concat([{ id: 'sums' }]).forEach(function (k) {
-        var b = el('button', 'itab' + (state.tab === k.id ? ' on' : ''), k.id === 'sums' ? t('it_sums') : k.ext); b.type = 'button';
+      INSTALL_TABS.forEach(function (k) {
+        var b = el('button', 'itab' + (state.tab === k.id ? ' on' : ''), k.id === 'sums' ? t('it_sums') : k.label); b.type = 'button';
         b.addEventListener('click', function () { state.tab = k.id; renderInstall(); }); tabsEl.appendChild(b);
       });
       var lines = [];
       if (state.tab === 'sums') {
         lines = ['curl -fLO ' + REPO_URL + '/releases/latest/download/SHA256SUMS.txt', 'sha256sum -c SHA256SUMS.txt --ignore-missing'];
       } else {
-        var k = KINDS.filter(function (x) { return x.id === state.tab; })[0], a = state.assets[k.id];
+        var lookupId = state.tab === 'apk' ? 'apk_arm64' : state.tab;
+        var k = KINDS.filter(function (x) { return x.id === lookupId; })[0], a = k && state.assets[k.id];
         if (a) lines.push('curl -fLO ' + a.url);
-        lines.push(k.cmd(state.ver, a && a.name));
+        if (k) lines.push(k.cmd(state.ver, a && a.name));
       }
       cmdEl.textContent = lines.join('\n');
     }

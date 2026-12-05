@@ -33,11 +33,7 @@ jobs:
           cargo fmt --all --check
           cargo test --workspace --locked
           node apps/desktop/ui/check.js
-      - name: Release notes from CHANGELOG.md
-        run: |
-          v="${GITHUB_REF_NAME#v}"
-          awk -v v="$v" '$0 == "## "v || index($0, "## "v" ") == 1 {on=1; next} /^## / {on=0} on' CHANGELOG.md > RELEASE_NOTES.md
-          test -s RELEASE_NOTES.md || echo "Sepehr $v" > RELEASE_NOTES.md
+          node apps/android/app/src/main/assets/ui/check.js
       - name: Build Aether, Psiphon and hev-socks5-tunnel from source
         run: scripts/build-engines.sh
       - name: Build sepehr, sepehr-helper and the desktop app
@@ -57,19 +53,61 @@ jobs:
           ./dist-in/sepehr version
           ./dist-in/aether help | head -3
           ./dist-in/hev-socks5-tunnel --help 2>&1 | head -3 || true
-      - uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
-        with:
-          files: |
-            dist/*.AppImage
-            dist/*.deb
-            dist/*.rpm
-            dist/*.tar.gz
-            dist/SHA256SUMS.txt
-            dist/THIRD_PARTY_NOTICES.md
-          body_path: RELEASE_NOTES.md
       - uses: actions/upload-artifact@v4
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
           name: sepehr-linux-x86_64
           path: dist/*
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-android
+        with:
+          out-dir: dist-android
+          keystore-b64: ${{ secrets.SEPEHR_KEYSTORE_B64 }}
+          keystore-pass: ${{ secrets.SEPEHR_KEYSTORE_PASS }}
+          key-alias: ${{ secrets.SEPEHR_KEY_ALIAS }}
+          key-pass: ${{ secrets.SEPEHR_KEY_PASS }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sepehr-android-apks
+          path: dist-android/*
+
+  release:
+    needs: [linux-x86_64, android]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release notes from CHANGELOG.md
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" '$0 == "## "v || index($0, "## "v" ") == 1 {on=1; next} /^## / {on=0} on' CHANGELOG.md > RELEASE_NOTES.md
+          test -s RELEASE_NOTES.md || echo "Sepehr $v" > RELEASE_NOTES.md
+      - uses: actions/download-artifact@v4
+        with:
+          name: sepehr-linux-x86_64
+          path: release-out
+      - uses: actions/download-artifact@v4
+        with:
+          name: sepehr-android-apks
+          path: release-out
+      - name: Compute unified SHA256SUMS.txt
+        run: |
+          cd release-out
+          rm -f SHA256SUMS.txt SHA256SUMS-android.txt
+          sha256sum *.AppImage *.deb *.rpm *.tar.gz *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-out/*.AppImage
+            release-out/*.deb
+            release-out/*.rpm
+            release-out/*.tar.gz
+            release-out/*.apk
+            release-out/SHA256SUMS.txt
+            release-out/THIRD_PARTY_NOTICES.md
+          body_path: RELEASE_NOTES.md

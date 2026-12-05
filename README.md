@@ -11,9 +11,9 @@
 
 ## فارسی
 
-**سپهر** یک کلاینت **بومی لینوکس** برای [Aether (اتر)](https://github.com/CluvexStudio/Aether) است که حالت‌های اختیاری
-[Psiphon (سایفون)](https://github.com/CluvexStudio/psiphon-tunnel-core) و Windscribe را هم دارد. کل پروژه Rust + Tauri v2 است؛ بدون Electron و بدون شبیه‌ساز.
-همهٔ بسته‌ها (`.deb`، `.rpm`، `.AppImage`، `.tar.gz`) در GitHub Actions روی `ubuntu-latest` ساخته می‌شوند.
+**سپهر** یک کلاینت **بومی لینوکس و اندروید** برای [Aether (اتر)](https://github.com/CluvexStudio/Aether) است که حالت‌های اختیاری
+[Psiphon (سایفون)](https://github.com/CluvexStudio/psiphon-tunnel-core) و Windscribe را هم دارد. هستهٔ مشترک به زبان Rust نوشته شده (با واسط Tauri v2 در دسکتاپ لینوکس و Kotlin + JNI در اندروید؛ بدون Electron و بدون روت).
+همهٔ بسته‌های لینوکس (`.deb`، `.rpm`، `.AppImage`، `.tar.gz`) و فایل‌های اندروید (`.apk` برای `arm64-v8a`، `armeabi-v7a` و `x86_64`) در GitHub Actions ساخته می‌شوند.
 
 ```
 اتر خالی        شما ──► Aether (ضد DPI: MASQUE · WireGuard · gool · mim) ──► اینترنت
@@ -34,6 +34,7 @@
 - **مغز هوشمند ضد DPI:** مسابقهٔ موازی WireGuard و MASQUE، حافظهٔ هر شبکه، تشخیص `UDP_SILENT / TLS_RESET / …`، گیت اتصال واقعی HTTP/HTTPS پیش از «متصل».
 - **پس‌زمینه:** بستن پنجره اتصال را قطع نمی‌کند؛ WebView کاملاً نابود می‌شود (مصرف GPU/RAM پس‌زمینه ≈ صفر) و فقط بک‌اند Rust و آیکون Tray زنده می‌مانند. خروج کامل فقط از «خروج / Quit» در منوی Tray است.
 - **تک‌نمونه‌ای:** اجرای دوبارهٔ برنامه فقط پنجرهٔ نمونهٔ اول را نشان می‌دهد.
+- **اندروید بومی بدون نیاز به روت (اندروید ۸.۰ تا ۱۵/۱۶):** پشتیبانی کامل از `VpnService`، ویندسکرایب کاربری (`boringtun` + `smoltcp`) بدون نیاز به ماژول کرنل، حالت ۳ مسیره و هوش مصنوعی (AI Mode)، بای‌پس برنامه‌های نصب‌شده (همراه بانک، اسنپ و ...)، نوتیفیکیشن پایدار با دکمهٔ قطع سریع، کاشی Quick Settings و Always-On VPN؛ آمادهٔ نصب روی پردازنده‌های `arm64-v8a` (اکثر گوشی‌های جدید)، `armeabi-v7a` (گوشی‌های قدیمی‌تر ۳۲ بیتی) و `x86_64` (تبلت/شبیه‌ساز).
 - رابط فارسی (RTL) و انگلیسی (LTR)، تم تاریک/روشن، فونت Vazirmatn، عیب‌یابی یک‌کلیکی و لاگ زنده.
 
 > این پروژه عمداً **Tor، Xray/V2Ray، کانفیگ دستی، چت هوش مصنوعی، پروفایل‌های آماده و شروع خودکار هنگام بوت** ندارد.
@@ -42,18 +43,29 @@
 
 از صفحهٔ [Releases](../../releases) فایل مناسب را بگیرید و با `SHA256SUMS.txt` بررسی کنید.
 
+#### اندروید (Android 8.0–16، بدون نیاز به روت)
+
+از صفحهٔ [Releases](../../releases) فایل `.apk` متناسب با گوشی خود را دانلود و نصب کنید (و در صورت تمایل با `SHA256SUMS.txt` بررسی کنید):
+
+- `sepehr-android-arm64-v8a.apk` — پیشنهادی برای اکثر گوشی‌های مدرن ۶۴ بیتی
+- `sepehr-android-armeabi-v7a.apk` — برای گوشی‌های قدیمی‌تر ۳۲ بیتی
+- `sepehr-android-x86_64.apk` — برای شبیه‌سازها و تبلت‌های x86_64
+- `sepehr-android-universal.apk` — نسخهٔ جامع شامل هر سه معماری
+
+#### لینوکس
+
 ```bash
 # Debian / Ubuntu (پیشنهادی؛ شامل Polkit برای TUN)
-sudo apt install ./sepehr_0.6.0_amd64.deb
+sudo apt install ./sepehr_0.10.0_amd64.deb
 
 # Fedora
-sudo dnf install ./sepehr-0.6.0-1.x86_64.rpm
+sudo dnf install ./sepehr-0.10.0-1.x86_64.rpm
 
 # tar.gz (با install.sh / uninstall.sh)
-tar xzf sepehr-0.6.0-linux-x86_64.tar.gz && cd sepehr-0.6.0-linux-x86_64 && sudo ./install.sh
+tar xzf sepehr-0.10.0-linux-x86_64.tar.gz && cd sepehr-0.10.0-linux-x86_64 && sudo ./install.sh
 
 # AppImage (فقط GUI؛ نیازمند libwebkit2gtk-4.1 روی سیستم)
-chmod +x Sepehr-0.6.0-x86_64.AppImage && ./Sepehr-0.6.0-x86_64.AppImage
+chmod +x Sepehr-0.10.0-x86_64.AppImage && ./Sepehr-0.10.0-x86_64.AppImage
 ```
 
 بسته‌ها `sepehr-helper.socket` را فعال می‌کنند و کاربر نصب‌کننده را به گروه `sepehr` اضافه می‌کنند (یک بار خارج و وارد شوید).
@@ -133,19 +145,24 @@ sepehr settings             sepehr version
 ```bash
 cargo test --workspace
 node apps/desktop/ui/check.js
+node apps/android/app/src/main/assets/ui/check.js
 scripts/build-engines.sh       # aether (Rust)، psiphon-tunnel-core (Go)، hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.6.0
+scripts/package.sh v0.10.0
+
+# اندروید (نیازمند Android SDK 35 + NDK 27.2 + cargo-ndk + Go؛ به‌طور خودکار در GitHub Actions اجرا می‌شود)
+scripts/build-android-libs.sh
+cd apps/android && gradle :app:assembleRelease
 ```
 
 ---
 
 ## English
 
-**Sepehr** is a **native Linux client** for [Aether](https://github.com/CluvexStudio/Aether), with optional
-Psiphon and Windscribe connection modes. Rust workspace + Tauri v2, no Electron, no simulator.
-Every package (`.deb`, `.rpm`, `.AppImage`, `.tar.gz`) is built by GitHub Actions on `ubuntu-latest`.
+**Sepehr** is a **native Linux & Android client** for [Aether](https://github.com/CluvexStudio/Aether), with optional
+Psiphon and Windscribe connection modes. Shared Rust core (`crates/core`) powers Tauri v2 on Linux desktop and Kotlin + JNI (`sepehr-android`) on rootless Android.
+Every Linux package (`.deb`, `.rpm`, `.AppImage`, `.tar.gz`) and signed Android `.apk` (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `universal`) is built cleanly by GitHub Actions on `ubuntu-latest`.
 
 ```
 Aether only        you ──► Aether (MASQUE h3/h2 · WireGuard · gool · mim, anti-DPI) ──► Internet
@@ -166,6 +183,7 @@ Aether + Windscribe you ──► Aether ──► Windscribe (WireGuard) ──
 - **Smart anti-DPI brain:** parallel WireGuard/MASQUE race, per-network memory, failure classification, a real HTTP/HTTPS gate before "connected".
 - **Background by design:** closing the window **destroys the WebView** (≈ zero background GPU/RAM) while the Rust backend and tray keep the tunnel alive. *Quit* in the tray is the only exit.
 - **Single instance:** launching the app again just raises the first window.
+- **Native Rootless Android Client (Android 8.0–16 / API 26–35):** `VpnService` TUN + userspace WireGuard (`boringtun` + `smoltcp`), 3-lane smart routing + AI Mode, per-app split tunneling, live notification speed/disconnect action, Quick Settings tile, Always-On VPN, and APKs for `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `universal`.
 - Persian (RTL) and English (LTR) UI, dark/light theme, bundled Vazirmatn font, one-click diagnostics, live log.
 
 > By design there is **no Tor, Xray/V2Ray, manual config, AI chat, quick presets or auto-start on boot**.
@@ -174,11 +192,22 @@ Aether + Windscribe you ──► Aether ──► Windscribe (WireGuard) ──
 
 Download from [Releases](../../releases) and verify with `SHA256SUMS.txt`.
 
+#### Android (Android 8.0–16, rootless)
+
+Download the `.apk` matching your device from [Releases](../../releases) and verify with `SHA256SUMS.txt`:
+
+- `sepehr-android-arm64-v8a.apk` — recommended for modern 64-bit phones
+- `sepehr-android-armeabi-v7a.apk` — legacy 32-bit ARM devices
+- `sepehr-android-x86_64.apk` — x86_64 emulators & tablets
+- `sepehr-android-universal.apk` — universal build bundling all three ABIs
+
+#### Linux
+
 ```bash
-sudo apt install ./sepehr_0.6.0_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
-sudo dnf install ./sepehr-0.6.0-1.x86_64.rpm               # Fedora
-tar xzf sepehr-0.6.0-linux-x86_64.tar.gz && cd sepehr-0.6.0-linux-x86_64 && sudo ./install.sh
-chmod +x Sepehr-0.6.0-x86_64.AppImage && ./Sepehr-0.6.0-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
+sudo apt install ./sepehr_0.10.0_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
+sudo dnf install ./sepehr-0.10.0-1.x86_64.rpm               # Fedora
+tar xzf sepehr-0.10.0-linux-x86_64.tar.gz && cd sepehr-0.10.0-linux-x86_64 && sudo ./install.sh
+chmod +x Sepehr-0.10.0-x86_64.AppImage && ./Sepehr-0.10.0-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
 ```
 
 The packages enable `sepehr-helper.socket` and add the installing user to the group `sepehr` (log in again once).

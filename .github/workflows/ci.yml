@@ -36,6 +36,9 @@ jobs:
           node --check apps/desktop/ui/app.js
           node --check apps/desktop/ui/i18n.js
           node apps/desktop/ui/check.js
+          node --check apps/android/app/src/main/assets/ui/app.js
+          node --check apps/android/app/src/main/assets/ui/i18n.js
+          node apps/android/app/src/main/assets/ui/check.js
 
   nftables:
     # every ruleset the helper can generate must parse on a real Linux kernel

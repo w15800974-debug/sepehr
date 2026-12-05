@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 
+#[cfg(target_os = "android")]
+pub const EXE_NAME: &str = "libpsiphon.so";
+#[cfg(not(target_os = "android"))]
 pub const EXE_NAME: &str = "psiphon-tunnel-core";
 const TAG: &str = "psiphon";
 const SERVER_ENTRIES: &[u8] = include_bytes!("../../../assets/psiphon/server_entries.txt");

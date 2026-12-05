@@ -1,0 +1,150 @@
+name: Build Sepehr Android APKs
+description: Builds native Android .so libraries and signs release APKs for arm64-v8a, armeabi-v7a, x86_64, and universal.
+inputs:
+  out-dir:
+    description: Output directory for built .apk files
+    required: false
+    default: dist-android
+  keystore-b64:
+    description: Base64-encoded PKCS12/JKS keystore for release APK signing
+    required: false
+    default: ""
+  keystore-pass:
+    description: Keystore password
+    required: false
+    default: ""
+  key-alias:
+    description: Keystore key alias
+    required: false
+    default: ""
+  key-pass:
+    description: Key password (defaults to keystore-pass)
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Install native build dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          build-essential cmake ninja-build nasm clang pkg-config git curl file binutils unzip
+
+    - name: Set up Rust toolchain with Android targets
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy, rustfmt
+        targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+
+    - name: Install cargo-ndk
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-ndk
+
+    - name: Rust cache (Android)
+      uses: Swatinem/rust-cache@v2
+      with:
+        key: android
+
+    - name: Set up Go 1.22 (Psiphon)
+      uses: actions/setup-go@v5
+      with:
+        go-version: "1.22"
+        cache: false
+
+    - name: Set up Node 20 (UI check)
+      uses: actions/setup-node@v4
+      with:
+        node-version: "20"
+
+    - name: Set up Java 17
+      uses: actions/setup-java@v4
+      with:
+        distribution: "temurin"
+        java-version: "17"
+
+    - name: Set up Android SDK & NDK 27
+      uses: android-actions/setup-android@v3
+
+    - name: Install Android platform 35, build-tools 35, and NDK 27.2
+      shell: bash
+      run: |
+        yes | sdkmanager --licenses >/dev/null || true
+        sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+        NDK_PATH="$ANDROID_HOME/ndk/27.2.12479018"
+        echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+        echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+
+    - name: Set up Gradle 8.10.2
+      uses: gradle/actions/setup-gradle@v4
+      with:
+        gradle-version: "8.10.2"
+
+    - name: Check Android mobile UI & sepehr-android unit tests
+      shell: bash
+      run: |
+        node --check apps/android/app/src/main/assets/ui/app.js
+        node --check apps/android/app/src/main/assets/ui/i18n.js
+        node apps/android/app/src/main/assets/ui/check.js
+        cargo test --locked -p sepehr-android
+
+    - name: Build native Android libraries (Aether, Psiphon, hev-socks5-tunnel, sepehr-android)
+      shell: bash
+      run: |
+        chmod +x scripts/build-android-libs.sh
+        ./scripts/build-android-libs.sh
+
+    - name: Prepare Android release signing keystore
+      shell: bash
+      env:
+        SEPEHR_KEYSTORE_B64: ${{ inputs.keystore-b64 }}
+        SEPEHR_KEYSTORE_PASS: ${{ inputs.keystore-pass }}
+        SEPEHR_KEY_ALIAS: ${{ inputs.key-alias }}
+        SEPEHR_KEY_PASS: ${{ inputs.key-pass }}
+      run: |
+        KS_FILE="$RUNNER_TEMP/sepehr-release.jks"
+        if [ -n "$SEPEHR_KEYSTORE_B64" ] && [ -n "$SEPEHR_KEYSTORE_PASS" ] && [ -n "$SEPEHR_KEY_ALIAS" ]; then
+          printf '%s' "$SEPEHR_KEYSTORE_B64" | base64 -d > "$KS_FILE"
+          PASS="$SEPEHR_KEYSTORE_PASS"
+          ALIAS="$SEPEHR_KEY_ALIAS"
+          KPASS="${SEPEHR_KEY_PASS:-$SEPEHR_KEYSTORE_PASS}"
+        else
+          echo "SEPEHR_KEYSTORE_* secrets not set; generating ephemeral release keystore so APK is installable on real devices."
+          PASS="sepehr-ci-release"
+          ALIAS="sepehr"
+          KPASS="$PASS"
+          rm -f "$KS_FILE"
+          keytool -genkeypair -v -keystore "$KS_FILE" -storetype PKCS12 \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias "$ALIAS" -storepass "$PASS" -keypass "$KPASS" \
+            -dname "CN=Sepehr, O=Sepehr Project, C=IR" >/dev/null 2>&1
+        fi
+        echo "SEPEHR_KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+        echo "SEPEHR_KEYSTORE_PASS=$PASS" >> "$GITHUB_ENV"
+        echo "SEPEHR_KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+        echo "SEPEHR_KEY_PASS=$KPASS" >> "$GITHUB_ENV"
+
+    - name: Assemble signed Android APKs
+      shell: bash
+      run: |
+        cd apps/android
+        gradle :app:assembleRelease --no-daemon --stacktrace
+
+    - name: Collect and verify APKs
+      shell: bash
+      run: |
+        OUT="${{ inputs.out-dir }}"
+        mkdir -p "$OUT"
+        APK_DIR="apps/android/app/build/outputs/apk/release"
+        ls -la "$APK_DIR"
+        for abi in arm64-v8a armeabi-v7a x86_64 universal; do
+          src="$APK_DIR/app-${abi}-release.apk"
+          dst="$OUT/sepehr-android-${abi}.apk"
+          test -s "$src"
+          cp "$src" "$dst"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$dst"
+        done
+        rm -f "${SEPEHR_KEYSTORE_PATH:-}"
+        ( cd "$OUT" && sha256sum *.apk > SHA256SUMS-android.txt )
+        ls -lh "$OUT"

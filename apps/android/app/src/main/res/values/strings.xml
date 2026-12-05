@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sepehr</string>
+    <string name="tile_label">Sepehr</string>
+    <string name="notif_channel_name">Sepehr VPN</string>
+    <string name="notif_channel_desc">Shows live tunnel status, speed, and quick disconnect control</string>
+    <string name="notif_disconnect">Disconnect</string>
+    <string name="notif_connecting">Connecting…</string>
+    <string name="notif_connected">Connected</string>
+    <string name="notif_reconnecting">Reconnecting…</string>
+    <string name="notif_disconnecting">Disconnecting…</string>
+    <string name="notif_error">Connection error</string>
+    <string name="notif_idle">Disconnected</string>
+</resources>

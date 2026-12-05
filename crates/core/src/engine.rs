@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
+#[cfg(target_os = "android")]
+pub const EXE_NAME: &str = "libaether.so";
+#[cfg(not(target_os = "android"))]
 pub const EXE_NAME: &str = "aether";
 const TAG: &str = "aether";
 
@@ -44,6 +47,7 @@ impl EngineSpec {
             "-4".into(),
             "--quick-reconnect".into(),
         ]);
+        #[cfg(not(target_os = "android"))]
         if let Some(m) = self.mark {
             a.push("--mark".into());
             a.push(format!("0x{m:x}"));

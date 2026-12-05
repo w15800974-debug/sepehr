@@ -12,16 +12,24 @@
 //! * System proxy: the userspace engine; its SOCKS5 port is the bridge's egress.
 //! * Port fallback: the chosen port first, then the other WireGuard ports of Windscribe.
 use crate::config::{Mode, Settings};
+#[cfg(target_os = "linux")]
 use crate::ipc::{self, Request, UpParams, WgParams};
+use crate::log;
 use crate::routes::RouteIndex;
 use crate::wgstack::WgUser;
 use crate::wgudp::{Relay, Upstream};
 use crate::windscribe::{Api, IkeConfig, Route, WgConfig, WG_PORTS};
 use crate::wsproto::{self, Decision, Protocol};
-use crate::{log, FWMARK};
+#[cfg(target_os = "linux")]
+use crate::FWMARK;
 use anyhow::{anyhow, bail, Result};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+pub type HelperRef<'a> = Option<&'a mut ipc::Client>;
+#[cfg(not(target_os = "linux"))]
+pub type HelperRef<'a> = Option<&'a mut ()>;
 
 const TAG: &str = "windscribe";
 /// Interface name of the Kernel WireGuard device.
@@ -175,21 +183,28 @@ pub fn probe_ports(first: u16, cached: Option<u16>) -> Vec<u16> {
 }
 
 /// Is the Kernel WireGuard path worth trying at all? (`wg` installed and the module
-/// present or loadable). A `false` skips the helper round trip entirely.
+/// present or loadable on Linux; always false on Android).
 pub fn kernel_possible() -> bool {
-    if crate::paths::find_binary("wg").is_none() {
-        return false;
+    #[cfg(target_os = "android")]
+    {
+        false
     }
-    if std::path::Path::new("/sys/module/wireguard").exists() {
-        return true;
+    #[cfg(not(target_os = "android"))]
+    {
+        if crate::paths::find_binary("wg").is_none() {
+            return false;
+        }
+        if std::path::Path::new("/sys/module/wireguard").exists() {
+            return true;
+        }
+        std::process::Command::new("modinfo")
+            .arg("wireguard")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
     }
-    std::process::Command::new("modinfo")
-        .arg("wireguard")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 /// Did the helper's error mean "no Kernel WireGuard here" (so the userspace engine may take over)?
@@ -237,6 +252,7 @@ pub fn local_dns_port(settings: &Settings, tunnel_dns: &str, via_aether: bool) -
 
 /// Parameters for the helper's Kernel WireGuard backend. `endpoint` is the node itself
 /// (direct) or the local relay (through Aether).
+#[cfg(target_os = "linux")]
 pub fn kernel_params(
     settings: &Settings,
     cfg: &WgConfig,
@@ -270,6 +286,7 @@ pub fn kernel_params(
 }
 
 /// Parameters for the helper's IKEv2 backend (`sepehrike0`). Windscribe alone, TUN only.
+#[cfg(target_os = "linux")]
 pub fn ike_params(settings: &Settings, cfg: &IkeConfig) -> UpParams {
     UpParams {
         relay_socks: String::new(),
@@ -581,6 +598,7 @@ async fn start_userspace_ports(
 
 /// Bring `sepehrwg0` up through the helper and wait for the handshake, trying the
 /// alternative ports. Returns the working port. On any failure the interface is removed.
+#[cfg(target_os = "linux")]
 pub async fn start_kernel(
     helper: &mut ipc::Client,
     settings: &Settings,
@@ -590,6 +608,7 @@ pub async fn start_kernel(
     start_kernel_ports(helper, settings, cfg, relay, &ordered_ports(settings)).await
 }
 
+#[cfg(target_os = "linux")]
 async fn start_kernel_ports(
     helper: &mut ipc::Client,
     settings: &Settings,
@@ -708,12 +727,13 @@ pub fn kernel_allowed(settings: &Settings, via_aether: bool) -> bool {
             == crate::routes::SmartState::ThreeLane)
 }
 
-/// The WireGuard path: Kernel WireGuard in TUN mode, the userspace engine otherwise or as fallback.
+/// The WireGuard path: Kernel WireGuard in TUN mode on Linux, the userspace engine otherwise or as fallback.
+#[allow(unused_variables)]
 async fn connect_wg(
     settings: &Settings,
     cfg: WgConfig,
     aether: Option<SocketAddr>,
-    helper: Option<&mut ipc::Client>,
+    helper: HelperRef<'_>,
     tun: bool,
     probed_port: Option<u16>,
 ) -> Result<WsLive> {
@@ -724,56 +744,59 @@ async fn connect_wg(
         (cfg, probed_port)
     };
     let ports = ports_with_preferred(ordered_ports(settings), probed_port);
-    let kernel_ok = kernel_allowed(settings, aether.is_some());
-    if tun && !kernel_ok {
-        log::info(
-            TAG,
-            "smart lanes (AI Mode / Aether / Clean-IP rules): using the userspace WireGuard engine behind the bridge so every lane works in TUN",
-        );
-    }
-    if tun && kernel_ok {
-        if let Some(h) = helper {
-            if kernel_possible() {
-                let relay = match aether {
-                    Some(a) => {
-                        Some(Relay::start(Upstream::Socks5(a), cfg.endpoint_ip, cfg.port).await?)
-                    }
-                    None => None,
-                };
-                match start_kernel_ports(h, settings, &cfg, relay.as_ref(), &ports).await {
-                    Ok(port) => {
-                        return Ok(WsLive {
-                            cfg: cfg.with_port(port),
-                            kernel: true,
-                            relay,
-                            user: None,
-                            port,
-                            location,
-                            ike: false,
-                            notice: None,
-                        })
-                    }
-                    Err(e) if kernel_unavailable(&format!("{e:#}")) => {
-                        log::warn(
-                            TAG,
-                            "Kernel WireGuard is unavailable; falling back to the userspace engine",
-                        );
-                        if let Some(r) = relay {
-                            r.stop();
+    #[cfg(target_os = "linux")]
+    {
+        let kernel_ok = kernel_allowed(settings, aether.is_some());
+        if tun && !kernel_ok {
+            log::info(
+                TAG,
+                "smart lanes (AI Mode / Aether / Clean-IP rules): using the userspace WireGuard engine behind the bridge so every lane works in TUN",
+            );
+        }
+        if tun && kernel_ok {
+            if let Some(h) = helper {
+                if kernel_possible() {
+                    let relay = match aether {
+                        Some(a) => Some(
+                            Relay::start(Upstream::Socks5(a), cfg.endpoint_ip, cfg.port).await?,
+                        ),
+                        None => None,
+                    };
+                    match start_kernel_ports(h, settings, &cfg, relay.as_ref(), &ports).await {
+                        Ok(port) => {
+                            return Ok(WsLive {
+                                cfg: cfg.with_port(port),
+                                kernel: true,
+                                relay,
+                                user: None,
+                                port,
+                                location,
+                                ike: false,
+                                notice: None,
+                            })
+                        }
+                        Err(e) if kernel_unavailable(&format!("{e:#}")) => {
+                            log::warn(
+                                TAG,
+                                "Kernel WireGuard is unavailable; falling back to the userspace engine",
+                            );
+                            if let Some(r) = relay {
+                                r.stop();
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(r) = relay {
+                                r.stop();
+                            }
+                            return Err(e);
                         }
                     }
-                    Err(e) => {
-                        if let Some(r) = relay {
-                            r.stop();
-                        }
-                        return Err(e);
-                    }
+                } else {
+                    log::warn(
+                        TAG,
+                        "Kernel WireGuard is not available here (no `wg` or module); using the userspace engine",
+                    );
                 }
-            } else {
-                log::warn(
-                    TAG,
-                    "Kernel WireGuard is not available here (no `wg` or module); using the userspace engine",
-                );
             }
         }
     }
@@ -791,6 +814,7 @@ async fn connect_wg(
 }
 
 /// Bring `sepehrike0` up through the helper (strongSwan). On failure the interface is removed.
+#[cfg(target_os = "linux")]
 pub async fn start_ike(
     helper: &mut ipc::Client,
     settings: &Settings,
@@ -805,6 +829,7 @@ pub async fn start_ike(
 
 /// Everything the IKEv2 stage has to offer to the session: no WireGuard keys, so `cfg` only
 /// carries the node (for the status line and the tunnel DNS).
+#[cfg(target_os = "linux")]
 fn ike_live(cfg: &IkeConfig) -> WsLive {
     WsLive {
         cfg: WgConfig {
@@ -843,14 +868,14 @@ pub fn attempt_order(first: Protocol, ike_possible: bool) -> Vec<Protocol> {
 pub async fn connect(
     settings: &Settings,
     aether: Option<SocketAddr>,
-    helper: Option<&mut ipc::Client>,
+    helper: HelperRef<'_>,
     tun: bool,
 ) -> Result<WsLive> {
     let mut helper = helper;
     let pref = Protocol::parse(&settings.windscribe_protocol);
     let kernel_ok = kernel_allowed(settings, aether.is_some());
     let ctx = wsproto::Context {
-        tun: tun && helper.is_some(),
+        tun: tun && helper.is_some() && cfg!(target_os = "linux"),
         use_aether: aether.is_some() || !kernel_ok,
         strongswan: wsproto::strongswan_installed(),
     };
@@ -946,10 +971,18 @@ pub async fn connect(
     for (i, proto) in order.iter().enumerate() {
         let attempt = match proto {
             Protocol::Ikev2 => {
-                let (Some(h), Some(ike)) = (helper.as_deref_mut(), ike_cfg.as_ref()) else {
+                #[cfg(target_os = "linux")]
+                {
+                    let (Some(h), Some(ike)) = (helper.as_deref_mut(), ike_cfg.as_ref()) else {
+                        continue;
+                    };
+                    start_ike(h, settings, ike).await.map(|_| ike_live(ike))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = &ike_cfg;
                     continue;
-                };
-                start_ike(h, settings, ike).await.map(|_| ike_live(ike))
+                }
             }
             _ => {
                 if wg_cfg.is_none() {
@@ -1024,6 +1057,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn kernel_params_use_sepehrwg0_mtu_1420_and_the_fwmark() {
         let s = Settings::default();
@@ -1048,6 +1082,7 @@ mod tests {
         assert!(!dbg.contains(&c.private_key));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn through_aether_the_endpoint_is_the_local_relay_and_mtu_1280() {
         let s = Settings {
@@ -1230,6 +1265,7 @@ mod tests {
         assert!(e.contains("did not answer on any WireGuard port"), "{e}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_tunnel_resolver_comes_from_the_server_answer_and_cannot_be_a_bypassed_lan_address() {
         // REGRESSION (v0.4.3): the API's resolver (10.255.255.3 here) was ignored for the constant 10.255.255.1
@@ -1242,6 +1278,7 @@ mod tests {
         assert!(p.bypass_cidrs.contains(&"10.0.0.0/8".to_string()));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn ike_parameters_carry_the_node_credentials_dns_and_no_wireguard() {
         let ike = IkeConfig {
@@ -1371,6 +1408,7 @@ mod tests {
         assert_eq!(local_dns_port(&all, "not-an-ip", false), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn kernel_and_ike_parameters_carry_the_local_dns_port() {
         let s = Settings::default();

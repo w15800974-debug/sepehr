@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">سپهر</string>
+    <string name="tile_label">سپهر</string>
+    <string name="notif_channel_name">تونل سپهر</string>
+    <string name="notif_channel_desc">نمایش وضعیت زندهٔ اتصال، سرعت لحظه‌ای و دکمهٔ قطع سریع</string>
+    <string name="notif_disconnect">قطع اتصال</string>
+    <string name="notif_connecting">در حال اتصال…</string>
+    <string name="notif_connected">متصل</string>
+    <string name="notif_reconnecting">اتصال مجدد…</string>
+    <string name="notif_disconnecting">در حال قطع…</string>
+    <string name="notif_error">خطای اتصال</string>
+    <string name="notif_idle">قطع</string>
+</resources>

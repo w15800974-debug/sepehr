@@ -114,6 +114,8 @@ pub struct Settings {
     /// (The Direct lane's own list is `split_direct_domains`, unchanged since v0.5.x.)
     pub route_aether_domains: Vec<String>,
     pub route_clean_domains: Vec<String>,
+    /// Split tunnelling (Android): package names (`com.example.app`) whose traffic skips the VPN.
+    pub split_bypass_packages: Vec<String>,
     /// v0.6.1: in `aether_windscribe` with three-lane routing (AI Mode / Clean-IP rules), connect
     /// Windscribe directly (`true`, default: lower ping and no double tunnel while Aether runs
     /// alongside) instead of tunnelling Windscribe through Aether (`false`).
@@ -156,6 +158,7 @@ impl Default for Settings {
             route_aether_defaults: false,
             route_aether_domains: vec![],
             route_clean_domains: vec![],
+            split_bypass_packages: vec![],
             windscribe_direct_clean: true,
         }
     }
@@ -188,6 +191,8 @@ impl Settings {
         self.route_aether_domains.truncate(MAX_ROUTE_DOMAINS);
         self.route_clean_domains = clean_domains(&self.route_clean_domains);
         self.route_clean_domains.truncate(MAX_ROUTE_DOMAINS);
+        self.split_bypass_packages = clean_packages(&self.split_bypass_packages);
+        self.split_bypass_packages.truncate(MAX_ROUTE_DOMAINS);
         let mut seen_dns = std::collections::HashSet::new();
         self.dns_servers
             .retain(|d| d.parse::<std::net::Ipv4Addr>().is_ok() && seen_dns.insert(d.clone()));
@@ -272,6 +277,29 @@ pub fn clean_domains(list: &[String]) -> Vec<String> {
                 && seen.insert(d.clone())
         })
         .collect()
+}
+
+/// De-duplicated, syntactically valid Android application package names.
+pub fn clean_packages(list: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    list.iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| valid_package_name(p) && seen.insert(p.clone()))
+        .collect()
+}
+
+pub fn valid_package_name(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 128
+        && p.contains('.')
+        && !p.starts_with('.')
+        && !p.ends_with('.')
+        && !p.contains("..")
+        && p.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
 }
 
 pub fn valid_cidr(c: &str) -> bool {
@@ -627,5 +655,26 @@ mod tests {
         let loaded: Settings = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
         assert_eq!(loaded.lan_password, "secret-password");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_bypass_packages_validates_and_deduplicates() {
+        let s = Settings {
+            split_bypass_packages: vec![
+                " com.example.bank ".into(),
+                "com.example.bank".into(),
+                "bad package!".into(),
+                "no_dots".into(),
+                "1starts.with.digit".into(),
+                "ir.mci.ecareapp".into(),
+                ".leading.dot".into(),
+            ],
+            ..Default::default()
+        }
+        .sanitize();
+        assert_eq!(
+            s.split_bypass_packages,
+            vec!["com.example.bank", "ir.mci.ecareapp"]
+        );
     }
 }

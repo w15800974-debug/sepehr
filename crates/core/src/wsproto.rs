@@ -43,17 +43,24 @@ impl Protocol {
 
 /// Is strongSwan's `swanctl` installed? (`sbin` is often missing from a user's `PATH`.)
 pub fn strongswan_installed() -> bool {
-    [
-        "/usr/sbin",
-        "/usr/bin",
-        "/sbin",
-        "/bin",
-        "/usr/local/sbin",
-        "/usr/local/bin",
-    ]
-    .iter()
-    .any(|d| std::path::Path::new(d).join("swanctl").is_file())
-        || crate::paths::find_binary("swanctl").is_some()
+    #[cfg(target_os = "android")]
+    {
+        false
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        [
+            "/usr/sbin",
+            "/usr/bin",
+            "/sbin",
+            "/bin",
+            "/usr/local/sbin",
+            "/usr/local/bin",
+        ]
+        .iter()
+        .any(|d| std::path::Path::new(d).join("swanctl").is_file())
+            || crate::paths::find_binary("swanctl").is_some()
+    }
 }
 
 /// Exact packages to install, per distribution family (shown to the user).

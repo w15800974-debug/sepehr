@@ -1,0 +1,247 @@
+//! Coordinated Rust <-> Kotlin `VpnService` TUN lifecycle bridge.
+//!
+//! Avoids JVM thread attachment callbacks by letting `SepehrVpnService` poll/block on
+//! `await_event` in an IO thread and respond with `attach_tun_fd` / `ack_down`.
+use crate::hev::HevRunner;
+use anyhow::{anyhow, Result};
+use sepehr_core::SHIM_PORT;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "android")]
+use std::sync::Arc;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunEvent {
+    Up(u32),
+    Down,
+    Exit,
+}
+
+impl TunEvent {
+    pub fn wire_string(&self) -> String {
+        match self {
+            TunEvent::Up(mtu) => format!("up:{mtu}"),
+            TunEvent::Down => "down".into(),
+            TunEvent::Exit => "exit".into(),
+        }
+    }
+}
+
+pub struct TunCoordinator {
+    native_lib_dir: Mutex<Option<PathBuf>>,
+    queue: Mutex<VecDeque<TunEvent>>,
+    queue_cv: Condvar,
+    up_result: Mutex<Option<Result<(), String>>>,
+    up_cv: Condvar,
+    down_done: Mutex<bool>,
+    down_cv: Condvar,
+    hev: Mutex<HevRunner>,
+    alive: AtomicBool,
+}
+
+impl Default for TunCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TunCoordinator {
+    pub fn new() -> Self {
+        Self {
+            native_lib_dir: Mutex::new(None),
+            queue: Mutex::new(VecDeque::new()),
+            queue_cv: Condvar::new(),
+            up_result: Mutex::new(None),
+            up_cv: Condvar::new(),
+            down_done: Mutex::new(false),
+            down_cv: Condvar::new(),
+            hev: Mutex::new(HevRunner::new()),
+            alive: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_native_lib_dir(&self, dir: PathBuf) {
+        *self
+            .native_lib_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(dir);
+    }
+
+    fn push_event(&self, ev: TunEvent) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(ev);
+        self.queue_cv.notify_all();
+    }
+
+    pub fn clear_events(&self) {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.up_result.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.down_done.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+
+    /// Blocks up to `timeout` waiting for the next TUN lifecycle command for `SepehrVpnService`.
+    pub fn await_event(&self, timeout: Duration) -> Option<TunEvent> {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            let (guard, _) = self
+                .queue_cv
+                .wait_timeout(q, timeout)
+                .unwrap_or_else(|e| e.into_inner());
+            q = guard;
+        }
+        q.pop_front()
+    }
+
+    /// Request Kotlin `VpnService.Builder.establish()` and launch `hev-socks5-tunnel`.
+    pub fn request_up(&self, mtu: u32) -> Result<()> {
+        *self.up_result.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.push_event(TunEvent::Up(mtu));
+        let mut guard = self.up_result.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while guard.is_none() {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(anyhow!("timed out waiting for Android VpnService TUN"));
+            }
+            let (g, _) = self
+                .up_cv
+                .wait_timeout(guard, left)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+        match guard.take().unwrap() {
+            Ok(()) => {
+                self.alive.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(e) => Err(anyhow!(e)),
+        }
+    }
+
+    /// Called by Kotlin after `establish()` yields `tun_fd` (`< 0` signals permission/setup failure).
+    pub fn attach_tun_fd(&self, mtu: u32, tun_fd: i32, err_msg: &str) -> Result<()> {
+        let res = if tun_fd < 0 {
+            Err(if err_msg.is_empty() {
+                "VpnService.Builder.establish() returned null".to_string()
+            } else {
+                err_msg.to_string()
+            })
+        } else {
+            let dir = self
+                .native_lib_dir
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut hev = self.hev.lock().unwrap_or_else(|e| e.into_inner());
+            hev.start(dir.as_ref(), mtu, SHIM_PORT, tun_fd)
+                .map_err(|e| format!("{e:#}"))
+        };
+        let out = res.clone().map_err(|e| anyhow!(e));
+        *self.up_result.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+        self.up_cv.notify_all();
+        out
+    }
+
+    /// Stop `hev-socks5-tunnel` and ask Kotlin to close `ParcelFileDescriptor`.
+    pub fn request_down(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.hev.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        *self.down_done.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.push_event(TunEvent::Down);
+        let mut guard = self.down_done.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !*guard {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (g, _) = self
+                .down_cv
+                .wait_timeout(guard, left)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+    }
+
+    pub fn ack_down(&self) {
+        *self.down_done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.down_cv.notify_all();
+    }
+
+    pub fn signal_exit(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.hev.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        self.push_event(TunEvent::Exit);
+    }
+
+    pub fn mark_revoked(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.hev.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        *self.up_result.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Err("VPN permission was revoked".to_string()));
+        self.up_cv.notify_all();
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+            && self
+                .hev
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_running()
+    }
+}
+
+#[cfg(target_os = "android")]
+pub struct AndroidTunAdapter {
+    pub coord: Arc<TunCoordinator>,
+}
+
+#[cfg(target_os = "android")]
+impl sepehr_core::session::AndroidTun for AndroidTunAdapter {
+    fn start(&self, mtu: u32) -> Result<()> {
+        tokio::task::block_in_place(|| self.coord.request_up(mtu))
+    }
+
+    fn stop(&self) {
+        tokio::task::block_in_place(|| self.coord.request_down());
+    }
+
+    fn is_alive(&self) -> bool {
+        self.coord.is_alive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn coordinator_up_and_down_handshake() {
+        let coord = Arc::new(TunCoordinator::new());
+        let c2 = coord.clone();
+        let h = std::thread::spawn(move || {
+            let ev = c2.await_event(Duration::from_secs(2)).unwrap();
+            assert_eq!(ev, TunEvent::Up(1280));
+            assert_eq!(ev.wire_string(), "up:1280");
+            c2.attach_tun_fd(1280, 99, "").unwrap();
+        });
+        coord.request_up(1280).unwrap();
+        h.join().unwrap();
+        assert!(coord.is_alive());
+
+        let c3 = coord.clone();
+        let h2 = std::thread::spawn(move || {
+            let ev = c3.await_event(Duration::from_secs(2)).unwrap();
+            assert_eq!(ev, TunEvent::Down);
+            c3.ack_down();
+        });
+        coord.request_down();
+        h2.join().unwrap();
+        assert!(!coord.is_alive());
+    }
+}

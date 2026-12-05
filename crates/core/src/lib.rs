@@ -7,18 +7,22 @@
 //!   TUN  ──► hev-socks5-tunnel ──► tunshim (DNS-over-TCP, no AAAA, QUIC reject) ──► same egress
 //! ```
 //!
-//! Linux only: there is deliberately no Windows or macOS code in here.
+//! Cross-platform core supporting desktop Linux and unprivileged Android VPN (`VpnService`).
 #![allow(clippy::too_many_arguments)]
 
 pub mod bridge;
 pub mod config;
+#[cfg(target_os = "linux")]
 pub mod control;
 pub mod diagnose;
 pub mod dns;
 pub mod engine;
+#[cfg(target_os = "linux")]
 pub mod ikesetup;
+#[cfg(target_os = "linux")]
 pub mod ipc;
 pub mod lan;
+#[cfg(target_os = "linux")]
 pub mod localdns;
 pub mod log;
 pub mod memory;
@@ -32,8 +36,10 @@ pub mod routes;
 pub mod session;
 pub mod signals;
 pub mod socks;
+#[cfg(target_os = "linux")]
 pub mod sysproxy;
 pub mod tunshim;
+#[cfg(target_os = "linux")]
 pub mod updater;
 pub mod uplink;
 pub mod wgstack;

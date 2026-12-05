@@ -103,16 +103,44 @@ impl Memory {
     }
 }
 
-/// Identify the current network: default route interface + gateway.
+static ANDROID_NET_KEY: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Record the active network fingerprint supplied by Android's `ConnectivityManager`.
+pub fn set_network_key(key: &str) {
+    let clean = key.trim();
+    *ANDROID_NET_KEY.write().unwrap_or_else(|e| e.into_inner()) =
+        (!clean.is_empty()).then(|| clean.to_string());
+}
+
+/// Identify the current network: default route interface + gateway on Linux, or
+/// the network key reported by Android's `ConnectivityManager`.
 pub fn network_key() -> String {
-    let route = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
-    for line in route.lines().skip(1) {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() > 2 && f[1] == "00000000" && f[0] != crate::TUN_NAME {
-            return format!("{}@{}", f[0], f[2]);
-        }
+    #[cfg(target_os = "android")]
+    {
+        ANDROID_NET_KEY
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| "android".into())
     }
-    "unknown".into()
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Some(k) = ANDROID_NET_KEY
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return k;
+        }
+        let route = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+        for line in route.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() > 2 && f[1] == "00000000" && f[0] != crate::TUN_NAME {
+                return format!("{}@{}", f[0], f[2]);
+            }
+        }
+        "unknown".into()
+    }
 }
 
 #[cfg(test)]

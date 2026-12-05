@@ -101,6 +101,7 @@ pub fn summarize_pings(samples: &[Option<f64>]) -> Option<(f64, f64, f64)> {
 }
 
 /// Is the current user allowed to use `sepehr-helper` (member of `sepehr` or root)?
+#[cfg(target_os = "linux")]
 fn helper_access() -> (bool, String) {
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
@@ -134,6 +135,7 @@ fn helper_access() -> (bool, String) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn aether_has_cap() -> (bool, String) {
     let Some(bin) = paths::find_binary(engine::EXE_NAME) else {
         return (false, "aether not found".into());
@@ -154,6 +156,7 @@ fn aether_has_cap() -> (bool, String) {
 }
 
 /// Ask the virtual resolver (198.18.0.2) a real question: proves DNS works in TUN mode.
+#[cfg(target_os = "linux")]
 fn virtual_resolver_answers() -> bool {
     use std::net::UdpSocket;
     let Ok(s) = UdpSocket::bind("0.0.0.0:0") else {
@@ -168,6 +171,7 @@ fn virtual_resolver_answers() -> bool {
     matches!(s.recv_from(&mut b), Ok((n, _)) if n >= 12 && b[3] & 0x0F == 0)
 }
 
+#[cfg(target_os = "linux")]
 fn system_dns_points_at_tunnel() -> bool {
     let v = crate::tunshim::VIRTUAL_DNS.to_string();
     if std::fs::read_to_string("/etc/resolv.conf")
@@ -193,7 +197,14 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
         format!("{}", data.display()),
     );
 
-    for (bin, need) in [
+    #[cfg(target_os = "android")]
+    let bins = [
+        (engine::EXE_NAME, true),
+        (crate::psiphon::EXE_NAME, true),
+        ("libhev_socks5_tunnel.so", true),
+    ];
+    #[cfg(not(target_os = "android"))]
+    let bins = [
         (engine::EXE_NAME, true),
         (crate::psiphon::EXE_NAME, true),
         ("hev-socks5-tunnel", false),
@@ -201,7 +212,8 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
         ("ip", false),
         ("nft", false),
         ("pkexec", false),
-    ] {
+    ];
+    for (bin, need) in bins {
         let p = paths::find_binary(bin);
         r.add(
             &format!("binary: {bin}"),
@@ -317,50 +329,66 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
     }
 
     // DNS leak test + helper / capability state
-    if std::path::Path::new(&format!("/sys/class/net/{}", crate::TUN_NAME)).exists() {
-        let answers = tokio::task::spawn_blocking(virtual_resolver_answers)
-            .await
-            .unwrap_or(false);
+    #[cfg(target_os = "linux")]
+    {
+        if std::path::Path::new(&format!("/sys/class/net/{}", crate::TUN_NAME)).exists() {
+            let answers = tokio::task::spawn_blocking(virtual_resolver_answers)
+                .await
+                .unwrap_or(false);
+            r.add(
+                "virtual resolver (198.18.0.2)",
+                answers,
+                if answers {
+                    "answers inside the tunnel"
+                } else {
+                    "no answer — DNS would be dead system-wide; reconnect"
+                },
+            );
+            let points = system_dns_points_at_tunnel();
+            r.add(
+                "DNS leak (TUN)",
+                points,
+                if points {
+                    "system resolver is the tunnel's resolver: queries cannot leave outside"
+                } else {
+                    "the system resolver is NOT the tunnel's: DNS may leak"
+                },
+            );
+        } else if bridge.is_some() {
+            r.add(
+                "DNS leak (proxy)",
+                true,
+                "proxy-aware apps send domain names to the proxy; other apps use the system resolver — use TUN mode for full coverage",
+            );
+        }
+        let (acc_ok, acc) = helper_access();
+        r.add("helper access (group sepehr)", acc_ok, acc);
+        let socket_ok = std::path::Path::new(crate::ipc::HELPER_SOCKET).exists();
         r.add(
-            "virtual resolver (198.18.0.2)",
-            answers,
-            if answers {
-                "answers inside the tunnel"
+            "sepehr-helper.socket",
+            socket_ok,
+            if socket_ok {
+                "listening"
             } else {
-                "no answer — DNS would be dead system-wide; reconnect"
+                "not active — run: sudo systemctl enable --now sepehr-helper.socket"
             },
         );
-        let points = system_dns_points_at_tunnel();
+        let (cap_ok, cap) = aether_has_cap();
+        r.add("setcap (aether --mark)", cap_ok, cap);
+    }
+
+    #[cfg(target_os = "android")]
+    {
         r.add(
-            "DNS leak (TUN)",
-            points,
-            if points {
-                "system resolver is the tunnel's resolver: queries cannot leave outside"
+            "DNS & TUN protection",
+            bridge.is_some(),
+            if bridge.is_some() {
+                "Android VpnService virtual DNS (198.18.0.2) + IPv6 sinkhole active"
             } else {
-                "the system resolver is NOT the tunnel's: DNS may leak"
+                "connect to establish Android VpnService TUN"
             },
-        );
-    } else if bridge.is_some() {
-        r.add(
-            "DNS leak (proxy)",
-            true,
-            "proxy-aware apps send domain names to the proxy; other apps use the system resolver — use TUN mode for full coverage",
         );
     }
-    let (acc_ok, acc) = helper_access();
-    r.add("helper access (group sepehr)", acc_ok, acc);
-    let socket_ok = std::path::Path::new(crate::ipc::HELPER_SOCKET).exists();
-    r.add(
-        "sepehr-helper.socket",
-        socket_ok,
-        if socket_ok {
-            "listening"
-        } else {
-            "not active — run: sudo systemctl enable --now sepehr-helper.socket"
-        },
-    );
-    let (cap_ok, cap) = aether_has_cap();
-    r.add("setcap (aether --mark)", cap_ok, cap);
 
     // WebRTC / STUN
     let leaks = tokio::task::spawn_blocking(stun_reachable_directly)
@@ -371,6 +399,7 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
         !leaks || bridge.is_none(),
         if leaks { "UDP to a STUN server leaves directly — a browser's WebRTC can reveal your real IP. Enable the anti-WebRTC option (blocks STUN/TURN for your user) or use TUN mode." } else { "no direct UDP STUN reply (WebRTC cannot learn your real address)" },
     );
+    #[cfg(target_os = "linux")]
     r.add(
         "system proxy backup",
         true,
@@ -399,6 +428,7 @@ mod tests {
         assert_eq!(summarize_pings(&[None, None]).unwrap().2, 100.0);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn helper_access_never_panics() {
         let _ = helper_access();

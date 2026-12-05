@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Builds the four Android native binaries/libraries into apps/android/app/src/main/jniLibs/<abi>/:
+#   1. libaether.so           (Rust, CluvexStudio/Aether v2.4.0, PIE executable for nativeLibraryDir)
+#   2. libpsiphon.so          (Go CGO + NDK clang, CluvexStudio/psiphon-tunnel-core ConsoleClient)
+#   3. libhev_socks5_tunnel.so (C, heiher/hev-socks5-tunnel v2.20.0, shared library with C symbols)
+#   4. libsepehr_android.so   (Rust, crates/sepehr-android cdylib JNI bridge)
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+JNI_DIR="${JNI_DIR:-$ROOT_DIR/apps/android/app/src/main/jniLibs}"
+OUT_META="${OUT_META:-$ROOT_DIR/dist-in}"
+
+AETHER_TAG="${AETHER_TAG:-v2.4.0}"
+PSIPHON_COMMIT="${PSIPHON_COMMIT:-83aa73b9b982e7421e00117f5b0c5aceb5dda452}"
+HEV_TAG="${HEV_TAG:-2.20.0}"
+
+NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+  echo "ANDROID_NDK_HOME is missing or invalid: '$NDK'" >&2
+  exit 1
+fi
+export ANDROID_NDK_HOME="$NDK"
+
+TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+STRIP="$TOOLCHAIN/bin/llvm-strip"
+NM="$TOOLCHAIN/bin/llvm-nm"
+if [ ! -x "$STRIP" ]; then
+  echo "llvm-strip not found at $STRIP" >&2
+  exit 1
+fi
+
+mkdir -p "$OUT_META"
+for abi in arm64-v8a armeabi-v7a x86_64; do
+  mkdir -p "$JNI_DIR/$abi"
+done
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+# Enforce 16 KB ELF alignment for Android 15/16 compatibility on all Rust targets.
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+
+echo "::group::1/4 Building libaether.so ($AETHER_TAG)"
+git clone --quiet --depth 1 --branch "$AETHER_TAG" https://github.com/CluvexStudio/Aether.git "$WORK/aether-repo"
+git -C "$WORK/aether-repo" rev-parse HEAD > "$OUT_META/aether.commit"
+cp "$WORK/aether-repo/LICENSE" "$OUT_META/aether.LICENSE"
+(
+  cd "$WORK/aether-repo/aether"
+  cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -p 26 build --release --locked
+)
+install -m755 "$WORK/aether-repo/aether/target/aarch64-linux-android/release/aether" "$JNI_DIR/arm64-v8a/libaether.so"
+install -m755 "$WORK/aether-repo/aether/target/armv7-linux-androideabi/release/aether" "$JNI_DIR/armeabi-v7a/libaether.so"
+install -m755 "$WORK/aether-repo/aether/target/x86_64-linux-android/release/aether" "$JNI_DIR/x86_64/libaether.so"
+echo "::endgroup::"
+
+echo "::group::2/4 Building libpsiphon.so ($PSIPHON_COMMIT)"
+git clone --quiet --depth 50 --branch shirokhorshid https://github.com/CluvexStudio/psiphon-tunnel-core.git "$WORK/psiphon"
+git -C "$WORK/psiphon" checkout --quiet "$PSIPHON_COMMIT" 2>/dev/null || echo "pinned commit not in shallow history, using shirokhorshid head"
+git -C "$WORK/psiphon" rev-parse HEAD > "$OUT_META/psiphon.commit"
+cp "$WORK/psiphon/LICENSE" "$OUT_META/psiphon.LICENSE" 2>/dev/null || true
+
+build_psi() {
+  local abi="$1" goarch="$2" cc="$3" goarm="$4"
+  (
+    cd "$WORK/psiphon"
+    if [ -n "$goarm" ]; then export GOARM="$goarm"; else unset GOARM || true; fi
+    CGO_ENABLED=1 GOOS=android GOARCH="$goarch" CC="$cc" GOFLAGS=-mod=vendor \
+      go build -trimpath -ldflags "-s -w -extldflags=-Wl,-z,max-page-size=16384" \
+      -o "$JNI_DIR/$abi/libpsiphon.so" ./ConsoleClient
+  )
+}
+build_psi "arm64-v8a"   "arm64" "$TOOLCHAIN/bin/aarch64-linux-android26-clang" ""
+build_psi "armeabi-v7a" "arm"   "$TOOLCHAIN/bin/armv7a-linux-androideabi26-clang" "7"
+build_psi "x86_64"      "amd64" "$TOOLCHAIN/bin/x86_64-linux-android26-clang" ""
+echo "::endgroup::"
+
+echo "::group::3/4 Building libhev_socks5_tunnel.so ($HEV_TAG)"
+git clone --quiet --recursive --depth 1 --branch "$HEV_TAG" https://github.com/heiher/hev-socks5-tunnel.git "$WORK/hev"
+git -C "$WORK/hev" rev-parse HEAD > "$OUT_META/hev.commit"
+cp "$WORK/hev/LICENSE" "$OUT_META/hev.LICENSE" 2>/dev/null || true
+"$NDK/ndk-build" -j"$(nproc)" \
+  NDK_PROJECT_PATH="$WORK/hev" \
+  APP_BUILD_SCRIPT="$WORK/hev/Android.mk" \
+  APP_ABI="arm64-v8a armeabi-v7a x86_64" \
+  APP_PLATFORM=android-26 \
+  APP_OPTIM=release \
+  APP_CFLAGS="-O3 -DPKGNAME=org/sepehr/app/unused" \
+  APP_LDFLAGS="-Wl,-z,max-page-size=16384" \
+  NDK_LIBS_OUT="$WORK/hev-libs" \
+  NDK_OUT="$WORK/hev-obj"
+for abi in arm64-v8a armeabi-v7a x86_64; do
+  install -m755 "$WORK/hev-libs/$abi/libhev-socks5-tunnel.so" "$JNI_DIR/$abi/libhev_socks5_tunnel.so"
+done
+echo "::endgroup::"
+
+echo "::group::4/4 Building libsepehr_android.so (sepehr-android)"
+(
+  cd "$ROOT_DIR"
+  cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -p 26 -o "$JNI_DIR" build --release --locked -p sepehr-android
+)
+echo "::endgroup::"
+
+echo "::group::Verifying and stripping Android native binaries"
+for abi in arm64-v8a armeabi-v7a x86_64; do
+  for f in libaether.so libpsiphon.so libhev_socks5_tunnel.so libsepehr_android.so; do
+    p="$JNI_DIR/$abi/$f"
+    test -s "$p"
+    "$STRIP" --strip-unneeded "$p"
+  done
+  "$NM" -D "$JNI_DIR/$abi/libhev_socks5_tunnel.so" | grep -q "hev_socks5_tunnel_main_from_str"
+  "$NM" -D "$JNI_DIR/$abi/libhev_socks5_tunnel.so" | grep -q "hev_socks5_tunnel_quit"
+  "$NM" -D "$JNI_DIR/$abi/libsepehr_android.so" | grep -q "Java_org_sepehr_app_NativeCore_init"
+  file "$JNI_DIR/$abi/"*.so
+done
+echo "::endgroup::"

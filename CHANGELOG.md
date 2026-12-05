@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.10.0 — Official Android Release (Rootless VpnService, 3-Lane Routing & Mobile UI)
+
+### Added — Native Android Client (`crates/sepehr-android/`, `apps/android/`)
+* **Rootless Android 8.0–16 support (`minSdk 26`, `targetSdk 35`)**: Full APK builds for `arm64-v8a`, `armeabi-v7a`, `x86_64`, plus `sepehr-android-universal.apk` with `16 KB` ELF alignment (`-Wl,-z,max-page-size=16384`) for Android 15/16 compatibility.
+* **W^X-compliant native execution (`jniLibs/<abi>/lib*.so`, `useLegacyPackaging = true`)**: Packages `libaether.so`, `libpsiphon.so`, `libhev_socks5_tunnel.so`, and `libsepehr_android.so` inside `applicationInfo.nativeLibraryDir` so Aether, Psiphon, and `hev-socks5-tunnel` execute reliably on Android 10–16 without `Permission denied`.
+* **JNI Bridge & in-process TUN relay (`crates/sepehr-android/`)**: Exposes `NativeCore` JNI entrypoints (`libsepehr_android.so`), spawns/stops rootless sessions via `Session::start_android`, runs `hev_socks5_tunnel_main_from_str` in-process on a duplicated `tun_fd`, and reports live `Status`, diagnostics, ping, domain route testing, LAN sharing, and Windscribe account operations.
+* **`SepehrVpnService` & `SepehrTileService`**: Rootless `VpnService` with strict loop prevention (`addDisallowedApplication(packageName)`), per-app split tunneling (`split_bypass_packages` persistence), `excludeRoute` on Android 13+ with bridge direct routing fallback on Android 8–12, foreground notification with live speed + Disconnect action, Quick Settings tile, and Always-On VPN support.
+* **Mobile-First Bilingual UI (`apps/android/app/src/main/assets/ui/`)**: Offline `WebViewAssetLoader` UI in Persian (RTL default) and English (LTR) with *Astral Nocturne* / *Porcelain Daylight* themes, 4-mode cockpit, AI Mode quick toggle, live 3-lane matrix, sparklines, installed-app split tunneling picker, interactive ASCII + touch slider CAPTCHA, and live log/diagnostics viewer.
+
+### Changed — Cross-Platform Core (`crates/core/`)
+* Separated Linux-desktop modules (`control`, `ikesetup`, `ipc`, `sysproxy`, `updater`, D-Bus/netlink `netwatch`, `sepehr-helper` socket checks) cleanly under `#[cfg(target_os = "linux")]` while enabling shared Aether, Psiphon, userspace WireGuard (`wgstack` — `boringtun` + `smoltcp`), `bridge`, `tunshim`, Windscribe auth/CAPTCHA/accounts, and `0600` private storage under Android `filesDir`.
+* Added Android directory overrides (`paths::set_app_dirs`), Android network-key/change bridge (`memory::set_network_key`, `netwatch::notify_network_changed`), `Settings::split_bypass_packages` validation/deduplication, and `AndroidTun` + `Session::start_android`.
+
+### CI & Releases (`.github/workflows/android.yml`, `release.yml`, `ci.yml`)
+* Automated cross-compilation of `libaether.so`, `libpsiphon.so`, `libhev_socks5_tunnel.so`, `libsepehr_android.so`, and signed Android APKs alongside Linux `.deb`, `.rpm`, `.AppImage`, `.tar.gz`, and unified `SHA256SUMS.txt` in GitHub Releases.
+
 ## 0.9.0 — Architectural Bento Cockpit UI & Linux WebKitGTK Root-Cause Fixes
 
 ### Redesigned from Scratch — Bento Cockpit UI (`apps/desktop/ui/index.html`, `style.css`, `app.js`, `i18n.js`)
