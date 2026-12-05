@@ -9,7 +9,9 @@ if command -v setcap >/dev/null 2>&1; then setcap cap_net_admin+ep /usr/libexec/
 modprobe -q xfrm_interface 2>/dev/null || true
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
-  systemctl enable --now sepehr-helper.socket || echo "Sepehr: could not enable sepehr-helper.socket (run: sudo systemctl enable --now sepehr-helper.socket)"
+  systemctl enable sepehr-helper.socket || true
+  systemctl restart sepehr-helper.socket || true
+  systemctl try-restart sepehr-helper.service || true
 fi
 
 # who installed this package?

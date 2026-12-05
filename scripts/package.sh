@@ -93,8 +93,10 @@ cp -a $R/. %{buildroot}/
 $(grep -v '^#!' packaging/deb-postinst | grep -v '^set -e')
 
 %preun
-[ -x /usr/libexec/sepehr/sepehr-helper ] && /usr/libexec/sepehr/sepehr-helper cleanup || :
-systemctl disable --now sepehr-helper.socket sepehr-helper.service >/dev/null 2>&1 || :
+if [ "\$1" = "0" ]; then
+  [ -x /usr/libexec/sepehr/sepehr-helper ] && /usr/libexec/sepehr/sepehr-helper cleanup || :
+  systemctl disable --now sepehr-helper.socket sepehr-helper.service >/dev/null 2>&1 || :
+fi
 
 %files
 /usr/bin/sepehr

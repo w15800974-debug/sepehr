@@ -443,11 +443,79 @@ where
     bail!("Windscribe did not answer on any WireGuard port (443, 80, 53, 123, 1194, 65142): {last}")
 }
 
+/// Fast parallel WireGuard handshake probe for direct connections (`aether == None`): tests
+/// the search order's lead port, any cached port, `443`, and `80` simultaneously so a blackholed
+/// `443` fails over to `80` in milliseconds instead of stalling for `PORT_PATIENCE`.
+pub async fn fast_probe_direct_port(
+    settings: &Settings,
+    cfg: &WgConfig,
+) -> (WgConfig, Option<u16>) {
+    if settings.windscribe_port != WG_PORTS[0] {
+        return (cfg.with_port(settings.windscribe_port), None);
+    }
+    let ports = ordered_ports(settings);
+    let plist = probe_ports(ports[0], cached_port());
+    if plist.len() <= 1 {
+        return (cfg.with_port(ports[0]), None);
+    }
+    let dns: Ipv4Addr = dns_for(settings, &cfg.dns)
+        .parse()
+        .unwrap_or(Ipv4Addr::new(10, 255, 255, 1));
+    if let Some((port, ms)) =
+        wsproto::probe_wireguard_ports(cfg, &plist, dns, Duration::from_millis(2500)).await
+    {
+        log::info(
+            TAG,
+            &format!("fast direct probe: WireGuard answered on port {port} in {ms} ms"),
+        );
+        remember_port(port);
+        return (cfg.with_port(port), Some(port));
+    }
+    (cfg.with_port(ports[0]), None)
+}
+
+fn ports_with_preferred(ordered: Vec<u16>, preferred: Option<u16>) -> Vec<u16> {
+    match preferred {
+        Some(p) if WG_PORTS.contains(&p) => {
+            let mut v = Vec::with_capacity(ordered.len());
+            v.push(p);
+            for x in ordered {
+                if x != p {
+                    v.push(x);
+                }
+            }
+            v
+        }
+        _ => ordered,
+    }
+}
+
 /// Userspace engine on the first port that completes a handshake.
 pub async fn start_userspace(
     settings: &Settings,
     cfg: &WgConfig,
     aether: Option<SocketAddr>,
+) -> Result<(WgUser, Option<Relay>, u16)> {
+    start_userspace_ports(settings, cfg, aether, &ordered_ports(settings)).await
+}
+
+/// Like [`start_userspace`], putting an already-probed port at index 0 even if disk caching
+/// could not persist it.
+pub async fn start_userspace_preferred(
+    settings: &Settings,
+    cfg: &WgConfig,
+    aether: Option<SocketAddr>,
+    preferred: Option<u16>,
+) -> Result<(WgUser, Option<Relay>, u16)> {
+    let ports = ports_with_preferred(ordered_ports(settings), preferred);
+    start_userspace_ports(settings, cfg, aether, &ports).await
+}
+
+async fn start_userspace_ports(
+    settings: &Settings,
+    cfg: &WgConfig,
+    aether: Option<SocketAddr>,
+    ports: &[u16],
 ) -> Result<(WgUser, Option<Relay>, u16)> {
     let via = aether.is_some();
     let dns: Ipv4Addr = dns_for(settings, &cfg.dns)
@@ -462,7 +530,7 @@ pub async fn start_userspace(
     let relay_ref = relay.as_ref();
     let ip = cfg.endpoint_ip;
     let res = search_ports(
-        &ordered_ports(settings),
+        ports,
         PORT_PATIENCE + Duration::from_secs(1),
         |p| {
             let cell = current.clone();
@@ -519,6 +587,16 @@ pub async fn start_kernel(
     cfg: &WgConfig,
     relay: Option<&Relay>,
 ) -> Result<u16> {
+    start_kernel_ports(helper, settings, cfg, relay, &ordered_ports(settings)).await
+}
+
+async fn start_kernel_ports(
+    helper: &mut ipc::Client,
+    settings: &Settings,
+    cfg: &WgConfig,
+    relay: Option<&Relay>,
+    ports: &[u16],
+) -> Result<u16> {
     let endpoint = relay.map(|r| r.local).unwrap_or_else(|| cfg.endpoint());
     let params = kernel_params(settings, cfg, endpoint, relay.is_some());
     helper
@@ -528,7 +606,7 @@ pub async fn start_kernel(
     let h = tokio::sync::Mutex::new(helper);
     let ip = cfg.endpoint_ip;
     let res = search_ports(
-        &ordered_ports(settings),
+        ports,
         PORT_PATIENCE,
         |p| {
             let h = &h;
@@ -637,8 +715,15 @@ async fn connect_wg(
     aether: Option<SocketAddr>,
     helper: Option<&mut ipc::Client>,
     tun: bool,
+    probed_port: Option<u16>,
 ) -> Result<WsLive> {
     let location = cfg.host.clone();
+    let (cfg, probed_port) = if aether.is_none() && probed_port.is_none() {
+        fast_probe_direct_port(settings, &cfg).await
+    } else {
+        (cfg, probed_port)
+    };
+    let ports = ports_with_preferred(ordered_ports(settings), probed_port);
     let kernel_ok = kernel_allowed(settings, aether.is_some());
     if tun && !kernel_ok {
         log::info(
@@ -655,7 +740,7 @@ async fn connect_wg(
                     }
                     None => None,
                 };
-                match start_kernel(h, settings, &cfg, relay.as_ref()).await {
+                match start_kernel_ports(h, settings, &cfg, relay.as_ref(), &ports).await {
                     Ok(port) => {
                         return Ok(WsLive {
                             cfg: cfg.with_port(port),
@@ -692,7 +777,7 @@ async fn connect_wg(
             }
         }
     }
-    let (user, relay, port) = start_userspace(settings, &cfg, aether).await?;
+    let (user, relay, port) = start_userspace_ports(settings, &cfg, aether, &ports).await?;
     Ok(WsLive {
         cfg: cfg.with_port(port),
         kernel: false,
@@ -807,6 +892,7 @@ pub async fn connect(
     if wg_cfg.is_none() && first == Protocol::WireGuard {
         wg_cfg = Some(fetch_config(settings, aether).await?);
     }
+    let mut probed_wg_port: Option<u16> = None;
     if resolved.decision == Decision::Probe {
         match (&ike_cfg, wg_cfg.take()) {
             (Some(ike), Some(wg)) => {
@@ -824,7 +910,8 @@ pub async fn connect(
                 let mut wg = wg;
                 if let Some((port, _)) = wg_hit {
                     remember_port(port);
-                    wg = wg.with_port(ordered_ports(settings)[0]);
+                    probed_wg_port = Some(port);
+                    wg = wg.with_port(port);
                 }
                 first = wsproto::pick(wg_ms, ike_ms);
                 log::info(
@@ -876,7 +963,17 @@ pub async fn connect(
                     }
                 }
                 match wg_cfg.clone() {
-                    Some(c) => connect_wg(settings, c, aether, helper.as_deref_mut(), tun).await,
+                    Some(c) => {
+                        connect_wg(
+                            settings,
+                            c,
+                            aether,
+                            helper.as_deref_mut(),
+                            tun,
+                            probed_wg_port,
+                        )
+                        .await
+                    }
                     None => continue,
                 }
             }
@@ -1383,5 +1480,16 @@ mod tests {
             WsError::BadCredentials
         )));
         assert!(!should_fallback_to_aether(&anyhow!(WsError::NotLoggedIn)));
+    }
+
+    #[test]
+    fn ports_with_preferred_places_probed_port_first_without_duplicates() {
+        let base = vec![443, 80, 53, 123, 1194, 65142];
+        assert_eq!(
+            ports_with_preferred(base.clone(), Some(80)),
+            vec![80, 443, 53, 123, 1194, 65142]
+        );
+        assert_eq!(ports_with_preferred(base.clone(), Some(9999)), base);
+        assert_eq!(ports_with_preferred(base.clone(), None), base);
     }
 }

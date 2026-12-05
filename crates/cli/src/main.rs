@@ -612,15 +612,12 @@ fn read_secret(prompt: &str, hide: bool) -> Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
-fn ws_api(via_aether: bool) -> sepehr_core::windscribe::Api {
-    sepehr_core::windscribe::Api {
-        route: if via_aether {
-            sepehr_core::windscribe::Route::Aether
-        } else {
-            sepehr_core::windscribe::Route::Auto
-        },
-        ..Default::default()
-    }
+async fn ws_api_for(via_aether: bool) -> sepehr_core::windscribe::Api {
+    let bridge = sepehr_core::control::attached_status()
+        .await
+        .filter(|st| st.phase == Phase::Connected)
+        .and_then(|st| st.bridge.parse::<std::net::SocketAddr>().ok());
+    sepehr_core::windscribe::Api::for_bridge(via_aether, bridge)
 }
 
 fn print_ws_status() {
@@ -667,7 +664,7 @@ async fn windscribe_cmd(args: &[String]) -> Result<i32> {
                 Ok(p) if !p.is_empty() => p,
                 _ => read_secret("Password: ", true)?,
             };
-            let api = ws_api(flag("--via-aether"));
+            let api = ws_api_for(flag("--via-aether")).await;
             let mut code = opt("--2fa").unwrap_or_default();
             // a CAPTCHA answer given up front (scripts) is used for the first challenge only
             let mut preset_answer = std::env::var("SEPEHR_WS_CAPTCHA")
@@ -722,14 +719,15 @@ async fn windscribe_cmd(args: &[String]) -> Result<i32> {
             }
         }
         "status" => {
-            if let Err(e) = ws_api(false).status().await {
+            if let Err(e) = ws_api_for(false).await.status().await {
                 eprintln!("(could not refresh: {e})");
             }
             print_ws_status();
             Ok(0)
         }
         "locations" => {
-            let inv = ws_api(false)
+            let inv = ws_api_for(false)
+                .await
                 .inventory(flag("--refresh"))
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
@@ -775,7 +773,8 @@ async fn windscribe_cmd(args: &[String]) -> Result<i32> {
                 Ok(h) if !h.is_empty() => h,
                 _ => read_secret("Account hash: ", true)?,
             };
-            ws_api(flag("--via-aether"))
+            ws_api_for(flag("--via-aether"))
+                .await
                 .login_hash(&hash)
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
@@ -783,7 +782,7 @@ async fn windscribe_cmd(args: &[String]) -> Result<i32> {
             Ok(0)
         }
         "signup" => {
-            let api = ws_api(flag("--via-aether"));
+            let api = ws_api_for(flag("--via-aether")).await;
             let (user, pass) = api.generate_credentials().await;
             let mut step = api.signup_begin((&user, &pass)).await;
             let mut captchas = 0;
@@ -881,7 +880,7 @@ async fn windscribe_cmd(args: &[String]) -> Result<i32> {
             Ok(0)
         }
         "logout" => {
-            ws_api(false).logout().await;
+            ws_api_for(false).await.logout().await;
             println!("logged out; local Windscribe files removed");
             Ok(0)
         }

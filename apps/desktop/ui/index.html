@@ -38,7 +38,11 @@
         <b data-i18n="app">سپهر</b>
         <small id="ver" dir="ltr"></small>
       </div>
-      <div class="pill" id="pill"><span class="dot"></span><span id="pill-text">—</span></div>
+      <div class="top-actions">
+        <button class="icon-btn" id="btn-quick-theme" data-i18n-title="theme_toggle" aria-label="theme"><svg class="mini" id="ic-quick-theme"><use href="#i-sun" /></svg></button>
+        <button class="lang-btn" id="btn-quick-lang" dir="ltr" data-i18n-title="lang_toggle">EN</button>
+        <div class="pill" id="pill"><span class="dot"></span><span id="pill-text">—</span></div>
+      </div>
     </header>
 
     <div class="banner" id="banner" hidden>
@@ -97,6 +101,27 @@
 
         <div id="ws-quick-slot"></div>
 
+        <div class="card glass lanes-live" id="lanes-live-card">
+          <div class="lanes-head">
+            <h4 data-i18n="lanes_live_title">وضعیت زندهٔ ۳ مسیر</h4>
+            <span class="badge small" id="lanes-mode-pill">—</span>
+          </div>
+          <div class="lanes-grid">
+            <div class="lane-tile direct" id="tl-direct">
+              <div class="lane-top"><span class="lane-dot"></span><b data-i18n="lane_direct">مستقیم</b><span class="lane-cnt" id="tl-direct-cnt" dir="ltr">0</span></div>
+              <small id="tl-direct-st">—</small>
+            </div>
+            <div class="lane-tile aether" id="tl-aether">
+              <div class="lane-top"><span class="lane-dot"></span><b data-i18n="lane_aether">اتر</b><span class="lane-cnt" id="tl-aether-cnt" dir="ltr">0</span></div>
+              <small id="tl-aether-st">—</small>
+            </div>
+            <div class="lane-tile clean" id="tl-clean">
+              <div class="lane-top"><span class="lane-dot"></span><b data-i18n="lane_clean">آی‌پی تمیز</b><span class="lane-cnt" id="tl-clean-cnt" dir="ltr">0</span></div>
+              <small id="tl-clean-st">—</small>
+            </div>
+          </div>
+        </div>
+
         <div class="card glass chain-card">
           <svg id="chain-svg" viewBox="0 0 400 86" preserveAspectRatio="xMidYMid meet" dir="ltr">
             <g id="chain-links">
@@ -119,25 +144,35 @@
         </div>
 
         <div class="card glass stats">
-          <div class="stat wide">
-            <label data-i18n="exit_ip">IP خروجی</label>
-            <b id="s-ip" dir="ltr">—</b>
+          <div class="stat wide ip-row">
+            <div class="ip-info">
+              <label data-i18n="exit_ip">IP خروجی</label>
+              <b id="s-ip" dir="ltr">—</b>
+            </div>
+            <button class="btn small ghost copy-ip-btn" id="btn-copy-ip" hidden><svg class="mini"><use href="#i-copy" /></svg> <span data-i18n="copy_ip">کپی IP</span></button>
           </div>
           <div class="stat">
             <label data-i18n="exit_country">کشور</label>
             <b id="s-cc"><span id="s-flag"></span><span id="s-cc-t">—</span></b>
           </div>
           <div class="stat">
-            <label data-i18n="ping">پینگ / جیتر</label>
-            <b id="s-ping" dir="ltr">—</b>
+            <label data-i18n="tactic">تاکتیک</label>
+            <b id="s-tactic" dir="ltr">—</b>
           </div>
           <div class="stat">
             <label><svg class="mini"><use href="#i-clock" /></svg> <span data-i18n="uptime">مدت اتصال</span></label>
             <b id="s-up-t" dir="ltr">—</b>
           </div>
           <div class="stat">
-            <label data-i18n="tactic">تاکتیک</label>
-            <b id="s-tactic" dir="ltr">—</b>
+            <label data-i18n="ping">پینگ / جیتر</label>
+            <b id="s-ping" dir="ltr">—</b>
+          </div>
+          <div class="stat wide ping-card">
+            <div class="ping-head">
+              <small id="s-ping-meta" dir="ltr">—</small>
+              <button class="btn small ghost" id="btn-quick-ping"><svg class="mini"><use href="#i-pulse" /></svg> <span id="btn-quick-ping-t" data-i18n="ping_quick">تست پینگ</span></button>
+            </div>
+            <svg class="spark-svg ping-svg" id="sp-ping" viewBox="0 0 120 34" preserveAspectRatio="none" dir="ltr"><path class="area" d="" /><path class="line" d="" /></svg>
           </div>
           <div class="stat spark">
             <label><svg class="mini down"><use href="#i-down" /></svg> <span data-i18n="down">دانلود</span></label>
@@ -164,10 +199,13 @@
         <div class="card glass">
           <h3 id="region-title" data-i18n="region">کشور خروجی سایفون</h3>
           <p class="hint" id="region-hint"></p>
-          <label class="search">
-            <svg><use href="#i-search" /></svg>
-            <input id="region-search" type="search" data-i18n-ph="search" placeholder="جستجو…" autocomplete="off" />
-          </label>
+          <div class="region-tools">
+            <label class="search">
+              <svg><use href="#i-search" /></svg>
+              <input id="region-search" type="search" data-i18n-ph="search" placeholder="جستجو…" autocomplete="off" />
+            </label>
+            <button class="chip fav-filter" id="btn-fav-only"><svg class="mini gold"><use href="#i-star" /></svg> <span data-i18n="fav_only">فقط ستاره‌دارها</span></button>
+          </div>
         </div>
         <div id="psi-regions">
         <div class="card glass" id="fav-card" hidden>
@@ -345,6 +383,26 @@
             <div class="row-t"><b data-i18n="lane_title">دامنه‌های سفارشی هر مسیر</b></div>
           </div>
           <div id="lanes-box"></div>
+          <div class="route-tester" id="route-tester">
+            <div class="row-t"><b data-i18n="rt_title">تست فوری مسیریابی دامنه</b><small data-i18n="rt_hint">...</small></div>
+            <div class="add-row">
+              <input id="rt-in" class="input" dir="ltr" data-i18n-ph="rt_ph" placeholder="chatgpt.com" spellcheck="false" autocapitalize="off" autocomplete="off" />
+              <button class="btn small" id="btn-rt-test" data-i18n="rt_btn">تست مسیر</button>
+            </div>
+            <div class="rt-chips" id="rt-chips">
+              <button class="chip mini" data-domain="chatgpt.com" dir="ltr">chatgpt.com</button>
+              <button class="chip mini" data-domain="youtube.com" dir="ltr">youtube.com</button>
+              <button class="chip mini" data-domain="digikala.com" dir="ltr">digikala.com</button>
+              <button class="chip mini" data-domain="doubleclick.net" dir="ltr">doubleclick.net</button>
+            </div>
+            <div class="rt-out" id="rt-out" hidden>
+              <div class="rt-out-top">
+                <code id="rt-host" dir="ltr"></code>
+                <span class="lane-badge" id="rt-lane"></span>
+              </div>
+              <small id="rt-why"></small>
+            </div>
+          </div>
         </div>
 
         <div class="card glass">

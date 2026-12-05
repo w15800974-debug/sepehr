@@ -82,6 +82,33 @@ pub fn ensure_dir(p: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Write `bytes` atomically with mode 0600 (never world/group readable, not even briefly).
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(d) = path.parent() {
+        ensure_dir(d)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(tmp, path)
+}
+
 /// Directories searched for helper binaries (`aether`, `psiphon-tunnel-core`,
 /// `hev-socks5-tunnel`, `sepehr-helper`).
 pub fn libexec_dirs() -> Vec<PathBuf> {

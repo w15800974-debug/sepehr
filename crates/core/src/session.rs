@@ -110,6 +110,9 @@ pub struct Status {
     pub ws_location: String,
     /// Windscribe protocol in use: `"wireguard"` or `"ikev2"`; empty when not used (v0.5.0).
     pub ws_proto: String,
+    /// True when Windscribe itself tunnels through Aether (`relay` present); false when direct (v0.7.0).
+    #[serde(default)]
+    pub ws_via_aether: bool,
     /// v0.6.0 smart lanes: `""` (not asked), `"three"` (Direct / Aether / Clean-IP all live with two
     /// engines) or `"single"` (AI Mode / Clean-IP rules asked, one engine: the UI shows a hint).
     pub smart: String,
@@ -423,8 +426,8 @@ fn notice(tx: &watch::Sender<Status>, msg: String) {
 
 /// Is the active Windscribe account out of data while another saved account still has some?
 /// One API request; any failure answers `false` (never reconnect on a guess).
-async fn wsaccounts_need_switch() -> bool {
-    let api = crate::windscribe::Api::default();
+async fn wsaccounts_need_switch(bridge_or_stage1: SocketAddr) -> bool {
+    let api = crate::windscribe::Api::for_bridge(false, Some(bridge_or_stage1));
     let v = crate::wsaccounts::Vault::load();
     if v.accounts.len() < 2 {
         return false;
@@ -445,9 +448,7 @@ pub fn tun_health_verdict(data: Option<&serde_json::Value>) -> Result<(), &'stat
         return Err("the TUN interface was torn down");
     }
     if d["relay_alive"].as_bool() != Some(true) {
-        return Err(
-            "the TUN relay (hev-socks5-tunnel / the WireGuard interface) stopped unexpectedly",
-        );
+        return Err("the TUN relay (hev-socks5-tunnel / tunnel interface) stopped unexpectedly");
     }
     Ok(())
 }
@@ -541,6 +542,9 @@ async fn hot_add_psiphon(
                 p.stop().await;
                 return Err(anyhow!("helper refused the QUIC rule: {e}"));
             }
+            if let Some(params) = live.tun_params.as_mut() {
+                params.chain = true;
+            }
         }
     }
     let region = p.selected_region().to_string();
@@ -574,6 +578,8 @@ async fn hot_remove_psiphon(
         if let Some(h) = live.helper.as_mut() {
             if let Err(e) = h.call(&Request::SetChain { chain: false }).await {
                 log::warn(TAG, &format!("helper could not lift the QUIC rule: {e}"));
+            } else if let Some(params) = live.tun_params.as_mut() {
+                params.chain = false;
             }
         }
     }
@@ -648,12 +654,14 @@ fn publish_ws(tx: &watch::Sender<Status>, ws: Option<&WsLive>) {
             }
             .into();
             s.ws_proto = w.protocol().into();
+            s.ws_via_aether = w.relay.is_some();
             s.ws_port = w.port;
             s.ws_location = w.location.clone();
         }
         None => {
             s.ws_engine.clear();
             s.ws_proto.clear();
+            s.ws_via_aether = false;
             s.ws_port = 0;
             s.ws_location.clear();
         }
@@ -704,7 +712,7 @@ async fn hot_add_windscribe(
     let stage1 = live.stage1;
     let bridge_addr = live.bridges[0].addr;
     let mut want_via_aether = wsmode::windscribe_via_aether(settings, Mode::AetherWindscribe);
-    let cfg = wsmode::fetch_config(settings, Some(stage1)).await?;
+    let mut cfg = wsmode::fetch_config(settings, Some(stage1)).await?;
     if live.tun && wsmode::kernel_possible() && wsmode::kernel_allowed(settings, true) {
         let relay = Relay::start(Upstream::Socks5(stage1), cfg.endpoint_ip, cfg.port).await?;
         let started = {
@@ -780,8 +788,21 @@ async fn hot_add_windscribe(
         }
     }
     let mut fallback_notice: Option<String> = None;
-    let started = match wsmode::start_userspace(settings, &cfg, want_via_aether.then_some(stage1))
-        .await
+    let probed = if !want_via_aether {
+        // Probe only AFTER `keep_direct` is active in TUN mode so probes travel physically, not through `sepehr0`.
+        let (probed_cfg, hit) = wsmode::fast_probe_direct_port(settings, &cfg).await;
+        cfg = probed_cfg;
+        hit
+    } else {
+        None
+    };
+    let started = match wsmode::start_userspace_preferred(
+        settings,
+        &cfg,
+        want_via_aether.then_some(stage1),
+        probed,
+    )
+    .await
     {
         Ok(v) => Ok(v),
         Err(e) if !want_via_aether && wsmode::should_fallback_to_aether(&e) => {
@@ -860,6 +881,9 @@ async fn hot_add_windscribe(
                 }
                 return Err(anyhow!("helper refused the QUIC rule: {e}").into());
             }
+            if let Some(params) = live.tun_params.as_mut() {
+                params.chain = true;
+            }
         }
     }
     let ws = WsLive {
@@ -935,6 +959,8 @@ async fn hot_remove_windscribe(
             } else if let Some(h) = live.helper.as_mut() {
                 if let Err(e) = h.call(&Request::SetChain { chain: false }).await {
                     log::warn(TAG, &format!("helper could not lift the QUIC rule: {e}"));
+                } else if let Some(params) = live.tun_params.as_mut() {
+                    params.chain = false;
                 }
             }
         }
@@ -1100,10 +1126,11 @@ async fn monitor(
                     }
                 }
                 // several accounts: when the active one runs out of data, reconnect on the next one
+                let ws_proxy = live.bridges.first().map(|b| b.addr).unwrap_or(live.stage1);
                 if live.ws.is_some()
                     && settings.windscribe_auto_switch
                     && n % 300 == 150
-                    && wsaccounts_need_switch().await
+                    && wsaccounts_need_switch(ws_proxy).await
                 {
                     return Exit::Reconnect("the Windscribe account ran out of data: switching account".into());
                 }
@@ -1302,7 +1329,7 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
         say(
             tx,
             Phase::Connecting,
-            &windscribe_connect_text(proto_label, ws_via_aether),
+            &windscribe_stage_text(mode, proto_label, ws_via_aether),
         );
         let res = match wsmode::connect(
             settings,
@@ -1324,7 +1351,7 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
                 say(
                     tx,
                     Phase::Connecting,
-                    &windscribe_connect_text(proto_label, true),
+                    &windscribe_stage_text(mode, proto_label, true),
                 );
                 wsmode::connect(settings, Some(stage1), helper.as_mut(), tun)
                     .await
@@ -1380,6 +1407,7 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
     let plan = Plan {
         kernel,
         use_aether,
+        stage1,
         local_dns,
         aether_lane: aether_lane.clone(),
         // When the userspace engine connects directly (without Aether), its UDP socket to the
@@ -1389,13 +1417,14 @@ async fn establish(settings: &Settings, tx: &watch::Sender<Status>) -> Result<Li
             .map(|w| keep_direct_for_ws(w.cfg.endpoint_ip, ws_userspace, ws_via_aether))
             .unwrap_or_default(),
     };
+    let no_udp = shim_no_udp(chain, ws_userspace);
     let res = finish_establish(
         settings,
         tx,
         egress_addr,
         health.clone(),
         tun,
-        chain || ws_userspace, // the TUN shim rejects IPv6 + QUIC and has no UDP upstream
+        no_udp, // the TUN shim rejects IPv6 + QUIC and wgstack/Psiphon carry no UDP (0x07)
         &mut helper,
         &plan,
     )
@@ -1434,6 +1463,7 @@ struct Plan {
     /// Kernel WireGuard already carries the traffic (no hev TUN, no proxy gate).
     kernel: bool,
     use_aether: bool,
+    stage1: SocketAddr,
     keep_direct: Vec<String>,
     /// Windscribe alone on a kernel tunnel: the DNS-only resolver must run, and this is the
     /// resolver inside the tunnel it forwards to (v0.5.7).
@@ -1459,7 +1489,7 @@ async fn finish_establish(
     egress_addr: SocketAddr,
     health: Arc<psiphon::Health>,
     tun: bool,
-    chain: bool,
+    no_udp: bool,
     helper: &mut Option<ipc::Client>,
     plan: &Plan,
 ) -> Result<Built> {
@@ -1527,7 +1557,7 @@ async fn finish_establish(
         // The shim answers the virtual resolver (198.18.0.2) in BOTH modes.
         // v0.1.0 skipped it for Aether-only, so DNS went to an unreachable
         // address and the whole system lost name resolution.
-        let upstream = shim_udp_upstream(chain, egress_addr);
+        let upstream = shim_udp_upstream(no_udp, plan.stage1);
         let bypass_tx = make_bypass_tx(settings);
         let resolvers: Vec<SocketAddr> = settings
             .dns_servers
@@ -1666,7 +1696,7 @@ async fn finish_establish(
             mtu: TUN_MTU,
             tun_name: TUN_NAME.into(),
             dns_virtual: tunshim::VIRTUAL_DNS.to_string(),
-            chain,
+            chain: no_udp,
             kill_switch: settings.kill_switch,
             bypass_cidrs: bypass,
             bypass_uids: settings.split_bypass_uids.clone(),
@@ -1735,10 +1765,16 @@ pub fn tun_relay() -> String {
     format!("127.0.0.1:{SHIM_PORT}")
 }
 
+/// Whether the TUN shim and helper nftables must reject QUIC / disable UDP relay
+/// (`Mode::Chain` Psiphon and userspace WireGuard `wgstack` both lack UDP ASSOCIATE).
+pub fn shim_no_udp(chain: bool, ws_userspace: bool) -> bool {
+    chain || ws_userspace
+}
+
 /// Where the shim relays non-DNS UDP: Aether itself in Aether-only mode
-/// (Psiphon cannot carry UDP, so chain mode drops it).
-pub fn shim_udp_upstream(chain: bool, stage1: SocketAddr) -> Option<SocketAddr> {
-    (!chain).then_some(stage1)
+/// (Psiphon and wgstack cannot carry UDP, so `no_udp` drops it).
+pub fn shim_udp_upstream(no_udp: bool, stage1: SocketAddr) -> Option<SocketAddr> {
+    (!no_udp).then_some(stage1)
 }
 
 // ------------------------------------------------- DNS-aware bypass pump --
@@ -1855,19 +1891,39 @@ fn udp_probe() -> bool {
     s.recv_from(&mut b).is_ok()
 }
 
-/// The status/log line of the Windscribe stage with the protocol that was really chosen
-/// (`WireGuard`, `IKEv2` or `Auto`), not a fixed "WireGuard". IKEv2 never runs through Aether
-/// (`wsproto::resolve` falls back to WireGuard with a notice), so that line says WireGuard.
-pub fn windscribe_connect_text(protocol: &str, through_aether: bool) -> String {
-    if through_aether {
-        return "stage 2: Windscribe (WireGuard through Aether)…".into();
-    }
+/// Mode-aware connect line for the Windscribe stage: distinguishes Stage 2 direct
+/// (`stage 2: Windscribe (direct, WireGuard)…`) from Stage 2 through Aether
+/// (`stage 2: Windscribe (WireGuard through Aether)…`) and single-engine Windscribe.
+pub fn windscribe_stage_text(mode: Mode, protocol: &str, through_aether: bool) -> String {
     let name = match crate::wsproto::Protocol::parse(protocol) {
         crate::wsproto::Protocol::WireGuard => "WireGuard",
         crate::wsproto::Protocol::Ikev2 => "IKEv2",
         crate::wsproto::Protocol::Auto => "Auto",
     };
-    format!("connecting to Windscribe ({name})…")
+    if mode == Mode::AetherWindscribe {
+        if through_aether {
+            "stage 2: Windscribe (WireGuard through Aether)…".into()
+        } else {
+            format!("stage 2: Windscribe (direct, {name})…")
+        }
+    } else if through_aether {
+        "stage 2: Windscribe (WireGuard through Aether)…".into()
+    } else {
+        format!("connecting to Windscribe ({name})…")
+    }
+}
+
+/// Kept for compatibility with callers without [`Mode`].
+pub fn windscribe_connect_text(protocol: &str, through_aether: bool) -> String {
+    windscribe_stage_text(
+        if through_aether {
+            Mode::AetherWindscribe
+        } else {
+            Mode::Windscribe
+        },
+        protocol,
+        through_aether,
+    )
 }
 
 fn race_ports(i: usize) -> u16 {
@@ -2286,6 +2342,17 @@ mod tests {
             super::windscribe_connect_text("ikev2", true),
             "stage 2: Windscribe (WireGuard through Aether)…"
         );
+        assert_eq!(
+            super::windscribe_stage_text(crate::config::Mode::AetherWindscribe, "wireguard", false),
+            "stage 2: Windscribe (direct, WireGuard)…"
+        );
+        assert_eq!(
+            super::windscribe_stage_text(crate::config::Mode::AetherWindscribe, "ikev2", true),
+            "stage 2: Windscribe (WireGuard through Aether)…"
+        );
+        assert!(super::shim_no_udp(false, true));
+        assert!(super::shim_no_udp(true, false));
+        assert!(!super::shim_no_udp(false, false));
     }
 
     #[test]

@@ -48,9 +48,42 @@ pub struct Relay {
     stop: watch::Sender<bool>,
 }
 
+#[cfg(unix)]
+pub(crate) fn tune_udp_socket(sock: &UdpSocket, buf_bytes: usize) {
+    use std::os::unix::io::AsRawFd;
+    let fd = sock.as_raw_fd();
+    let sz = buf_bytes.min(i32::MAX as usize) as libc::c_int;
+    let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // Best-effort OS buffer raise to reduce UDP drops under bursty WireGuard traffic.
+    // SAFETY: `fd` is a valid socket owned by `sock` and `sz` points to a valid `c_int`.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&sz as *const libc::c_int).cast(),
+            len,
+        );
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&sz as *const libc::c_int).cast(),
+            len,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn tune_udp_socket(_sock: &UdpSocket, _buf_bytes: usize) {}
+
+const UDP_SOCK_BUF: usize = 2 * 1024 * 1024;
+const UDP_BURST: usize = 64;
+
 impl Relay {
     pub async fn start(upstream: Upstream, ip: Ipv4Addr, port: u16) -> Result<Relay> {
         let local = UdpSocket::bind("127.0.0.1:0").await?;
+        tune_udp_socket(&local, UDP_SOCK_BUF);
         let addr = local.local_addr()?;
         let up = Up::open(upstream).await?;
         let port = Arc::new(AtomicU16::new(port));
@@ -96,11 +129,7 @@ impl Drop for Relay {
 
 enum Up {
     Direct(UdpSocket),
-    Socks {
-        ctl: TcpStream,
-        sock: UdpSocket,
-        relay: SocketAddr,
-    },
+    Socks { ctl: TcpStream, sock: UdpSocket },
 }
 
 enum Event {
@@ -112,24 +141,98 @@ enum Event {
 impl Up {
     async fn open(upstream: Upstream) -> Result<Up> {
         match upstream {
-            Upstream::Direct => Ok(Up::Direct(UdpSocket::bind("0.0.0.0:0").await?)),
+            Upstream::Direct => {
+                let s = UdpSocket::bind("0.0.0.0:0").await?;
+                tune_udp_socket(&s, UDP_SOCK_BUF);
+                Ok(Up::Direct(s))
+            }
             Upstream::Socks5(proxy) => {
-                let (ctl, sock, relay) = associate(proxy).await?;
-                Ok(Up::Socks { ctl, sock, relay })
+                let (ctl, sock, _relay) = associate(proxy).await?;
+                Ok(Up::Socks { ctl, sock })
             }
         }
     }
 
-    async fn send(&self, payload: &[u8], ip: Ipv4Addr, port: u16) -> std::io::Result<()> {
+    fn frame(
+        &self,
+        payload: &[u8],
+        ip: Ipv4Addr,
+        port: u16,
+        scratch: &mut [u8],
+    ) -> std::io::Result<usize> {
+        match self {
+            Up::Direct(_) => {
+                if payload.len() > scratch.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "datagram too large",
+                    ));
+                }
+                scratch[..payload.len()].copy_from_slice(payload);
+                Ok(payload.len())
+            }
+            Up::Socks { .. } => write_socks_udp(scratch, ip, port, payload).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "datagram too large")
+            }),
+        }
+    }
+
+    fn try_send(
+        &self,
+        payload: &[u8],
+        ip: Ipv4Addr,
+        port: u16,
+        scratch: &mut [u8],
+    ) -> std::io::Result<()> {
+        let len = self.frame(payload, ip, port, scratch)?;
         match self {
             Up::Direct(s) => s
-                .send_to(payload, SocketAddr::from((ip, port)))
+                .try_send_to(&scratch[..len], SocketAddr::from((ip, port)))
+                .map(|_| ()),
+            Up::Socks { sock, .. } => sock.try_send(&scratch[..len]).map(|_| ()),
+        }
+    }
+
+    async fn send(
+        &self,
+        payload: &[u8],
+        ip: Ipv4Addr,
+        port: u16,
+        scratch: &mut [u8],
+    ) -> std::io::Result<()> {
+        let len = self.frame(payload, ip, port, scratch)?;
+        match self {
+            Up::Direct(s) => s
+                .send_to(&scratch[..len], SocketAddr::from((ip, port)))
                 .await
                 .map(|_| ()),
-            Up::Socks { sock, relay, .. } => sock
-                .send_to(&wrap(ip, port, payload), *relay)
-                .await
-                .map(|_| ()),
+            Up::Socks { sock, .. } => sock.send(&scratch[..len]).await.map(|_| ()),
+        }
+    }
+
+    fn try_next(&self, buf: &mut [u8], ip: Ipv4Addr) -> Option<Event> {
+        match self {
+            Up::Direct(s) => loop {
+                match s.try_recv_from(buf) {
+                    Ok((n, from)) if from.ip() == std::net::IpAddr::V4(ip) => {
+                        return Some(Event::Data(0, n));
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return None,
+                }
+            },
+            Up::Socks { sock, .. } => loop {
+                match sock.try_recv(buf) {
+                    Ok(n) => {
+                        if let Some((src, start)) = unwrap(&buf[..n]) {
+                            if src.map(|a| *a.ip() == ip).unwrap_or(true) {
+                                return Some(Event::Data(start, n));
+                            }
+                        }
+                    }
+                    Err(_) => return None,
+                }
+            },
         }
     }
 
@@ -148,8 +251,8 @@ impl Up {
                 let mut c = [0u8; 1];
                 loop {
                     tokio::select! {
-                        r = sock.recv_from(buf) => match r {
-                            Ok((n, _)) => {
+                        r = sock.recv(buf) => match r {
+                            Ok(n) => {
                                 if let Some((src, start)) = unwrap(&buf[..n]) {
                                     if src.map(|a| *a.ip() == ip).unwrap_or(true) {
                                         return Event::Data(start, n);
@@ -169,6 +272,26 @@ impl Up {
     }
 }
 
+async fn forward_up(
+    up: &Up,
+    payload: &[u8],
+    ip: Ipv4Addr,
+    port: u16,
+    scratch: &mut [u8],
+    stats: &RelayStats,
+) {
+    let ok = match up.try_send(payload, ip, port, scratch) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            up.send(payload, ip, port, scratch).await.is_ok()
+        }
+        Err(_) => false,
+    };
+    if ok {
+        stats.up.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 async fn run(
     local: UdpSocket,
     mut up: Up,
@@ -179,8 +302,9 @@ async fn run(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut peer: Option<SocketAddr> = None;
-    let mut lbuf = vec![0u8; 4096];
-    let mut ubuf = vec![0u8; 4096];
+    let mut lbuf = [0u8; 4096];
+    let mut ubuf = [0u8; 4096];
+    let mut sbuf = [0u8; 4096];
     let mut backoff = Duration::from_millis(300);
     loop {
         tokio::select! {
@@ -188,15 +312,33 @@ async fn run(
             r = local.recv_from(&mut lbuf) => {
                 let Ok((n, from)) = r else { continue };
                 peer = Some(from);
-                if up.send(&lbuf[..n], ip, port.load(Ordering::Relaxed)).await.is_ok() {
-                    stats.up.fetch_add(1, Ordering::Relaxed);
+                let p = port.load(Ordering::Relaxed);
+                forward_up(&up, &lbuf[..n], ip, p, &mut sbuf, &stats).await;
+                for _ in 0..UDP_BURST {
+                    match local.try_recv_from(&mut lbuf) {
+                        Ok((n, from)) => {
+                            peer = Some(from);
+                            forward_up(&up, &lbuf[..n], ip, p, &mut sbuf, &stats).await;
+                        }
+                        Err(_) => break,
+                    }
                 }
             }
             ev = up.next(&mut ubuf, ip) => match ev {
                 Event::Data(a, b) => {
                     if let Some(p) = peer {
-                        if local.send_to(&ubuf[a..b], p).await.is_ok() {
+                        if local.try_send_to(&ubuf[a..b], p).is_ok()
+                            || local.send_to(&ubuf[a..b], p).await.is_ok()
+                        {
                             stats.down.fetch_add(1, Ordering::Relaxed);
+                        }
+                        for _ in 0..UDP_BURST {
+                            let Some(Event::Data(a, b)) = up.try_next(&mut ubuf, ip) else { break };
+                            if local.try_send_to(&ubuf[a..b], p).is_ok()
+                                || local.send_to(&ubuf[a..b], p).await.is_ok()
+                            {
+                                stats.down.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -260,6 +402,8 @@ pub async fn associate(proxy: SocketAddr) -> Result<(TcpStream, UdpSocket, Socke
             "0.0.0.0:0"
         })
         .await?;
+        tune_udp_socket(&sock, UDP_SOCK_BUF);
+        sock.connect(relay).await?;
         Ok::<_, anyhow::Error>((s, sock, relay))
     };
     tokio::time::timeout(Duration::from_secs(10), fut)
@@ -267,13 +411,23 @@ pub async fn associate(proxy: SocketAddr) -> Result<(TcpStream, UdpSocket, Socke
         .context("SOCKS5 UDP ASSOCIATE timed out")?
 }
 
+/// Write a SOCKS5 UDP request header + payload directly into `dst` (zero heap allocation).
+pub fn write_socks_udp(dst: &mut [u8], ip: Ipv4Addr, port: u16, payload: &[u8]) -> Option<usize> {
+    let need = 10 + payload.len();
+    if dst.len() < need {
+        return None;
+    }
+    dst[..4].copy_from_slice(&[0, 0, 0, 0x01]);
+    dst[4..8].copy_from_slice(&ip.octets());
+    dst[8..10].copy_from_slice(&port.to_be_bytes());
+    dst[10..need].copy_from_slice(payload);
+    Some(need)
+}
+
 /// SOCKS5 UDP request header + payload (`RSV RSV FRAG ATYP ADDR PORT DATA`).
 pub fn wrap(ip: Ipv4Addr, port: u16, payload: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(10 + payload.len());
-    v.extend_from_slice(&[0, 0, 0, 0x01]);
-    v.extend_from_slice(&ip.octets());
-    v.extend_from_slice(&port.to_be_bytes());
-    v.extend_from_slice(payload);
+    let mut v = vec![0u8; 10 + payload.len()];
+    let _ = write_socks_udp(&mut v, ip, port, payload);
     v
 }
 

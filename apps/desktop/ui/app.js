@@ -34,8 +34,10 @@
   let updStage = null, updRunning = false, lastUpd = null; // live update progress
   function wsSet(v) { ws = v || { logged_in: false }; if (ws.accounts) wsAccts = ws.accounts; }
   let chainDirect = null; // chain diagram layout currently drawn
-  const hist = { down: [], up: [] };
+  const hist = { down: [], up: [], ping: [] };
   const SPARK_N = 60;
+  let favOnly = false;
+  let pingMetaManual = "";
 
   const t = (k) => (window.I18N[lang] && window.I18N[lang][k]) || k;
   const norm = (s) => String(s).toLowerCase().replace(/ي/g, "ی").replace(/ك/g, "ک").replace(/[\u200c\u200f]/g, "");
@@ -98,6 +100,8 @@
     [/^bringing up the TUN interface/, "راه‌اندازی رابط TUN…"],
     [/^network changed$/, "شبکه تغییر کرد؛ اتصال مجدد…"],
     [/^woke from sleep$/, "سیستم از خواب بیدار شد؛ اتصال مجدد…"],
+    [/^stage 2: Windscribe \(direct,\s*(WireGuard|IKEv2|Auto)\)/i, (m) => "مرحله ۲: ویندسکرایب (مستقیم، " + wsProtoFa(m[1]) + ")…"],
+    [/^stage 2: Windscribe \(direct\)/i, "مرحله ۲: ویندسکرایب (مستقیم)…"],
     [/^stage 2: Windscribe/, "مرحله ۲: ویندسکرایب (WireGuard از مسیر اتر)…"],
     [/Direct Windscribe was unreachable; connected through Aether instead/i, "اتصال مستقیم ویندسکرایب به دلیل محدودیت شبکه ممکن نشد؛ از داخل اتر متصل شدیم (قابل تغییر در تنظیمات)."],
     // v0.6.0: the core names the protocol it really connects with (WireGuard / IKEv2 / Auto); never claim WireGuard for the others
@@ -105,6 +109,7 @@
     [/^connecting to Windscribe/, "در حال اتصال به ویندسکرایب…"],
     [/Windscribe did not answer on any WireGuard port/, "ویندسکرایب روی هیچ‌کدام از پورت‌های WireGuard (443، 80، 53، 123، 1194، 65142) پاسخ نداد؛ فیلترینگ یا قطعی شبکه."],
     [/Windscribe did not pass the connection gate/, "ویندسکرایب آزمایش اتصال را پاس نکرد."],
+    [/the IKEv2 SA is gone/, "ویندسکرایب پاسخ نمی‌دهد (نشست IKEv2 قطع شد؛ در حال اتصال مجدد)…"],
     [/Windscribe stopped answering/, "ویندسکرایب پاسخ نمی‌دهد (هندشیک WireGuard کهنه شد)؛ اتصال مجدد…"],
     [/WireGuard engine stopped unexpectedly/, "موتور WireGuard ناگهان متوقف شد؛ اتصال مجدد…"],
     [/live switch failed, reconnecting/, "سوییچ زنده ناموفق بود؛ اتصال مجدد…"],
@@ -112,7 +117,7 @@
     [/Aether stopped unexpectedly/, "اتر ناگهان متوقف شد؛ اتصال مجدد…"],
     [/Psiphon stopped unexpectedly/, "سایفون ناگهان متوقف شد؛ اتصال مجدد…"],
     [/Psiphon rotation failed/, "تعویض سرور سایفون ناموفق بود؛ اتصال مجدد…"],
-    [/TUN relay .*stopped/, "رله TUN (hev-socks5-tunnel / رابط WireGuard) متوقف شد؛ اتصال مجدد…"],
+    [/TUN relay .*stopped/, "رله TUN (hev-socks5-tunnel / رابط تونل) متوقف شد؛ اتصال مجدد…"],
     [/TUN interface was torn down/, "رابط TUN از بین رفت؛ اتصال مجدد…"],
     [/lost sepehr-helper|sepehr-helper did not answer|sent no status/, "ارتباط با sepehr-helper قطع شد؛ اتصال مجدد…"],
     [/cannot open the local bridge on port (\d+)/, (m) => "پورت پل " + m[1] + " در دسترس نیست؛ در تنظیمات پیشرفته پورت دیگری بدهید."],
@@ -120,16 +125,11 @@
     [/the tunnel is up but no real HTTP\(S\) response/, "تونل برقرار شد اما پاسخ واقعی از اینترنت نرسید (فیلترینگ یا قطعی شبکه)."],
     [/authorization was refused/, "دسترسی مدیر رد شد؛ برای حالت TUN تأیید لازم است."],
     [/timed out waiting for sepehr-helper/, "زمان انتظار برای sepehr-helper تمام شد."],
-    [/pkexec is not available/, "pkexec روی سیستم نیست؛ بستهٔ polkit را نصب کنید."],
     [/TUN setup failed/, "راه‌اندازی TUN ناموفق بود."],
     [/another sepehr session/, "یک نشست دیگر سپهر (CLI) در حال اجراست؛ ابتدا قطعش کنید."],
     [/disconnect first/, "ابتدا اتصال را قطع کنید."],
     [/live switch failed, staying in the previous mode/, "سوییچ زنده ناموفق بود؛ در حالت قبلی ماندید (اتر قطع نشد)."],
     [/no Psiphon stage is running/, "مرحلهٔ سایفون در حال اجرا نیست."],
-    [/SHA-256 mismatch/, "هش SHA-256 فایل با فهرست ریلیز نمی‌خواند؛ نصب انجام نشد."],
-    [/not listed in SHA256SUMS/, "فایل در SHA256SUMS.txt نیست؛ نصب انجام نشد."],
-    [/cannot reach GitHub/, "دسترسی به GitHub ممکن نیست (اینترنت یا فیلترینگ)."],
-    [/cancelled or failed \(pkexec/, "نصب لغو شد یا ناموفق بود (pkexec)."],
     // ---- 0.4.0: Aether tunnel errors and Windscribe account errors ----
     [/Aether could not establish a tunnel: abandoned early: UDP carrier silent/i, "اتر نتوانست تونل بسازد: مسیر UDP پاسخی نداد و تلاش زودهنگام رها شد. احتمالاً UDP روی این اینترنت بسته است؛ دوباره امتحان کنید تا سپهر خودکار به حامل‌های TCP برود."],
     [/Aether could not establish a tunnel/i, "اتر نتوانست تونل بسازد؛ چند لحظه بعد دوباره تلاش کنید."],
@@ -162,6 +162,7 @@
     return n === "ikev2" ? "IKEv2" : n === "wireguard" ? "WireGuard" : "حالت خودکار";
   }
   const MSG_EN = [
+    [/^stage 2: Windscribe \(direct,\s*(WireGuard|IKEv2|Auto)\)/i, "stage 2: Windscribe (direct, $1)…"],
     [/^connecting to Windscribe \(Auto\)/i, "connecting to Windscribe (protocol: auto)…"],
     [/SHA-256 mismatch/i, "SHA-256 check failed: the file does not match the official SHA256SUMS.txt. It was deleted and nothing was installed."],
     [/update rejected/i, "The helper refused this package for security reasons (path, name, version or hash). Nothing was installed."],
@@ -669,6 +670,7 @@
     document.documentElement.dataset.theme = S.theme || "dark";
     setSeg("seg-mode", S.mode);
     setSeg("seg-routing", S.routing);
+    syncHeaderControls();
     setSeg("seg-theme", S.theme || "dark");
     setSeg("seg-lang", lang);
     renderToggles();
@@ -726,6 +728,7 @@
         renderChip();
         syncRegionTexts();
         updateBanner();
+        if (!$("rt-out").hidden && $("rt-host").textContent) runRouteTest($("rt-host").textContent);
       } catch (e) { toast(String(e), true); }
     }, 250);
     updateBanner();
@@ -1124,10 +1127,12 @@
     for (const loc of wsInv.locations) {
       const cc = (loc.cc || "").toUpperCase();
       for (const dc of loc.dcs) {
+        const isFav = S.windscribe_favorites.includes(dc.id);
+        if (favOnly && !isFav) continue;
         const hay = [loc.name, wsCountry(loc), faName(cc), cc, dc.city, dc.nick].map(norm).join(" ");
         if (q && !hay.includes(q)) continue;
-        (S.windscribe_favorites.includes(dc.id) ? favs : rows).push(wsRow(loc, dc));
-        if (S.windscribe_favorites.includes(dc.id)) rows.push(wsRow(loc, dc));
+        (isFav ? favs : rows).push(wsRow(loc, dc));
+        if (isFav) rows.push(wsRow(loc, dc));
       }
     }
     const auto = el("div", { class: "region" + (!S.windscribe_location ? " sel" : "") , role: "option" },
@@ -1168,7 +1173,10 @@
   function renderRegions() {
     if (!S) return;
     const q = norm($("region-search").value.trim());
-    const match = (r) => !q || norm(r.name).includes(q) || norm(faName(r.code)).includes(q) || r.code.toLowerCase().includes(q) || (!r.code && norm(t("auto")).includes(q));
+    const match = (r) => {
+      if (favOnly && !(r.code && S.favorites.includes(r.code))) return false;
+      return !q || norm(r.name).includes(q) || norm(faName(r.code)).includes(q) || r.code.toLowerCase().includes(q) || (!r.code && norm(t("auto")).includes(q));
+    };
     const list = regions.filter(match);
     const favs = list.filter((r) => r.code && S.favorites.includes(r.code));
     $("fav-card").hidden = favs.length === 0;
@@ -1177,16 +1185,65 @@
   }
 
   // ------------------------------------------------------------------ status --
-  function drawSpark(id, arr) {
+  function drawSpark(id, arr, floor = 1024) {
     const pad = Array(Math.max(0, SPARK_N - arr.length)).fill(0).concat(arr.slice(-SPARK_N));
-    const max = Math.max(1024, ...pad);
+    const max = Math.max(floor, ...pad);
     const pts = pad.map((v, i) => [(i / (SPARK_N - 1)) * 120, 31 - (v / max) * 29]);
     const d = pts.map((p, i) => (i ? "L" : "M") + p[0].toFixed(1) + " " + p[1].toFixed(1)).join(" ");
     const svg = $(id);
-    if (svg.dataset.d === d) return;
+    if (!svg || svg.dataset.d === d) return;
     svg.dataset.d = d;
     svg.querySelector(".line").setAttribute("d", d);
     svg.querySelector(".area").setAttribute("d", d + " L120 34 L0 34 Z");
+  }
+  function renderLiveLanes(st) {
+    const phase = st ? st.phase : "idle";
+    const connected = phase === "connected";
+    const activeMode = st && st.mode ? st.mode : (S && S.mode ? S.mode : "aether");
+    const hasAether = activeMode !== "windscribe";
+    const hasClean = activeMode === "chain" || isWs(activeMode);
+    const threeLane = connected
+      ? st.smart === "three"
+      : !!(hasAether && hasClean && S && (S.ai_mode || S.route_aether_defaults || (S.route_aether_domains || []).length || (S.route_clean_domains || []).length));
+
+    let pill = t("lanes_mode_single");
+    if (threeLane) pill = t("lanes_mode_three");
+    else if (activeMode === "aether_windscribe") pill = connected ? (st.ws_via_aether ? t("lanes_mode_ws_aether") : t("lanes_mode_ws_direct")) : t("mode_aether_windscribe");
+    else if (activeMode === "chain") pill = t("mode_chain");
+    setT("lanes-mode-pill", pill);
+
+    const directOn = !!(S && (S.bypass_iran || (S.split_direct_domains || []).length > 0));
+    $("tl-direct").className = "lane-tile direct " + (connected && directOn ? "active" : "off");
+    setT("tl-direct-st", directOn ? (S && S.bypass_iran ? t("lane_bypass_on") : t("lane_bypass_off")) : t("lane_idle"));
+    setT("tl-direct-cnt", connected ? String(st.lane_direct || 0) : "0");
+
+    const aetherOn = hasAether && (!connected || !!st.stage1);
+    $("tl-aether").className = "lane-tile aether " + (aetherOn && connected ? "active" : "off");
+    setT("tl-aether-st", !hasAether ? t("lane_idle") : (connected && st.tactic ? st.tactic + " · " + t("lane_unlimited") : t("lane_unlimited")));
+    setT("tl-aether-cnt", connected && hasAether ? String(st.lane_aether || 0) : "0");
+
+    const cleanActive = connected && (hasClean ? (st.stage2 || !!st.ws_engine || activeMode === "windscribe") : true);
+    $("tl-clean").className = "lane-tile clean " + (cleanActive ? "active" : "off");
+    let cleanText = t("lane_single_shared");
+    if (isWs(activeMode)) {
+      if (connected) {
+        const proto = st.ws_proto === "ikev2" ? "IKEv2" : "WG";
+        const port = st.ws_port ? " :" + st.ws_port : "";
+        const via = activeMode === "aether_windscribe"
+          ? " · " + (st.ws_via_aether ? t("ws_path_aether") : t("ws_path_direct"))
+          : " · " + (st.ws_engine === "kernel" ? t("ws_engine_kernel") : t("ws_engine_user"));
+        cleanText = proto + port + via;
+      } else {
+        const pName = S && S.windscribe_protocol ? (lang === "fa" ? wsProtoFa(S.windscribe_protocol) : S.windscribe_protocol) : "WireGuard";
+        cleanText = activeMode === "aether_windscribe"
+          ? pName + " · " + (S && S.windscribe_direct_clean === false ? t("ws_path_aether") : t("ws_path_direct"))
+          : pName;
+      }
+    } else if (activeMode === "chain") {
+      cleanText = connected && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : t("mode_chain");
+    }
+    setT("tl-clean-st", cleanText);
+    setT("tl-clean-cnt", connected ? String(st.lane_clean || 0) : "0");
   }
   let s2kind = "psi";
   function setNode(id, cls) {
@@ -1258,9 +1315,12 @@
       : chain ? (st && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : "") : "—");
     setT("c-net", connected && st.exit_country ? st.exit_country : "");
 
+    renderLiveLanes(st);
     // stats
     const dash = "—";
-    setT("s-ip", connected && st.exit_ip ? st.exit_ip : dash);
+    const ipStr = connected && st.exit_ip ? st.exit_ip : dash;
+    setT("s-ip", ipStr);
+    $("btn-copy-ip").hidden = !(connected && st.exit_ip);
     const cc = $("s-cc");
     const code = connected ? (st.exit_country || "").toUpperCase() : "";
     if (code !== flagCode) { // rebuilt only when the country really changed
@@ -1285,12 +1345,22 @@
     }
     if (connected) {
       hist.down.push(st.down_bps); hist.up.push(st.up_bps);
+      if (st.ping_ms > 0) hist.ping.push(st.ping_ms);
     } else {
-      hist.down.length = 0; hist.up.length = 0;
+      hist.down.length = 0; hist.up.length = 0; hist.ping.length = 0; pingMetaManual = "";
     }
-    hist.down = hist.down.slice(-SPARK_N); hist.up = hist.up.slice(-SPARK_N);
+    hist.down = hist.down.slice(-SPARK_N); hist.up = hist.up.slice(-SPARK_N); hist.ping = hist.ping.slice(-SPARK_N);
     drawSpark("sp-down", hist.down);
     drawSpark("sp-up", hist.up);
+    drawSpark("sp-ping", hist.ping, 80);
+    if (pingMetaManual) setT("s-ping-meta", pingMetaManual);
+    else if (hist.ping.length) {
+      const avg = hist.ping.reduce((a, b) => a + b, 0) / hist.ping.length;
+      const best = Math.min(...hist.ping);
+      setT("s-ping-meta", t("ping_meta").replace("{a}", avg.toFixed(0)).replace("{b}", best.toFixed(0)).replace("{l}", "0"));
+    } else {
+      setT("s-ping-meta", dash);
+    }
     updateBanner();
   }
 
@@ -1394,13 +1464,68 @@
   }
 
   // -------------------------------------------------------------------- i18n --
+  function syncHeaderControls() {
+    const theme = (S && S.theme) || document.documentElement.dataset.theme || "dark";
+    const u = $("ic-quick-theme") && $("ic-quick-theme").querySelector("use");
+    if (u) u.setAttribute("href", theme === "light" ? "#i-moon" : "#i-sun");
+    setT("btn-quick-lang", lang === "fa" ? "EN" : "فا");
+  }
+  async function runQuickPing() {
+    const btn = $("btn-quick-ping");
+    btn.disabled = true;
+    setT("btn-quick-ping-t", t("ping_testing"));
+    try {
+      const r = await invoke("quick_ping_test");
+      if (Array.isArray(r.samples) && r.samples.length) {
+        r.samples.forEach((v) => hist.ping.push(v));
+        hist.ping = hist.ping.slice(-SPARK_N);
+        drawSpark("sp-ping", hist.ping, 80);
+      }
+      if (r.avg_ms != null) {
+        const j = (r.jitter_ms || 0).toFixed(0);
+        const a = r.avg_ms.toFixed(0);
+        const b = (r.best_ms != null ? r.best_ms : r.avg_ms).toFixed(0);
+        const l = Math.round(r.loss_pct || 0);
+        pingMetaManual = t("ping_meta").replace("{a}", a).replace("{b}", b).replace("{l}", l);
+        setT("s-ping", a + " ms / " + j + " ms");
+        setT("s-ping-meta", pingMetaManual);
+      } else {
+        pingMetaManual = t("ping_none");
+        setT("s-ping-meta", pingMetaManual);
+      }
+    } catch (e) { toast(String(e), true); }
+    setT("btn-quick-ping-t", t("ping_quick"));
+    btn.disabled = false;
+  }
+  async function runRouteTest(override) {
+    const input = $("rt-in");
+    const raw = override != null ? override : input.value;
+    const d = normDomain(raw);
+    if (!validLaneDomain(d)) {
+      input.classList.add("bad");
+      return toast(t("rt_bad"), true);
+    }
+    input.value = d;
+    input.classList.remove("bad");
+    try {
+      const res = await invoke("test_domain_route", { domain: d });
+      $("rt-out").hidden = false;
+      setT("rt-host", res.domain);
+      const badge = $("rt-lane");
+      badge.className = "lane-badge " + res.lane;
+      badge.textContent = res.lane === "block" ? t("rt_block") : t("lane_" + res.lane);
+      setT("rt-why", t("rt_rule_" + res.rule));
+    } catch (e) { toast(String(e), true); }
+  }
   function applyLang() {
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === "fa" ? "rtl" : "ltr";
     document.querySelectorAll("[data-i18n]").forEach((e) => (e.textContent = t(e.dataset.i18n)));
+    document.querySelectorAll("[data-i18n-title]").forEach((e) => (e.title = t(e.dataset.i18nTitle)));
     if (lastUpd && !$("upd-progress").hidden) showUpdProgress(lastUpd);
     renderIkeBox();
     document.querySelectorAll("[data-i18n-ph]").forEach((e) => (e.placeholder = t(e.dataset.i18nPh)));
+    syncHeaderControls();
     if (S) writeAll();
     renderStatus(last);
   }
@@ -1477,11 +1602,52 @@
     });
     $("seg-theme").addEventListener("click", (e) => {
       const b = e.target.closest("button"); if (!b) return;
-      S.theme = b.dataset.v; document.documentElement.dataset.theme = S.theme; setSeg("seg-theme", S.theme); persist();
+      S.theme = b.dataset.v; document.documentElement.dataset.theme = S.theme; setSeg("seg-theme", S.theme); syncHeaderControls(); persist();
     });
     $("seg-lang").addEventListener("click", (e) => {
       const b = e.target.closest("button"); if (!b) return;
       lang = b.dataset.v; S.lang = lang; persist(); applyLang();
+    });
+    $("btn-quick-theme").addEventListener("click", () => {
+      if (!S) return;
+      S.theme = (S.theme || "dark") === "dark" ? "light" : "dark";
+      document.documentElement.dataset.theme = S.theme;
+      setSeg("seg-theme", S.theme);
+      syncHeaderControls();
+      persist();
+    });
+    $("btn-quick-lang").addEventListener("click", () => {
+      if (!S) return;
+      lang = lang === "fa" ? "en" : "fa";
+      S.lang = lang;
+      setSeg("seg-lang", lang);
+      persist();
+      applyLang();
+    });
+    $("btn-copy-ip").addEventListener("click", async () => {
+      if (last && last.exit_ip) { await copyText(last.exit_ip); toast(t("copied")); }
+    });
+    $("btn-quick-ping").addEventListener("click", runQuickPing);
+    $("btn-fav-only").addEventListener("click", () => {
+      favOnly = !favOnly;
+      $("btn-fav-only").classList.toggle("on", favOnly);
+      renderRegions();
+      renderWsLocations();
+    });
+    $("btn-rt-test").addEventListener("click", () => runRouteTest());
+    $("rt-in").addEventListener("keydown", (e) => { if (e.key === "Enter") runRouteTest(); });
+    $("rt-in").addEventListener("input", () => $("rt-in").classList.remove("bad"));
+    $("rt-chips").addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-domain]");
+      if (b) runRouteTest(b.dataset.domain);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (wsCaptcha) wsCaptchaCancel();
+        else if (document.activeElement === $("region-search") && $("region-search").value) {
+          $("region-search").value = ""; renderRegions(); renderWsLocations();
+        }
+      }
     });
     $("region-search").addEventListener("input", () => { renderRegions(); renderWsLocations(); });
     $("btn-ws-login").addEventListener("click", wsLogin);

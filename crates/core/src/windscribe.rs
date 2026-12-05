@@ -45,7 +45,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::time::Duration;
 
 const TAG: &str = "windscribe";
@@ -358,28 +357,10 @@ pub fn session_file() -> std::path::PathBuf {
     paths::data_dir().join("windscribe.json")
 }
 
+pub use crate::paths::write_private;
+
 pub fn inventory_file() -> std::path::PathBuf {
     paths::data_dir().join("windscribe-inventory.json")
-}
-
-/// Write `bytes` atomically with mode 0600 (never world/group readable, not even briefly).
-pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(d) = path.parent() {
-        paths::ensure_dir(d)?;
-    }
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(tmp, path)
 }
 
 impl Stored {
@@ -941,6 +922,27 @@ impl Default for Api {
             aether: ([127, 0, 0, 1], STAGE1_PORT).into(),
             extra_domains: vec![],
             timeout: Duration::from_secs(12),
+        }
+    }
+}
+
+impl Api {
+    /// Target an explicit Aether/bridge SOCKS5 address (e.g. a winning parallel-race port).
+    pub fn with_aether(mut self, addr: SocketAddr) -> Self {
+        self.aether = addr;
+        self
+    }
+
+    /// Build an `Api` using `active_bridge` when connected, falling back to `STAGE1_PORT`.
+    pub fn for_bridge(via_aether: bool, active_bridge: Option<SocketAddr>) -> Self {
+        Self {
+            route: if via_aether {
+                Route::Aether
+            } else {
+                Route::Auto
+            },
+            aether: active_bridge.unwrap_or_else(|| ([127, 0, 0, 1], STAGE1_PORT).into()),
+            ..Default::default()
         }
     }
 }
@@ -2281,6 +2283,8 @@ mod tests {
 
     #[test]
     fn session_file_is_private_and_roundtrips() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("sepehr-ws-{}", std::process::id()));
         let p = dir.join("windscribe.json");
         write_private(&p, b"{}").unwrap();
@@ -2294,6 +2298,45 @@ mod tests {
             0o600
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn api_for_bridge_targets_custom_bridge_port() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let def = Api::for_bridge(true, None);
+        assert_eq!(def.route, Route::Aether);
+        assert_eq!(def.aether.port(), STAGE1_PORT);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let custom_addr = listener.local_addr().unwrap();
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit_srv = hit.clone();
+
+        let j = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                hit_srv.store(true, Ordering::SeqCst);
+                let mut buf = [0u8; 64];
+                if s.read(&mut buf).await.unwrap_or(0) > 0 {
+                    // Distinguish greeting_ok (3-4 bytes: VER, NMETHODS, ...) vs SOCKS5 session
+                    let _ = s.write_all(&[0x05, 0x00]).await;
+                    if s.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = s
+                            .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                    }
+                }
+            }
+        });
+
+        let api = Api::for_bridge(true, Some(custom_addr));
+        assert_eq!(api.route, Route::Aether);
+        assert_eq!(api.aether, custom_addr);
+        let _ = api.generate_credentials().await;
+        j.abort();
+        assert!(hit.load(Ordering::SeqCst));
     }
 
     #[test]

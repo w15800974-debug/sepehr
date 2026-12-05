@@ -13,7 +13,7 @@ const fail = (m) => { console.error("FAIL: " + m); bad++; };
 const fa = Object.keys(window.I18N.fa), en = Object.keys(window.I18N.en);
 fa.filter((k) => !en.includes(k)).forEach((k) => fail("i18n key missing in en: " + k));
 en.filter((k) => !fa.includes(k)).forEach((k) => fail("i18n key missing in fa: " + k));
-for (const m of html.matchAll(/data-i18n(?:-ph)?="([^"]+)"/g)) if (!fa.includes(m[1])) fail("index.html uses unknown i18n key " + m[1]);
+for (const m of html.matchAll(/data-i18n(?:-ph|-title)?="([^"]+)"/g)) if (!fa.includes(m[1])) fail("index.html uses unknown i18n key " + m[1]);
 const ids = new Set([...html.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
 const dynamicIds = ["btn-upd-install"]; // created at run time
 for (const m of js.matchAll(/\$\("([^"]+)"\)/g)) if (!ids.has(m[1]) && !dynamicIds.includes(m[1])) fail("app.js uses missing element #" + m[1]);
@@ -123,7 +123,30 @@ for (const l of ["fa", "en"]) for (const ph of ["{d}", "{a}", "{c}"]) if (!windo
     api.setLang("fa");
     const rej = api.msgFa("update rejected: the package is writable by other users");
     if (!rej.includes("writable by other users")) fail("update rejection lost its reason: " + rej);
+
+    // v0.7.0: IKEv2 SA drop must not claim WireGuard, TUN relay wording says tunnel, stage 2 direct is clear
+    const ikeDrop = fa_("Windscribe stopped answering (the IKEv2 SA is gone)");
+    if (!ikeDrop.includes("IKEv2") || ikeDrop.includes("WireGuard")) fail("IKEv2 SA drop must not claim WireGuard: " + ikeDrop);
+    const tunRelay = fa_("the TUN relay (hev-socks5-tunnel / tunnel interface) stopped unexpectedly");
+    if (tunRelay.includes("WireGuard")) fail("TUN relay stop must say tunnel not WireGuard: " + tunRelay);
+    const st2dir = fa_("stage 2: Windscribe (direct, WireGuard)…");
+    if (!st2dir.includes("مستقیم") || st2dir.includes("از مسیر اتر")) fail("Stage 2 direct line must say direct: " + st2dir);
   }
 }
+
+// v0.7.0: 3-lane live home card, ping SVG chart, domain route tester, quick theme/lang & copy IP
+for (const id of ["lanes-live-card", "lanes-mode-pill", "tl-direct", "tl-aether", "tl-clean", "tl-direct-st", "tl-aether-st", "tl-clean-st", "tl-direct-cnt", "tl-aether-cnt", "tl-clean-cnt", "sp-ping", "s-ping-meta", "btn-quick-ping", "btn-quick-ping-t", "btn-copy-ip", "btn-fav-only", "btn-quick-theme", "ic-quick-theme", "btn-quick-lang", "route-tester", "rt-in", "btn-rt-test", "rt-chips", "rt-out", "rt-host", "rt-lane", "rt-why"]) {
+  if (!ids.has(id)) fail("index.html lacks v0.7.0 element #" + id);
+}
+for (const c of ["test_domain_route", "quick_ping_test"]) {
+  if (!js.includes('"' + c + '"')) fail("app.js must call " + c);
+}
+const seenFaRe = new Set();
+const msgFaBlock = (js.split("const MSG_FA = [")[1] || "").split("];")[0] || "";
+for (const m of msgFaBlock.matchAll(/^\s*\[(\/[^\n]+?\/i?),/gm)) {
+  if (seenFaRe.has(m[1])) fail("duplicate MSG_FA pattern: " + m[1]);
+  seenFaRe.add(m[1]);
+}
+if (/pkexec is not available/.test(js.split("WireGuard هسته")[1] || "")) fail("duplicate trailing MSG_FA rules must stay removed");
 
 console.log("UI checks passed (" + fa.length + " strings, " + ids.size + " elements)");

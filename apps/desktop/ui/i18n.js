@@ -100,6 +100,23 @@ window.I18N = {
     ws_clean_path_d: "در حالت «اتر + ویندسکرایب» وقتی حالت هوش مصنوعی یا مسیر آی‌پی تمیز فعال است: «ویندسکرایب مستقیم» بدون عبور از اتر (سریع‌تر و پینگ کمتر، اتر کنارش کار می‌کند)؛ اگر شبکه اتصال مستقیم را بسته، «از داخل اتر» را بزنید.",
     ws_clean_direct: "ویندسکرایب مستقیم",
     ws_clean_aether: "از داخل اتر (اتر + ویندسکرایب)",
+
+    // ---- v0.7.0 visual polish, live 3-lane pipeline, quick ping, domain route tester ----
+    lanes_live_title: "وضعیت زندهٔ ۳ مسیر", lanes_mode_three: "۳ مسیره هوشمند", lanes_mode_ws_direct: "ویندسکرایب مستقیم",
+    lanes_mode_ws_aether: "از مسیر اتر", lanes_mode_single: "تک‌مسیره", lane_idle: "خاموش",
+    lane_bypass_on: "بایپس ایران فعال", lane_bypass_off: "سفارشی / محلی", lane_unlimited: "آزاد و نامحدود",
+    lane_single_shared: "مشترک با موتور فعال", lane_conns: "{n} اتصال", ws_path_direct: "مستقیم", ws_path_aether: "از مسیر اتر",
+    ping_quick: "تست پینگ", ping_testing: "در حال سنجش…", ping_meta: "میانگین {a} ms · بهترین {b} ms · افت {l}٪",
+    ping_none: "پاسخی نرسید (افت ۱۰۰٪)", copy_ip: "کپی IP", fav_only: "فقط ستاره‌دارها",
+    rt_title: "تست فوری مسیریابی دامنه", rt_hint: "یک دامنه وارد کنید تا ببینید با تنظیمات فعلی از کدام مسیر می‌گذرد.",
+    rt_ph: "مثلاً chatgpt.com یا digikala.com", rt_btn: "تست مسیر", rt_bad: "یک دامنهٔ معتبر وارد کنید (مثل example.com)",
+    rt_block: "مسدود", rt_rule_user_block: "قانون مسدودسازی سفارشی شما", rt_rule_ad_block: "فهرست مسدودسازی تبلیغات و ردیاب‌ها",
+    rt_rule_user_direct: "فهرست دامنه‌های مستقیم شما", rt_rule_user_clean: "فهرست دامنه‌های آی‌پی تمیز شما",
+    rt_rule_user_aether: "فهرست دامنه‌های اتر شما", rt_rule_gate_host: "میزبان آزمون اتصال (همیشه آی‌پی تمیز)",
+    rt_rule_ai_mode: "حالت هوش مصنوعی (سرویس‌های AI ← آی‌پی تمیز)", rt_rule_iran_domain: "فهرست سایت‌های ایرانی (بایپس مستقیم)",
+    rt_rule_daily_aether: "دستهٔ ترافیک روزمره (یوتیوب / تلگرام ← اتر)", rt_rule_default_aether: "مسیر پیش‌فرض هوشمند ← اتر نامحدود",
+    rt_rule_default_clean: "مسیر پیش‌فرض ← آی‌پی تمیز", rt_rule_single_engine: "حالت تک‌موتوره ← عبور از تنها خروجی فعال",
+    theme_toggle: "تغییر تم", lang_toggle: "تغییر زبان",
   },
   en: {
     app: "Sepehr", tab_home: "Home", tab_regions: "Regions", tab_settings: "Settings", tab_diag: "Diagnostics",
@@ -201,6 +218,23 @@ window.I18N = {
     ws_clean_path_d: "In “Aether + Windscribe” with AI Mode or Clean-IP rules: “Direct Windscribe” connects without tunnelling through Aether (faster, lower ping; Aether runs alongside); pick “Through Aether” if your ISP blocks direct Windscribe.",
     ws_clean_direct: "Direct Windscribe",
     ws_clean_aether: "Through Aether (Aether + Windscribe)",
+
+    // ---- v0.7.0 visual polish, live 3-lane pipeline, quick ping, domain route tester ----
+    lanes_live_title: "Live 3-lane pipeline", lanes_mode_three: "3-lane smart", lanes_mode_ws_direct: "Windscribe direct",
+    lanes_mode_ws_aether: "Via Aether", lanes_mode_single: "Single-lane", lane_idle: "Idle",
+    lane_bypass_on: "Iran bypass on", lane_bypass_off: "Custom / local", lane_unlimited: "Free & unlimited",
+    lane_single_shared: "Shared active engine", lane_conns: "{n} conns", ws_path_direct: "direct", ws_path_aether: "via Aether",
+    ping_quick: "Quick ping", ping_testing: "Pinging…", ping_meta: "Avg {a} ms · Best {b} ms · Loss {l}%",
+    ping_none: "No response (100% loss)", copy_ip: "Copy IP", fav_only: "Favorites only",
+    rt_title: "Instant domain route tester", rt_hint: "Enter any domain to see which lane handles it under your active settings.",
+    rt_ph: "e.g. chatgpt.com or digikala.com", rt_btn: "Test route", rt_bad: "Enter a valid domain (like example.com)",
+    rt_block: "Blocked", rt_rule_user_block: "Your custom block rule", rt_rule_ad_block: "Built-in ad & tracker blocklist",
+    rt_rule_user_direct: "Your custom direct domains", rt_rule_user_clean: "Your custom Clean-IP domains",
+    rt_rule_user_aether: "Your custom Aether domains", rt_rule_gate_host: "Connection-gate host (pinned Clean egress)",
+    rt_rule_ai_mode: "AI Mode (AI services → Clean-IP)", rt_rule_iran_domain: "Iranian domain list (Direct bypass)",
+    rt_rule_daily_aether: "Everyday traffic category (YouTube/Telegram → Aether)", rt_rule_default_aether: "Smart default lane → Unlimited Aether",
+    rt_rule_default_clean: "Default lane → Clean-IP", rt_rule_single_engine: "Single engine active → routed via active egress",
+    theme_toggle: "Toggle theme", lang_toggle: "Switch language",
   },
 };
 

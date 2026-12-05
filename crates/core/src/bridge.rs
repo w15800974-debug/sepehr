@@ -199,7 +199,10 @@ async fn open(ctx: &Ctx, target: &Target, from_lan: bool) -> Result<TcpStream, u
                 return Err(0x02);
             }
             match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr)).await {
-                Ok(Ok(s)) => Ok(s),
+                Ok(Ok(s)) => {
+                    s.set_nodelay(true).ok();
+                    Ok(s)
+                }
                 Ok(Err(_)) => Err(0x05),
                 Err(_) => Err(0x06),
             }
@@ -262,7 +265,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; 16 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = match r.read(&mut buf).await {
             Ok(0) | Err(_) => break,
@@ -977,5 +980,36 @@ mod tests {
         assert_eq!(lane_of(&b, "blocked.example.net").await, Err(2));
         assert_eq!(b.stats().direct.load(Ordering::Relaxed), 1);
         assert_eq!(b.stats().blocked.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn bridge_streams_bulk_payload_and_counts_bytes() {
+        let eg = fake_egress(0).await;
+        let b = bridge(eg, None, None).await;
+        let s = socks::connect_via(
+            b.addr,
+            &Target::Domain("example.com".into(), 443),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let data: Vec<u8> = (0..(256 * 1024))
+            .map(|i| ((i * 17 + 3) % 251) as u8)
+            .collect();
+        let (mut rd, mut wr) = s.into_split();
+        let send_data = data.clone();
+        let wtask = tokio::spawn(async move {
+            wr.write_all(&send_data).await.unwrap();
+            wr.shutdown().await.unwrap();
+        });
+        let mut got = Vec::with_capacity(data.len());
+        tokio::time::timeout(Duration::from_secs(5), rd.read_to_end(&mut got))
+            .await
+            .expect("echo completed")
+            .unwrap();
+        wtask.await.unwrap();
+        assert_eq!(got, data);
+        assert!(b.stats().tx.load(Ordering::Relaxed) >= data.len() as u64);
+        assert!(b.stats().rx.load(Ordering::Relaxed) >= data.len() as u64);
     }
 }

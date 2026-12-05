@@ -13,8 +13,8 @@
 use sepehr_core::config::{Mode, Settings};
 use sepehr_core::session::{Command, Phase, Session, Status};
 use sepehr_core::{
-    control, diagnose, ikesetup, lan, memory, regions, sysproxy, updater, windscribe, wsaccounts,
-    wsproto,
+    control, diagnose, engine, ikesetup, lan, memory, regions, routes, sysproxy, updater,
+    windscribe, wsaccounts, wsproto,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -251,16 +251,15 @@ async fn set_mode_live(app: State<'_, App>, handle: AppHandle, mode: String) -> 
 // ------------------------------------------------------------ Windscribe --
 
 /// The Windscribe API for the GUI. "via Aether" sends the request only through the local
-/// Aether SOCKS5 port (it must be running); otherwise direct first, Aether as fallback.
-fn ws_api(via_aether: bool) -> windscribe::Api {
-    windscribe::Api {
-        route: if via_aether {
-            windscribe::Route::Aether
-        } else {
-            windscribe::Route::Auto
-        },
-        ..Default::default()
-    }
+/// Aether / active session bridge port; when a session is connected (including under parallel
+/// race mode where Aether binds `18190+`), route via its active bridge (`st.bridge`), falling
+/// back to `STAGE1_PORT` otherwise.
+async fn ws_api_for(app: &App, via_aether: bool) -> windscribe::Api {
+    let st = current_status(app).await;
+    let bridge = (st.phase == Phase::Connected)
+        .then(|| st.bridge.parse::<std::net::SocketAddr>().ok())
+        .flatten();
+    windscribe::Api::for_bridge(via_aether, bridge)
 }
 
 /// JSON for the page after a login step: `{ok, account}`, `{need_2fa}` or `{captcha, wrong}`.
@@ -312,7 +311,8 @@ async fn ws_login(
         code.unwrap_or_default().trim().to_string(),
         via_aether,
     );
-    let step = ws_api(via_aether)
+    let step = ws_api_for(&app, via_aether)
+        .await
         .login_begin(&creds.0, &creds.1, &creds.2)
         .await;
     ws_step(&app, step, creds)
@@ -367,7 +367,8 @@ async fn ws_login_captcha(
         trail_x: trail_x.unwrap_or_default().into_iter().take(500).collect(),
         trail_y: trail_y.unwrap_or_default().into_iter().take(500).collect(),
     };
-    let step = ws_api(p.via_aether)
+    let step = ws_api_for(&app, p.via_aether)
+        .await
         .login_solve((&p.username, &p.password, &p.code), &p.ticket, &solution)
         .await;
     ws_after(&app, step, p)
@@ -377,7 +378,8 @@ async fn ws_login_captcha(
 #[tauri::command]
 async fn ws_login_captcha_new(app: State<'_, App>) -> Result<Value, String> {
     let p = ws_take_pending(&app)?;
-    let step = ws_api(p.via_aether)
+    let step = ws_api_for(&app, p.via_aether)
+        .await
         .login_again((&p.username, &p.password, &p.code), &p.ticket, false)
         .await;
     ws_after(&app, step, p)
@@ -391,10 +393,10 @@ fn ws_login_cancel(app: State<'_, App>) {
 
 /// The saved account; `refresh` asks the API for the current plan and data usage.
 #[tauri::command]
-async fn ws_status(refresh: bool) -> Value {
+async fn ws_status(app: State<'_, App>, refresh: bool) -> Value {
     let mut err = Value::Null;
     if refresh && windscribe::Stored::load().is_some() {
-        if let Err(e) = ws_api(false).status().await {
+        if let Err(e) = ws_api_for(&app, false).await.status().await {
             err = Value::String(e.to_string());
         }
     }
@@ -461,8 +463,9 @@ async fn install_ike_prereqs(app: State<'_, App>, handle: AppHandle) -> Result<V
 
 /// Refresh plan and usage of every saved account (one request each).
 #[tauri::command]
-async fn ws_accounts_refresh() -> Value {
-    let failed = wsaccounts::refresh_all(&ws_api(false)).await;
+async fn ws_accounts_refresh(app: State<'_, App>) -> Value {
+    let api = ws_api_for(&app, false).await;
+    let failed = wsaccounts::refresh_all(&api).await;
     let mut v = wsaccounts::public_list();
     v["failed"] = json!(failed);
     v
@@ -490,14 +493,19 @@ fn ws_account_reveal(id: String) -> Result<String, String> {
 
 /// Log in with an account hash instead of a password.
 #[tauri::command]
-async fn ws_login_hash(hash: String, via_aether: bool) -> Result<Value, String> {
+async fn ws_login_hash(
+    app: State<'_, App>,
+    hash: String,
+    via_aether: bool,
+) -> Result<Value, String> {
     let hash = windscribe::normalize_account_hash(&hash);
     if !windscribe::valid_account_hash(&hash) {
         return Err(
             "Windscribe: the account hash is not valid (it is 32+ letters and digits)".into(),
         );
     }
-    ws_api(via_aether)
+    ws_api_for(&app, via_aether)
+        .await
         .login_hash(&hash)
         .await
         .map_err(|e| e.to_string())?;
@@ -538,7 +546,7 @@ fn ws_signup_json(
 /// Create a hashed (anonymous) account online: generated name and password, then the CAPTCHA.
 #[tauri::command]
 async fn ws_signup(app: State<'_, App>, via_aether: bool) -> Result<Value, String> {
-    let api = ws_api(via_aether);
+    let api = ws_api_for(&app, via_aether).await;
     let (user, pass) = api.generate_credentials().await;
     let step = api.signup_begin((&user, &pass)).await;
     ws_signup_json(&app, step, (user, pass, via_aether))
@@ -584,7 +592,8 @@ async fn ws_signup_captcha(
         trail_x: trail_x.unwrap_or_default().into_iter().take(500).collect(),
         trail_y: trail_y.unwrap_or_default().into_iter().take(500).collect(),
     };
-    let step = ws_api(p.via_aether)
+    let step = ws_api_for(&app, p.via_aether)
+        .await
         .signup_solve((&p.username, &p.password), &p.ticket, &solution)
         .await;
     ws_signup_after(&app, step, p)
@@ -593,7 +602,8 @@ async fn ws_signup_captcha(
 #[tauri::command]
 async fn ws_signup_captcha_new(app: State<'_, App>) -> Result<Value, String> {
     let p = ws_take_signup(&app)?;
-    let step = ws_api(p.via_aether)
+    let step = ws_api_for(&app, p.via_aether)
+        .await
         .signup_again((&p.username, &p.password), &p.ticket, false)
         .await;
     ws_signup_after(&app, step, p)
@@ -605,17 +615,18 @@ fn ws_signup_cancel(app: State<'_, App>) {
 }
 
 #[tauri::command]
-async fn ws_logout() -> Result<Value, String> {
-    ws_api(false).logout().await;
+async fn ws_logout(app: State<'_, App>) -> Result<Value, String> {
+    ws_api_for(&app, false).await.logout().await;
     Ok(windscribe::public_view())
 }
 
 /// Windscribe locations/cities (Pro ones are marked `pro`; `locked` on a free account).
 #[tauri::command]
-async fn ws_locations(refresh: bool) -> Result<Value, String> {
+async fn ws_locations(app: State<'_, App>, refresh: bool) -> Result<Value, String> {
     let st =
         windscribe::Stored::load().ok_or_else(|| windscribe::WsError::NotLoggedIn.to_string())?;
-    let inv = ws_api(false)
+    let inv = ws_api_for(&app, false)
+        .await
         .inventory(refresh)
         .await
         .map_err(|e| e.to_string())?;
@@ -687,20 +698,60 @@ async fn install_update(app: State<'_, App>, handle: AppHandle) -> Result<String
         .map_err(|e| format!("{e:#}"))
 }
 
-/// After an update: start the new version one second from now (the single-instance lock of this
-/// process is gone by then), then stop the session cleanly and exit.
+fn resolve_restart_binary(handle: &AppHandle) -> Result<std::path::PathBuf, String> {
+    if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
+        return Ok(std::path::PathBuf::from(appimage));
+    }
+    let bin = tauri::process::current_binary(&handle.env()).map_err(|e| e.to_string())?;
+    Ok(clean_deleted_exe_path(&bin))
+}
+
+fn clean_deleted_exe_path(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Some(stripped) = path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+            return std::path::PathBuf::from(std::ffi::OsStr::from_bytes(stripped));
+        }
+    }
+    #[cfg(not(unix))]
+    if let Some(stripped) = path.to_string_lossy().strip_suffix(" (deleted)") {
+        return std::path::PathBuf::from(stripped);
+    }
+    path.to_path_buf()
+}
+
+/// After an update: resolve the new binary (`$APPIMAGE` on AppImage, otherwise `/proc/self/exe`
+/// stripped of `" (deleted)"`), wait up to 10 s for the current PID to finish exiting (so
+/// `shutdown` and the single-instance lock release cleanly), then `exec` the new version.
 #[tauri::command]
 fn restart_app(handle: AppHandle) -> Result<(), String> {
-    let bin = tauri::process::current_binary(&handle.env()).map_err(|e| e.to_string())?;
-    std::process::Command::new("sh")
-        .arg("-c")
-        .arg("sleep 1; exec \"$0\"")
+    let bin = resolve_restart_binary(&handle)?;
+    let pid = std::process::id().to_string();
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(
+            "pid=\"$1\"; bin=\"$2\"; i=0; \
+             while [ \"$i\" -lt 100 ] && kill -0 \"$pid\" 2>/dev/null; do \
+               case \"$(sed -n 's/.*) \\([A-Z]\\).*/\\1/p' \"/proc/$pid/stat\" 2>/dev/null)\" in \
+                 Z) break ;; \
+               esac; \
+               if sleep 0.1 2>/dev/null; then i=$((i + 1)); else sleep 1; i=$((i + 10)); fi; \
+             done; \
+             exec \"$bin\"",
+        )
+        .arg("sepehr-restart")
+        .arg(&pid)
         .arg(&bin)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn().map_err(|e| e.to_string())?;
     shutdown(&handle);
     handle.exit(0);
     Ok(())
@@ -722,6 +773,56 @@ async fn run_diagnostics(app: State<'_, App>) -> Result<diagnose::Report, String
         .then(|| st.bridge.parse().ok())
         .flatten();
     Ok(diagnose::run(bridge).await)
+}
+
+#[tauri::command]
+async fn test_domain_route(
+    app: State<'_, App>,
+    domain: String,
+) -> Result<routes::RouteExplanation, String> {
+    let s = cached(&app);
+    let st = current_status(&app).await;
+    let mode = if st.phase == Phase::Connected {
+        st.mode
+    } else {
+        s.mode
+    };
+    routes::RouteIndex::from_settings(&s)
+        .explain_domain(&domain, mode)
+        .ok_or_else(|| "invalid domain".to_string())
+}
+
+#[tauri::command]
+async fn quick_ping_test(app: State<'_, App>) -> Value {
+    let st = current_status(&app).await;
+    let bridge: Option<std::net::SocketAddr> = (st.phase == Phase::Connected)
+        .then(|| st.bridge.parse().ok())
+        .flatten();
+    let mut samples: Vec<Option<f64>> = Vec::with_capacity(3);
+    for i in 0..3 {
+        let s = match bridge {
+            Some(addr) => engine::ping_ms(addr).await,
+            None => engine::ping_direct().await,
+        };
+        samples.push(s);
+        if i == 0 && s.is_none() {
+            break;
+        }
+        if i < 2 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+    let summary = diagnose::summarize_pings(&samples);
+    let vals: Vec<f64> = samples.iter().flatten().copied().collect();
+    let best = vals.iter().copied().reduce(f64::min);
+    json!({
+        "via": if bridge.is_some() { "tunnel" } else if st.phase == Phase::Connected { "kernel" } else { "direct" },
+        "avg_ms": summary.map(|(a, _, _)| a),
+        "jitter_ms": summary.map(|(_, j, _)| j),
+        "loss_pct": summary.map(|(_, _, l)| l).unwrap_or(100.0),
+        "best_ms": best,
+        "samples": vals,
+    })
 }
 
 #[tauri::command]
@@ -906,6 +1007,8 @@ fn main() {
             connect,
             disconnect,
             run_diagnostics,
+            test_domain_route,
+            quick_ping_test,
             logs
         ])
         .setup(|app| {

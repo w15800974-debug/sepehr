@@ -119,8 +119,8 @@ pub struct Cache {
     map: Mutex<CacheMap>,
 }
 
-const CACHE_TTL: Duration = Duration::from_secs(30);
-const CACHE_MAX: usize = 2048;
+const CACHE_TTL: Duration = Duration::from_secs(90);
+const CACHE_MAX: usize = 4096;
 
 impl Cache {
     pub fn get(&self, name: &str, qtype: u16, id: [u8; 2]) -> Option<Vec<u8>> {

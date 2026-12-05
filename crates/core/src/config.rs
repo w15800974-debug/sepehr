@@ -243,16 +243,12 @@ impl Settings {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let p = paths::config_file();
-        if let Some(d) = p.parent() {
-            paths::ensure_dir(d)?;
-        }
-        let tmp = p.with_extension("tmp");
-        std::fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?,
-        )?;
-        std::fs::rename(tmp, p)
+        self.save_to(&paths::config_file())
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        paths::write_private(path, &bytes)
     }
 }
 
@@ -605,5 +601,31 @@ mod tests {
         assert!(json.contains("\"windscribe_direct_clean\":false"));
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert!(!back.windscribe_direct_clean);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_config_file_has_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sepehr-cfg-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("settings.json");
+
+        // Pre-seed with overly broad 0644 permissions to ensure save_to tightens it to 0600
+        std::fs::write(&cfg_path, "{}").unwrap();
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let s = Settings {
+            lan_password: "secret-password".into(),
+            ..Default::default()
+        };
+        s.save_to(&cfg_path).unwrap();
+
+        let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let loaded: Settings = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+        assert_eq!(loaded.lan_password, "secret-password");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

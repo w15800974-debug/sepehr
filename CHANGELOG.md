@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.0 — stability, performance, and UI/UX overhaul
+
+### Fixed — helper lifecycle, post-update restart, race-port routing, QUIC & UI clarity
+* **Helper socket preserved across package upgrades (`packaging/deb-prerm`, `packaging/deb-postinst`, `packaging/install.sh`, `scripts/package.sh`)**: `deb-prerm` and RPM `%preun` now clean up and disable `sepehr-helper.socket`/`sepehr-helper.service` only on full package removal (`remove|purge` for `.deb`, `$1 = 0` for `.rpm`). Post-install scripts (`deb-postinst`, `install.sh`, RPM `%post`) enable and restart `sepehr-helper.socket` and `try-restart sepehr-helper.service` immediately so updated helper binaries take effect cleanly without extra Polkit prompts.
+* **In-app restart after upgrade (`apps/desktop/src-tauri/src/main.rs`)**: `restart_app` prefers `$APPIMAGE` when present, strips Linux `/proc/self/exe`'s `" (deleted)"` suffix after package replacement (`resolve_restart_binary` / `clean_deleted_exe_path`), and waits cleanly (up to 10 s for the current PID to exit and release its single-instance lock) before `exec`ing the new binary.
+* **Windscribe via Aether under parallel race mode (`crates/core/src/windscribe.rs`, `apps/desktop/src-tauri/src/main.rs`, `crates/cli/src/main.rs`, `crates/core/src/session.rs`)**: Added `windscribe::Api::for_bridge(via_aether, active_bridge)` and updated all GUI & CLI Windscribe API commands (and background auto-switch quota checks) to route via the live session bridge (`st.bridge`) when connected, falling back to `STAGE1_PORT` otherwise.
+* **QUIC/UDP coordination (`crates/core/src/session.rs`)**: Explicit `shim_no_udp(chain, ws_userspace)` passed cleanly into both `shim_udp_upstream` and `UpParams.chain`, plus synchronized `tun_params.chain` state on live `SetChain` hot-switches.
+* **Private config file permissions (`crates/core/src/paths.rs`, `crates/core/src/config.rs`)**: Shared `paths::write_private` used by `Settings::save()` (`save_to`) enforces atomic `0o600` file permissions before `rename`, safeguarding `lan_password`.
+* **Accurate disconnect, TUN relay, and Stage 2 status messages (`crates/core/src/session.rs`, `apps/desktop/ui/app.js`)**: Dedicated `MSG_FA` translation for `the IKEv2 SA is gone` prior to generic `Windscribe stopped answering`, updated `TUN relay` messages to «رابط تونل», removed 5 duplicate `MSG_FA` rules, and introduced `windscribe_stage_text` distinguishing `stage 2: Windscribe (direct, WireGuard)…` from `through Aether`.
+
+### Performance — userspace WireGuard throughput & fast direct port selection
+* **Userspace WireGuard engine (`crates/core/src/wgstack.rs`, `crates/core/src/wgudp.rs`, `crates/core/src/bridge.rs`, `crates/core/src/dns.rs`)**: Raised smoltcp TCP windows to 1 MiB RX / 512 KiB TX with 1 ms ACK delay, 256-slot channels, 64 KiB relay buffers, pooled packet buffers, fast-path `try_send` & batched TX/RX loops, immediate Noise handshake wakeup notification, zero-alloc SOCKS5 UDP header framing (`write_socks_udp`), 2 MiB OS UDP buffers (`tune_udp_socket`), `TCP_NODELAY` on direct bridge connections, and 90 s / 4096-entry DNS caching.
+* **Fast direct multi-port WireGuard probing (`crates/core/src/wsmode.rs`, `crates/core/src/session.rs`)**: Added `fast_probe_direct_port` probing `[cached, 443, 80]` concurrently in `Aether + Windscribe (direct)` (both initial `connect_wg` and live `hot_add_windscribe` after `keep_direct` TUN setup) so blocked port 443 no longer stalls connections before failing over to fast port 80.
+
+### Added — modern GPU-light UI/UX redesign & diagnostics tools (`apps/desktop/ui/*`, `crates/core/src/routes.rs`, `apps/desktop/src-tauri/src/main.rs`)
+* **Refreshed dark & light visual design**: Zero-filter GPU-light CSS polish, compact quick Theme & Language buttons in the header, favorites-only region filter, one-click Exit IP copy, and `Escape` keyboard shortcuts.
+* **Live 3-Lane Pipeline home card & telemetry**: Shows live status and counts of Direct / Aether / Clean-IP lanes along with active Windscribe protocol, port, and direct-vs-Aether path (`Status.ws_via_aether`).
+* **Lightweight SVG Ping/Jitter chart & Quick Ping (`quick_ping_test`)**: Inline SVG sparkline displaying live and on-demand ping/jitter/avg/best samples.
+* **One-click Domain Routing Tester (`test_domain_route`, `RouteIndex::explain_domain`)**: Instant rule-by-rule domain routing preview in Settings showing the target lane (`Direct`, `Aether`, `Clean-IP`, `Blocked`) and matched rule reason.
+
 ## 0.6.2 — updater permissions fix under default Linux `umask 0002`
 
 ### Fixed — in-app updater rejected downloaded packages on desktop Linux (`crates/core/src/updater.rs`, `crates/helper/src/update.rs`, `apps/desktop/ui/app.js`)

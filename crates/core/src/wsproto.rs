@@ -438,4 +438,75 @@ mod tests {
             None
         );
     }
+
+    #[tokio::test]
+    async fn probe_wireguard_ports_picks_fast_responder_over_blackholed_port() {
+        use base64::Engine as _;
+        use boringtun::noise::{Tunn, TunnResult};
+        use boringtun::x25519::{PublicKey, StaticSecret};
+
+        let (cpriv, cpub) = crate::windscribe::generate_keypair().unwrap();
+        let (spriv, spub) = crate::windscribe::generate_keypair().unwrap();
+        let dec = |b64: &str| -> [u8; 32] {
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let mut server = Tunn::new(
+            StaticSecret::from(dec(&spriv)),
+            PublicKey::from(dec(&cpub)),
+            None,
+            None,
+            11,
+            None,
+        )
+        .unwrap();
+
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent.local_addr().unwrap().port();
+        let live = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let live_port = live.local_addr().unwrap().port();
+
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut out = [0u8; 2048];
+            while let Ok((n, from)) = live.recv_from(&mut buf).await {
+                if let TunnResult::WriteToNetwork(p) = server.decapsulate(None, &buf[..n], &mut out)
+                {
+                    let _ = live.send_to(p, from).await;
+                    break;
+                }
+            }
+        });
+
+        let cfg = WgConfig {
+            private_key: cpriv,
+            preshared_key: String::new(),
+            peer_public_key: spub,
+            address: "100.64.0.2/32".into(),
+            dns: "10.255.255.1".into(),
+            endpoint_ip: Ipv4Addr::LOCALHOST,
+            port: silent_port,
+            allowed_ips: "0.0.0.0/0".into(),
+            host: "test".into(),
+        };
+
+        let t0 = std::time::Instant::now();
+        let hit = probe_wireguard_ports(
+            &cfg,
+            &[silent_port, live_port],
+            Ipv4Addr::new(10, 255, 255, 1),
+            Duration::from_secs(3),
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        srv_task.abort();
+        drop(silent);
+
+        let (port, _ms) = hit.expect("live port must win");
+        assert_eq!(port, live_port);
+        assert!(elapsed < Duration::from_secs(1), "probed in {elapsed:?}");
+    }
 }

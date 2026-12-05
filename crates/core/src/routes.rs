@@ -27,6 +27,7 @@
 //! (Aether alone, Windscribe alone) there is no second lane: Aether and Clean-IP verdicts quietly use
 //! the one egress, nothing fails.
 use crate::config::{Mode, Settings};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, RwLock};
@@ -42,6 +43,15 @@ const DAILY_CIDR: &str = include_str!("../../../assets/routing/daily_cidr.txt");
 /// The two hosts of the connection gate always use the clean-IP/default egress (never the Aether
 /// lane), so the exit IP shown in the UI is the one the clean engine really gives.
 const GATE_HOSTS: [&str; 2] = ["cp.cloudflare.com", "www.cloudflare.com"];
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RouteExplanation {
+    pub domain: String,
+    pub verdict: &'static str,
+    pub lane: &'static str,
+    pub rule: &'static str,
+    pub has_aether_lane: bool,
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct DomainSet {
@@ -416,41 +426,128 @@ impl RouteIndex {
 
     /// The user's own rules for a host: the most specific one wins; on a tie Direct beats
     /// Clean-IP beats Aether (when a name is in several lists with the same rule).
-    fn user_verdict(&self, host: &str) -> Option<Verdict> {
+    fn user_verdict_detail(&self, host: &str) -> Option<(Verdict, &'static str)> {
         let hits = [
-            (self.user_direct.match_labels(host), 3, Verdict::Direct),
-            (self.user_clean.match_labels(host), 2, Verdict::Clean),
-            (self.user_aether.match_labels(host), 1, Verdict::Aether),
+            (
+                self.user_direct.match_labels(host),
+                3,
+                Verdict::Direct,
+                "user_direct",
+            ),
+            (
+                self.user_clean.match_labels(host),
+                2,
+                Verdict::Clean,
+                "user_clean",
+            ),
+            (
+                self.user_aether.match_labels(host),
+                1,
+                Verdict::Aether,
+                "user_aether",
+            ),
         ];
         hits.into_iter()
-            .filter_map(|(labels, rank, v)| labels.map(|l| (l, rank, v)))
-            .max_by_key(|&(l, rank, _)| (l, rank))
-            .map(|(_, _, v)| v)
+            .filter_map(|(labels, rank, v, rule)| labels.map(|l| (l, rank, v, rule)))
+            .max_by_key(|&(l, rank, _, _)| (l, rank))
+            .map(|(_, _, v, rule)| (v, rule))
+    }
+
+    /// The rules and matching reason in priority order.
+    pub fn judge_host_detail(&self, host: &str) -> (Verdict, &'static str) {
+        if self.user_block.matches(host) {
+            return (Verdict::Block, "user_block");
+        }
+        if self.block_ads && self.ads.matches(host) {
+            return (Verdict::Block, "ad_block");
+        }
+        if let Some(hit) = self.user_verdict_detail(host) {
+            return hit;
+        }
+        let bare = host.trim_end_matches('.');
+        if GATE_HOSTS.iter().any(|g| bare.eq_ignore_ascii_case(g)) {
+            return (Verdict::Clean, "gate_host");
+        }
+        if self.ai_mode && self.ai.matches(host) {
+            return (Verdict::Clean, "ai_mode");
+        }
+        if self.bypass_iran && self.iran_domains.matches(host) {
+            return (Verdict::Direct, "iran_domain");
+        }
+        if self.aether_daily && self.daily.matches(host) {
+            return (Verdict::Aether, "daily_aether");
+        }
+        (Verdict::Proxy, "default")
     }
 
     /// The rules, in priority order (see the module docs): blocked, the user's rules, AI Mode,
     /// Iran bypass, the daily category, then the mode's default route.
     pub fn judge_host(&self, host: &str) -> Verdict {
-        if self.user_block.matches(host) || (self.block_ads && self.ads.matches(host)) {
-            return Verdict::Block;
+        self.judge_host_detail(host).0
+    }
+
+    /// Explain clearly how a user-supplied domain or URL routes under `mode`.
+    pub fn explain_domain(&self, raw: &str, mode: Mode) -> Option<RouteExplanation> {
+        let mut s = raw.trim();
+        if let Some((_, rest)) = s.split_once("://") {
+            s = rest;
         }
-        if let Some(v) = self.user_verdict(host) {
-            return v;
+        if let Some((_, rest)) = s.split_once('@') {
+            s = rest;
         }
-        let bare = host.trim_end_matches('.');
-        if GATE_HOSTS.iter().any(|g| bare.eq_ignore_ascii_case(g)) {
-            return Verdict::Clean;
+        s = s.split(['/', '?', '#']).next().unwrap_or(s);
+        if let Some((host, _)) = s.split_once(':') {
+            s = host;
         }
-        if self.ai_mode && self.ai.matches(host) {
-            return Verdict::Clean;
+        let host = s
+            .trim()
+            .trim_start_matches("*.")
+            .trim_matches('.')
+            .to_ascii_lowercase();
+        if host.is_empty()
+            || host.len() > 253
+            || !host.contains('.')
+            || host
+                .bytes()
+                .any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'.'))
+        {
+            return None;
         }
-        if self.bypass_iran && self.iran_domains.matches(host) {
-            return Verdict::Direct;
-        }
-        if self.aether_daily && self.daily.matches(host) {
-            return Verdict::Aether;
-        }
-        Verdict::Proxy
+        let (verdict, raw_rule) = self.judge_host_detail(&host);
+        let has_aether = has_aether_lane(mode);
+        let lane = self.lane_for(verdict, has_aether);
+        let rule = if verdict == Verdict::Proxy {
+            if !has_aether {
+                "single_engine"
+            } else if self.default_aether {
+                "default_aether"
+            } else {
+                "default_clean"
+            }
+        } else if !has_aether && matches!(verdict, Verdict::Aether | Verdict::Clean) {
+            "single_engine"
+        } else {
+            raw_rule
+        };
+        let to_name = |l: Lane| match l {
+            Lane::Direct => "direct",
+            Lane::Aether => "aether",
+            Lane::Clean => "clean",
+            Lane::Block => "block",
+        };
+        Some(RouteExplanation {
+            domain: host,
+            verdict: match verdict {
+                Verdict::Direct => "direct",
+                Verdict::Aether => "aether",
+                Verdict::Clean => "clean",
+                Verdict::Proxy => "proxy",
+                Verdict::Block => "block",
+            },
+            lane: to_name(lane),
+            rule,
+            has_aether_lane: has_aether,
+        })
     }
 
     /// Map a verdict onto the lanes that exist. `has_aether` is true when a second engine runs, i.e.
@@ -1176,5 +1273,58 @@ mod tests {
         let m = LaneMap::default();
         m.note(Verdict::Direct, &["1.2.3.4".parse().unwrap()]);
         assert!(m.is_empty());
+    }
+
+    #[test]
+    fn explain_domain_resolves_lanes_and_rules_accurately() {
+        let s = Settings {
+            mode: Mode::AetherWindscribe,
+            ai_mode: true,
+            bypass_iran: true,
+            block_ads: true,
+            route_aether_defaults: true,
+            split_direct_domains: vec!["bank.example.net".into()],
+            split_block_domains: vec!["evil.example.org".into()],
+            ..Default::default()
+        };
+        let r = RouteIndex::from_settings(&s);
+        let ai = r
+            .explain_domain("https://ChatGPT.com/chat?x=1", Mode::AetherWindscribe)
+            .unwrap();
+        assert_eq!(ai.domain, "chatgpt.com");
+        assert_eq!(ai.lane, "clean");
+        assert_eq!(ai.rule, "ai_mode");
+
+        let ir = r
+            .explain_domain("digikala.ir", Mode::AetherWindscribe)
+            .unwrap();
+        assert_eq!(ir.lane, "direct");
+        assert_eq!(ir.rule, "iran_domain");
+
+        let custom = r
+            .explain_domain("*.bank.example.net", Mode::AetherWindscribe)
+            .unwrap();
+        assert_eq!(custom.lane, "direct");
+        assert_eq!(custom.rule, "user_direct");
+
+        let blk = r
+            .explain_domain("evil.example.org", Mode::AetherWindscribe)
+            .unwrap();
+        assert_eq!(blk.lane, "block");
+        assert_eq!(blk.rule, "user_block");
+
+        let other = r
+            .explain_domain("example.com", Mode::AetherWindscribe)
+            .unwrap();
+        assert_eq!(other.lane, "aether");
+        assert_eq!(other.rule, "default_aether");
+
+        // Single-engine mode collapses Aether/Clean onto the single egress cleanly
+        let single = r.explain_domain("chatgpt.com", Mode::Aether).unwrap();
+        assert_eq!(single.lane, "clean");
+        assert_eq!(single.rule, "single_engine");
+        assert!(!single.has_aether_lane);
+
+        assert!(r.explain_domain("not a host", Mode::Aether).is_none());
     }
 }
