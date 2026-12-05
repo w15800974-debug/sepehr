@@ -25,6 +25,7 @@ use crate::sysproxy;
 use crate::tunshim::BypassMsg;
 use crate::tunshim::{self, Shim};
 use crate::uplink::{self, Uplink};
+#[cfg(target_os = "linux")]
 use crate::wgudp::{Relay, Upstream};
 use crate::wsmode::{self, WsLive};
 use crate::{
@@ -34,7 +35,9 @@ use crate::{
 use crate::{FWMARK, LOCAL_DNS_PORT, TUN_NAME};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};

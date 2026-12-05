@@ -58,7 +58,7 @@ impl HevRunner {
         tun_fd: i32,
     ) -> anyhow::Result<()> {
         use anyhow::{anyhow, bail};
-        use std::ffi::{c_char, c_int, c_uchar, c_uint, CString};
+        use std::ffi::{c_int, c_uchar, c_uint, CString};
 
         if tun_fd < 0 {
             bail!("invalid TUN file descriptor: {tun_fd}");
@@ -127,12 +127,11 @@ impl HevRunner {
             .spawn(move || {
                 let len = yaml.len() as c_uint;
                 let rc = unsafe { main_fn(yaml.as_ptr(), len, dup_fd) };
-                let _ = c_char::from(0);
                 running.store(false, Ordering::SeqCst);
                 rc
             })
             .map_err(|e| {
-                running.store(false, Ordering::SeqCst);
+                self.running.store(false, Ordering::SeqCst);
                 unsafe { libc::close(dup_fd) };
                 anyhow!("failed to spawn sepehr-hev thread: {e}")
             })?;
