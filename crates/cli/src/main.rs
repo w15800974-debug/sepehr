@@ -889,9 +889,41 @@ async fn update_cmd(install: bool) -> Result<i32> {
         println!("run `sepehr update --install` to download, verify (SHA-256) and install");
         return Ok(0);
     }
+    let last = std::sync::Mutex::new((None, -1i64));
+    let report = move |e: sepehr_core::updater::UpdateEvent| {
+        use sepehr_core::updater::Stage;
+        let mut g = last.lock().unwrap_or_else(|x| x.into_inner());
+        let label = match e.stage {
+            Stage::Checking => "checking the release",
+            Stage::Downloading => "downloading",
+            Stage::Verifying => "verifying SHA-256",
+            Stage::Installing if e.via == "pkexec" => "installing (authorization needed)",
+            Stage::Installing => "installing",
+            Stage::Ready => "ready - restart Sepehr",
+            Stage::Error => "error",
+        };
+        if g.0 != Some(e.stage) {
+            *g = (Some(e.stage), -1);
+            eprintln!("[{}] {label}", e.file);
+        }
+        if e.stage == Stage::Downloading {
+            // a line per 10 %: readable in a terminal and in a log
+            let step = (e.percent / 10.0) as i64;
+            if step > g.1 {
+                g.1 = step;
+                eprintln!(
+                    "  {:>5.1} %  {:.1} / {:.1} MB  {:.1} MB/s",
+                    e.percent,
+                    e.downloaded as f64 / 1_048_576.0,
+                    e.total as f64 / 1_048_576.0,
+                    e.speed_bps / 1_048_576.0
+                );
+            }
+        }
+    };
     println!(
         "{}",
-        sepehr_core::updater::download_and_install(&info, proxy).await?
+        sepehr_core::updater::download_and_install(&info, proxy, &report).await?
     );
     Ok(0)
 }

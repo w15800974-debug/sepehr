@@ -54,7 +54,7 @@ Architecture: amd64
 Maintainer: Sepehr <noreply@users.noreply.github.com>
 Installed-Size: $SIZE
 Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1, iproute2, nftables, libcap2-bin, policykit-1 | polkitd, ca-certificates
-Recommends: systemd-resolved | network-manager, wireguard-tools
+Recommends: systemd-resolved | network-manager, wireguard-tools, strongswan-swanctl, charon-systemd, libcharon-extauth-plugins, libcharon-extra-plugins
 Homepage: https://github.com/w15800974-debug/sepehr
 Description: Sepehr - Aether + Psiphon anti-censorship client
  Aether (anti-DPI) with an optional Psiphon second hop, a local HTTP+SOCKS5 bridge,
@@ -78,7 +78,8 @@ License: MIT AND GPL-3.0-only
 URL: https://github.com/w15800974-debug/sepehr
 AutoReqProv: no
 Requires: webkit2gtk4.1, gtk3, libappindicator-gtk3, iproute, nftables, libcap, polkit, ca-certificates
-Recommends: wireguard-tools
+# IKEv2 (swanctl, charon-systemd and the EAP plugins are all in Fedora's strongswan package)
+Recommends: wireguard-tools, strongswan
 
 %description
 Aether (anti-DPI) with an optional Psiphon second hop, a local HTTP+SOCKS5 bridge,

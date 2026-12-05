@@ -16,6 +16,7 @@ pub mod control;
 pub mod diagnose;
 pub mod dns;
 pub mod engine;
+pub mod ikesetup;
 pub mod ipc;
 pub mod lan;
 pub mod log;

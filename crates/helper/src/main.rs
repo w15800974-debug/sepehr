@@ -7,6 +7,7 @@
 //!
 //! The connection is a lease: when it closes the TUN is torn down.
 mod tun;
+mod update;
 
 use anyhow::Result;
 use sepehr_core::ipc::{Request, Response, UpParams, HELPER_SOCKET};
@@ -256,6 +257,20 @@ fn handle(st: Arc<State>, stream: UnixStream) {
             }
             Ok(Request::GrantMarkCap { path }) => match tun::grant_mark_cap(&path, uid) {
                 Ok(()) => Response::ok(),
+                Err(e) => Response::err(format!("{e:#}")),
+            },
+            // v0.5.6: no password prompt, but everything is re-checked here (see update.rs)
+            Ok(Request::InstallUpdate {
+                path,
+                name,
+                tag,
+                proxy,
+            }) => match update::install_update(uid, &path, &name, &tag, proxy.as_deref()) {
+                Ok(m) => Response::data(serde_json::json!({ "message": m })),
+                Err(e) => Response::err(format!("{e:#}")),
+            },
+            Ok(Request::InstallIke) => match update::install_ike() {
+                Ok(m) => Response::data(serde_json::json!({ "message": m })),
                 Err(e) => Response::err(format!("{e:#}")),
             },
         };

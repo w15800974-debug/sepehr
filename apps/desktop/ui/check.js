@@ -67,4 +67,16 @@ for (const k of ["wsa_title", "wsa_auto", "wsh_login", "wsh_signup", "wsh_create
 for (const s of ["IKEv2 needs strongSwan", "Windscribe account switched automatically", "IKEv2 cannot run through Aether", "swanctl could not register the IKEv2 connection", "strongSwan is unavailable: charon lacks", "IKEv2 did not connect", "only creates accounts from its official apps"]) if (!js.includes(s)) fail("msgFa lacks a translation for: " + s);
 if (/\.innerHTML\s*=/.test(js)) fail("account data must reach the page through textContent only");
 if (bad) process.exit(1);
+// v0.5.6: live updater (steps, bar, MB, MB/s, errors that never lock the UI) and one-click IKEv2 install
+for (const id of ["upd-progress", "upd-steps", "upd-bar", "upd-bar-i", "upd-stats", "upd-err", "btn-upd-restart", "ike-box", "ike-msg", "btn-ike-install"]) if (!ids.has(id)) fail("index.html lacks #" + id);
+const stages = [...html.matchAll(/<li data-st="([a-z]+)"/g)].map((m) => m[1]);
+if (JSON.stringify(stages) !== JSON.stringify(["checking", "downloading", "verifying", "installing", "ready"])) fail("the update steps must be check, download, verify, install, ready; got " + stages);
+for (const c of ["install_update", "restart_app", "install_ike_prereqs"]) if (!js.includes('"' + c + '"')) fail("app.js must call " + c);
+for (const e of ["update-progress", "ike-install"]) if (!js.includes('"' + e + '"')) fail("app.js must listen to " + e);
+if (!/speed_bps/.test(js) || !/MB\/s/.test(js) || !/ev\.downloaded/.test(js)) fail("the progress line needs percent, downloaded/total MB and MB/s");
+if (!/updLock\(false\)/.test(js) || !/stage: "error"/.test(js)) fail("an update error must unlock the UI");
+for (const k of ["upd_st_checking", "upd_st_downloading", "upd_st_verifying", "upd_st_installing", "upd_st_ready", "upd_restart", "ike_title", "ike_install", "ike_installing", "ike_msg_ready", "ike_failed", "wsp_ike_missing_btn"]) if (!fa.includes(k)) fail("missing i18n key " + k);
+for (const s of ["SHA-256 mismatch", "cannot reach GitHub", "download stalled", "update rejected", "installation failed", "no supported package manager"]) if (!js.includes(s)) fail("msgFa lacks a translation for: " + s);
+if (!/ike\.can_install/.test(js) || !/ike\.manager/.test(js)) fail("the IKEv2 box must use the readiness the backend reports");
+
 console.log("UI checks passed (" + fa.length + " strings, " + ids.size + " elements)");

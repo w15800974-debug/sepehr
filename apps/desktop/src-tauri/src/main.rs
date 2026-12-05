@@ -13,9 +13,11 @@
 use sepehr_core::config::{Mode, Settings};
 use sepehr_core::session::{Command, Phase, Session, Status};
 use sepehr_core::{
-    control, diagnose, lan, memory, regions, sysproxy, updater, windscribe, wsaccounts, wsproto,
+    control, diagnose, ikesetup, lan, memory, regions, sysproxy, updater, windscribe, wsaccounts,
+    wsproto,
 };
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::image::Image;
@@ -40,6 +42,28 @@ struct App {
     ws_pending: Mutex<Option<PendingLogin>>,
     /// A hashed-account sign-up that waits for the CAPTCHA (memory only, like `ws_pending`).
     ws_signup: Mutex<Option<PendingSignup>>,
+    /// An update is being downloaded / installed (one at a time; cleared by [`Busy`]).
+    update_busy: AtomicBool,
+    /// The IKEv2 prerequisites are being installed.
+    ike_busy: AtomicBool,
+}
+
+/// Holds a busy flag and clears it when dropped, so an error (or a panic) can never leave the
+/// UI locked behind "already running".
+struct Busy<'a>(&'a AtomicBool);
+
+impl<'a> Busy<'a> {
+    fn take(flag: &'a AtomicBool) -> Option<Busy<'a>> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Busy(flag))
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 struct PendingSignup {
@@ -129,6 +153,8 @@ fn bootstrap(app: State<'_, App>) -> Value {
         "regions": list,
         "windscribe": windscribe::public_view(),
         "version": sepehr_core::VERSION,
+        // the window may have been closed (and rebuilt) while an update was running
+        "update_busy": app.update_busy.load(Ordering::SeqCst),
     })
 }
 
@@ -382,11 +408,55 @@ async fn ws_status(refresh: bool) -> Value {
 
 /// Saved accounts (no hashes, no passwords) and what the protocol picker needs.
 #[tauri::command]
-fn ws_accounts() -> Value {
+fn ws_accounts(app: State<'_, App>) -> Value {
     let mut v = wsaccounts::public_list();
     v["strongswan"] = json!(wsproto::strongswan_installed());
     v["install_hint"] = json!(wsproto::INSTALL_HINT);
+    // v0.5.6: what exactly is missing and whether the one-click install can run here
+    v["ike"] = json!(ikesetup::readiness());
+    v["ike_busy"] = json!(app.ike_busy.load(Ordering::SeqCst));
     v
+}
+
+/// Is IKEv2 ready on this system? (`swanctl`, plugins, package manager) - read from disk, so it
+/// works without root.
+#[tauri::command]
+fn ike_status() -> ikesetup::Readiness {
+    ikesetup::readiness()
+}
+
+/// One-click install of the IKEv2 prerequisites: through `sepehr-helper` (no password), with
+/// `pkexec` as the fallback. Live state goes to the UI as `ike-install` events
+/// (`installing` / `ready` / `error`).
+#[tauri::command]
+async fn install_ike_prereqs(app: State<'_, App>, handle: AppHandle) -> Result<Value, String> {
+    let Some(_busy) = Busy::take(&app.ike_busy) else {
+        return Err("the installation is already running".into());
+    };
+    let _ = handle.emit("ike-install", json!({ "state": "installing" }));
+    let result = match ikesetup::install().await {
+        Ok(via) => {
+            let r = ikesetup::readiness();
+            if r.installed {
+                Ok(json!({ "via": via, "readiness": r }))
+            } else {
+                Err("the packages were installed but swanctl is still missing".to_string())
+            }
+        }
+        Err(e) => Err(format!("{e:#}")),
+    };
+    match &result {
+        Ok(v) => {
+            let _ = handle.emit(
+                "ike-install",
+                json!({ "state": "ready", "via": v["via"].clone() }),
+            );
+        }
+        Err(m) => {
+            let _ = handle.emit("ike-install", json!({ "state": "error", "error": m }));
+        }
+    }
+    result
 }
 
 /// Refresh plan and usage of every saved account (one request each).
@@ -600,14 +670,40 @@ async fn check_update(app: State<'_, App>) -> Result<updater::UpdateInfo, String
     updater::check(proxy).await.map_err(|e| format!("{e:#}"))
 }
 
-/// Re-checks the release itself (the UI is never trusted for what gets installed).
+/// Re-checks the release itself (the UI is never trusted for what gets installed) and reports
+/// every step - check, download (percent, MB, MB/s), SHA-256, install, ready - to the UI as
+/// `update-progress` events. Failures arrive as a `stage: "error"` event and as the `Err`.
 #[tauri::command]
-async fn install_update(app: State<'_, App>) -> Result<String, String> {
+async fn install_update(app: State<'_, App>, handle: AppHandle) -> Result<String, String> {
+    let Some(_busy) = Busy::take(&app.update_busy) else {
+        return Err("an update is already in progress".into());
+    };
     let proxy = update_proxy(&app).await;
-    let info = updater::check(proxy).await.map_err(|e| format!("{e:#}"))?;
-    updater::download_and_install(&info, proxy)
+    let report = move |ev: updater::UpdateEvent| {
+        let _ = handle.emit("update-progress", ev);
+    };
+    updater::run_update(proxy, &report)
         .await
         .map_err(|e| format!("{e:#}"))
+}
+
+/// After an update: start the new version one second from now (the single-instance lock of this
+/// process is gone by then), then stop the session cleanly and exit.
+#[tauri::command]
+fn restart_app(handle: AppHandle) -> Result<(), String> {
+    let bin = tauri::process::current_binary(&handle.env()).map_err(|e| e.to_string())?;
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg("sleep 1; exec \"$0\"")
+        .arg(&bin)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    shutdown(&handle);
+    handle.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -786,6 +882,9 @@ fn main() {
             env_for,
             check_update,
             install_update,
+            restart_app,
+            ike_status,
+            install_ike_prereqs,
             ws_login,
             ws_login_captcha,
             ws_login_captcha_new,

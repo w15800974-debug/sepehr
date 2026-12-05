@@ -177,6 +177,10 @@
                 <option value="ikev2">IKEv2</option>
               </select>
             </div>
+            <div class="ike-box" id="ike-box" data-state="idle" hidden>
+              <div class="row-t"><b data-i18n="ike_title">پیش‌نیازهای IKEv2</b><small id="ike-msg"></small></div>
+              <button class="btn small" id="btn-ike-install" data-i18n="ike_install">نصب پیش‌نیازهای IKEv2</button>
+            </div>
             <div class="sw-row"><button class="btn small ghost" id="btn-ws-locs" data-i18n="ws_reload">بروزرسانی فهرست</button></div>
           </div>
           <div class="card glass" id="ws-fav-card" hidden>
@@ -199,6 +203,19 @@
             <button class="btn" id="btn-upd-check" data-i18n="upd_check">بررسی نسخه جدید</button>
           </div>
           <div class="upd-box" id="upd-box" hidden></div>
+          <div class="upd-progress" id="upd-progress" hidden aria-live="polite">
+            <ol class="upd-steps" id="upd-steps">
+              <li data-st="checking" data-i18n="upd_st_checking">بررسی نسخه</li>
+              <li data-st="downloading" data-i18n="upd_st_downloading">دانلود</li>
+              <li data-st="verifying" data-i18n="upd_st_verifying">راستی‌آزمایی SHA-256</li>
+              <li data-st="installing" data-i18n="upd_st_installing">نصب</li>
+              <li data-st="ready" data-i18n="upd_st_ready">آمادهٔ راه‌اندازی مجدد</li>
+            </ol>
+            <div class="bar" id="upd-bar"><i id="upd-bar-i"></i></div>
+            <div class="upd-stats" id="upd-stats"></div>
+            <div class="upd-err" id="upd-err" hidden></div>
+            <div class="sw-row"><button class="btn" id="btn-upd-restart" data-i18n="upd_restart" hidden>راه‌اندازی مجدد سپهر</button></div>
+          </div>
         </div>
 
         <div id="ws-settings-slot">

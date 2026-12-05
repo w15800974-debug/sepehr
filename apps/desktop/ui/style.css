@@ -198,6 +198,23 @@ html.hidden-window *, html.hidden-window *::before, html.hidden-window *::after 
 .upd-box { margin-top: 8px; padding: 10px 12px; border-radius: 12px; background: var(--field); font-size: 13px; }
 .upd-box pre { white-space: pre-wrap; max-height: 140px; overflow: auto; margin: 6px 0; font: inherit; font-size: 12px; color: var(--muted); }
 .upd-box a { color: var(--accent); }
+.upd-progress { margin-top: 8px; padding: 12px; border-radius: 12px; background: var(--field); }
+.upd-steps { list-style: none; margin: 0 0 10px; padding: 0; display: flex; gap: 4px; justify-content: space-between; }
+.upd-steps li { flex: 1; text-align: center; font-size: 11px; color: var(--muted); padding-top: 14px; position: relative; line-height: 1.35; }
+.upd-steps li::before { content: ""; position: absolute; top: 0; left: 50%; margin-left: -5px; width: 10px; height: 10px; border-radius: 50%; background: var(--card-b); }
+.upd-steps li.active { color: var(--text); font-weight: 700; } .upd-steps li.active::before { background: var(--accent); }
+.upd-steps li.done { color: var(--ok); } .upd-steps li.done::before { background: var(--ok); }
+.upd-steps li.fail { color: var(--bad); font-weight: 700; } .upd-steps li.fail::before { background: var(--bad); }
+.upd-progress .bar.indet i { opacity: .45; }
+.upd-progress .bar i { transition: width .15s linear; }
+.upd-stats { margin-top: 8px; font-size: 12.5px; color: var(--muted); text-align: center; font-variant-numeric: tabular-nums; min-height: 20px; }
+.upd-stats .nums { direction: ltr; unicode-bidi: isolate; color: var(--text); font-weight: 500; }
+.upd-err { margin-top: 8px; padding: 8px 10px; border-radius: 10px; background: color-mix(in srgb, var(--bad) 14%, transparent); color: var(--bad); font-size: 12.5px; }
+.ike-box { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; margin: 8px 0; border-radius: 12px; background: var(--field); border: 1px solid var(--card-b); }
+.ike-box small { display: block; color: var(--muted); font-size: 11.5px; }
+.ike-box[data-state="installing"] small { color: var(--warn); }
+.ike-box[data-state="ready"] small { color: var(--ok); }
+.ike-box[data-state="error"] small { color: var(--bad); }
 .lan-box { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
 .lan-box .kv { display: grid; gap: 4px; font-size: 12px; flex: 1 1 180px; min-width: 0; }
 .lan-box .kv div { display: flex; gap: 6px; align-items: center; justify-content: space-between; }

@@ -187,3 +187,25 @@ texts (`clip_keep_tail`).
 **Plugin check follows the crypto, not a name.** `ike::missing_plugins` wants `eap-mschapv2` plus one MD4/DES provider out of
 `md4`, `openssl`, `gcrypt`, `wolfssl`, `botan` (current distributions have no `md4` plugin; OpenSSL's legacy provider or libgcrypt does
 the work). `ike::missing_plugins_error` names the package per distribution. The real Ubuntu `--stats` line is a unit test.
+
+## Updater and IKEv2 setup (v0.5.6)
+
+```text
+GUI/CLI ── run_update ──► check ─► download (ProgressTracker, update-progress events) ─► SHA-256 ─► install
+                                                                                            │
+                         ┌───────────── Request::InstallUpdate {path,name,tag,proxy} ◄─────┤ (helper socket)
+                         │   validate name/tag/newer ─► open_package (O_NOFOLLOW, owner, perms) ─► copy+hash into
+                         │   /var/lib/sepehr/updates (root) ─► official SHA256SUMS.txt (helper fetches) ─► compare
+                         │   ─► systemd-run --wait --pipe sh -c 'apt-get install … "$1"' sh <staged>
+                         └── unavailable (no socket / not authorized / old helper / cannot verify / cannot run) ─► pkexec
+```
+
+* `Reporter` is a plain `Fn(UpdateEvent)`: the GUI turns it into the `update-progress` Tauri event, the CLI prints lines. Every
+  failure becomes `Stage::Error`, so no front end stays on a half-finished step.
+* The helper never trusts the client: see `crates/helper/src/update.rs` (the flow) and `updater::{validate_update_request,
+  open_package, copy_and_hash, check_hash}` (the pure, tested rules). `REJECT_PREFIX` errors are final; the other prefixes
+  (`not authorized`, `bad request`, `helper cannot verify: `, `helper cannot run: `) mean "use pkexec".
+* `Request::InstallIke` has no parameters. `ikesetup::install_script(pm)` is constant text per package manager; the same text runs
+  in the helper (through `systemd-run`) and in the `pkexec sh -c` fallback. `ikesetup::readiness()` reads the plugin files from
+  disk because charon's VICI socket is root-only.
+

@@ -76,6 +76,13 @@ window.I18N = {
     wsh_user: "نام کاربری", wsh_pass: "رمز عبور", wsh_hash: "هَش", wsh_copy_all: "کپی همه", wsh_close: "ذخیره کردم", wsh_created_toast: "حساب هَش‌شده ساخته و اضافه شد",
     wsp_title: "پروتکل", wsp_hint: "خودکار: برنامه شبکه شما را می‌سنجد و بهترین را برمی‌گزیند. IKEv2 فقط در TUN و حالت «ویندسکرایب خالی» است.",
     wsp_auto: "خودکار", wsp_ike_missing: "IKEv2 به strongSwan نیاز دارد که نصب نیست؛ تا آن موقع WireGuard استفاده می‌شود. نصب:",
+    upd_st_checking: "بررسی نسخه", upd_st_downloading: "دانلود", upd_st_verifying: "راستی‌آزمایی SHA-256", upd_st_installing: "نصب", upd_st_ready: "آمادهٔ راه‌اندازی مجدد",
+    upd_msg_checking: "در حال بررسی آخرین نسخه…", upd_msg_verifying: "در حال مقایسهٔ SHA-256 فایل با SHA256SUMS.txt رسمی…",
+    upd_via_helper: "نصب از طریق sepehr-helper (بدون پرسیدن دوبارهٔ رمز)…", upd_via_pkexec: "منتظر تأیید رمز مدیر سیستم (pkexec)…", upd_via_appimage: "در حال جایگزینی فایل AppImage…",
+    upd_msg_ready: "نصب شد؛ برای استفاده از نسخهٔ جدید سپهر را دوباره راه‌اندازی کنید.", upd_restart: "راه‌اندازی مجدد سپهر", upd_failed: "به‌روزرسانی ناموفق بود", upd_speed: "سرعت", upd_busy: "یک به‌روزرسانی در حال انجام است…",
+    ike_title: "پیش‌نیازهای IKEv2", ike_install: "نصب پیش‌نیازهای IKEv2", ike_installing: "در حال نصب…", ike_retry: "تلاش دوباره",
+    ike_msg_missing: "ناقص است: {m}", ike_msg_installing: "در حال نصب بسته‌ها با {pm} و راه‌اندازی مجدد strongSwan…", ike_msg_ready: "آمادهٔ استفاده", ike_msg_ready_helper: "آمادهٔ استفاده · نصب بدون پرسیدن رمز", ike_msg_ready_pkexec: "آمادهٔ استفاده · نصب با تأیید رمز مدیر سیستم",
+    ike_msg_manual: "مدیر بستهٔ پشتیبانی‌شده پیدا نشد؛ دستی نصب کنید:", ike_failed: "نصب پیش‌نیازهای IKEv2 ناموفق بود", wsp_ike_missing_btn: "IKEv2 به strongSwan (و افزونه‌هایش) نیاز دارد که کامل نیست؛ تا آن موقع WireGuard استفاده می‌شود. با دکمهٔ زیر یک‌کلیکی نصب کنید.",
   },
   en: {
     app: "Sepehr", tab_home: "Home", tab_regions: "Regions", tab_settings: "Settings", tab_diag: "Diagnostics",
@@ -153,6 +160,13 @@ window.I18N = {
     wsh_user: "User name", wsh_pass: "Password", wsh_hash: "Hash", wsh_copy_all: "Copy all", wsh_close: "I saved it", wsh_created_toast: "Hashed account created and added",
     wsp_title: "Protocol", wsp_hint: "Auto: Sepehr probes your network and picks the best one. IKEv2 works only in TUN mode with Windscribe alone.",
     wsp_auto: "Auto", wsp_ike_missing: "IKEv2 needs strongSwan, which is not installed; WireGuard is used until then. Install:",
+    upd_st_checking: "Check version", upd_st_downloading: "Download", upd_st_verifying: "Verify SHA-256", upd_st_installing: "Install", upd_st_ready: "Ready to restart",
+    upd_msg_checking: "Checking for the latest version…", upd_msg_verifying: "Comparing the file's SHA-256 with the official SHA256SUMS.txt…",
+    upd_via_helper: "Installing through sepehr-helper (no password prompt)…", upd_via_pkexec: "Waiting for the administrator password (pkexec)…", upd_via_appimage: "Replacing the AppImage file…",
+    upd_msg_ready: "Installed. Restart Sepehr to use the new version.", upd_restart: "Restart Sepehr", upd_failed: "The update failed", upd_speed: "Speed", upd_busy: "An update is in progress…",
+    ike_title: "IKEv2 prerequisites", ike_install: "Install IKEv2 prerequisites", ike_installing: "Installing…", ike_retry: "Try again",
+    ike_msg_missing: "Incomplete: {m}", ike_msg_installing: "Installing packages with {pm} and restarting strongSwan…", ike_msg_ready: "Ready to use", ike_msg_ready_helper: "Ready to use · installed without a password prompt", ike_msg_ready_pkexec: "Ready to use · installed with the administrator password",
+    ike_msg_manual: "No supported package manager was found; install manually:", ike_failed: "Installing the IKEv2 prerequisites failed", wsp_ike_missing_btn: "IKEv2 needs strongSwan (and its plugins), which are incomplete; WireGuard is used until then. Install them with one click below.",
   },
 };
 

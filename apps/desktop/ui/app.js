@@ -28,7 +28,10 @@
   let wsAdding = false; // the add-account form is open while an account is already active
   let wsFlow = "login"; // which flow the CAPTCHA on screen belongs to: "login" | "signup"
   let wsCreated = null; // {username, password, hash} of a just created account, shown once
-  let wsInfo = { strongswan: true, install_hint: "" };
+  let wsInfo = { strongswan: true, install_hint: "", ike: null, ike_busy: false }; // ike = {installed, ready, missing[], manager, can_install}
+  let ikeState = "idle"; // idle | installing | ready | error (the one-click IKEv2 install)
+  let ikeVia = "", ikeErr = "";
+  let updStage = null, updRunning = false, lastUpd = null; // live update progress
   function wsSet(v) { ws = v || { logged_in: false }; if (ws.accounts) wsAccts = ws.accounts; }
   let chainDirect = null; // chain diagram layout currently drawn
   const hist = { down: [], up: [] };
@@ -50,6 +53,24 @@
 
   // ---- Persian status / error messages (the core speaks English) ----------
   const MSG_FA = [
+    // ---- v0.5.6: updater and one-click IKEv2 install ----
+    [/SHA-256 mismatch/i, "راستی‌آزمایی SHA-256 ناموفق بود: فایل با SHA256SUMS.txt رسمی نمی‌خواند؛ فایل حذف شد و چیزی نصب نشد."],
+    [/is not listed in SHA256SUMS/i, "این فایل در SHA256SUMS.txt رسمی نیست؛ نصب نشد."],
+    [/update rejected/i, "هلپر این بسته را به دلایل امنیتی نپذیرفت (مسیر، نام، نسخه یا هش نامعتبر)؛ چیزی نصب نشد."],
+    [/download stalled/i, "دانلود متوقف شد (۳۰ ثانیه هیچ داده‌ای نرسید)؛ اینترنت را بررسی کنید و دوباره تلاش کنید."],
+    [/cannot reach GitHub/i, "اتصال به GitHub برقرار نشد؛ اینترنت را بررسی کنید (اگر GitHub فیلتر است، اول سپهر را وصل کنید) و دوباره تلاش کنید."],
+    [/GitHub answered (\d+)/i, (m) => "GitHub خطا برگرداند (کد " + m[1] + ")؛ کمی بعد دوباره امتحان کنید."],
+    [/GitHub refused the download/i, "GitHub دانلود را نپذیرفت؛ کمی بعد دوباره امتحان کنید."],
+    [/download is larger than/i, "حجم دانلود بیش از حد مجاز است؛ متوقف شد."],
+    [/authorization was cancelled or refused|installation was cancelled or failed \(pkexec/i, "نصب لغو شد یا مجوز مدیر سیستم داده نشد."],
+    [/pkexec is not available/i, "pkexec روی این سیستم نیست؛ بسته را با دستور نصب خود توزیع نصب کنید."],
+    [/helper stopped answering/i, "هلپر پیش از پایان نصب پاسخ نداد؛ نسخهٔ نصب‌شده را بررسی کنید."],
+    [/another installation is already running|installation is already running/i, "یک نصب دیگر هم‌اکنون در حال اجراست."],
+    [/an update is already in progress/i, "یک به‌روزرسانی هم‌اکنون در حال انجام است."],
+    [/already up to date/i, "نسخهٔ شما به‌روز است."],
+    [/no supported package manager/i, "مدیر بستهٔ پشتیبانی‌شده (apt، dnf، pacman) پیدا نشد؛ strongSwan را دستی نصب کنید."],
+    [/swanctl is still missing/i, "بسته‌ها نصب شدند اما swanctl هنوز پیدا نمی‌شود؛ خروجی ترمینال را بررسی کنید."],
+    [/installation failed \(([^)]*)\):?\s*([\s\S]*)/i, (m) => "نصب ناموفق بود (" + m[1] + ")" + (m[2] ? ": " + m[2].trim().slice(-200) : "")],
     [/too many attempts from this network/i, "ویندسکرایب: از این شبکه تلاش‌های زیادی شده؛ کمی صبر کنید و دوباره امتحان کنید."],
     [/only creates accounts from its official apps/i, "ویندسکرایب روی این شبکه حساب جدید را فقط از برنامه‌های رسمی خودش می‌سازد؛ حساب را در سایت ویندسکرایب بسازید و با هَش یا رمز وارد شوید."],
     [/refused the sign-up/i, "ویندسکرایب ساخت حساب را نپذیرفت (محدودیت سرور یا نام تکراری)؛ بعداً دوباره امتحان کنید."],
@@ -130,8 +151,21 @@
     [/Windscribe: API error 500/i, "ویندسکرایب: خطای داخلی سرور (۵۰۰)؛ کمی بعد دوباره امتحان کنید."],
     [/Windscribe: API error (\d+)/i, (m) => "ویندسکرایب: خطای سرور (کد " + m[1] + ")؛ کمی بعد دوباره امتحان کنید."],
   ];
+  // English: the same errors, without the transport details
+  const MSG_EN = [
+    [/SHA-256 mismatch/i, "SHA-256 check failed: the file does not match the official SHA256SUMS.txt. It was deleted and nothing was installed."],
+    [/update rejected/i, "The helper refused this package for security reasons (path, name, version or hash). Nothing was installed."],
+    [/download stalled/i, "The download stalled (no data for 30 s). Check your internet connection and try again."],
+    [/cannot reach GitHub/i, "Cannot reach GitHub. Check your internet connection (if GitHub is filtered, connect Sepehr first) and try again."],
+    [/authorization was cancelled or refused|installation was cancelled or failed \(pkexec/i, "Installation was cancelled or the administrator password was not accepted."],
+    [/helper stopped answering/i, "The helper stopped answering before the installation finished. Check the installed version."],
+  ];
   function msgFa(m) {
-    if (lang !== "fa" || !m) return m;
+    if (!m) return m;
+    if (lang !== "fa") {
+      for (const [re, to] of MSG_EN) if (re.test(m)) return to;
+      return m;
+    }
     for (const [re, to] of MSG_FA) {
       const x = re.exec(m);
       if (x) return typeof to === "function" ? to(x) : to;
@@ -354,10 +388,54 @@
 
   // --------------------------------------------------------------- updater --
   let updInfo = null;
+  const UPD_STAGES = ["checking", "downloading", "verifying", "installing", "ready"];
+  const mb = (n) => (n / 1048576).toFixed(1);
+  // the buttons are locked only while a run is really going on; every error path unlocks them
+  function updLock(on) {
+    updRunning = on;
+    $("btn-upd-check").disabled = on;
+    const b = $("btn-upd-install");
+    if (b) b.disabled = on;
+  }
+  // One live step of the update flow (the `update-progress` event of the backend).
+  function showUpdProgress(ev) {
+    lastUpd = ev;
+    const st = ev.stage;
+    if (st !== "error") updStage = st;
+    $("upd-progress").hidden = false;
+    const idx = Math.max(0, UPD_STAGES.indexOf(updStage));
+    $("upd-steps").querySelectorAll("li").forEach((li, i) => {
+      li.className = i < idx ? "done" : i > idx ? "" : st === "error" ? "fail" : st === "ready" ? "done" : "active";
+    });
+    const known = st === "downloading" && ev.total > 0;
+    $("upd-bar").classList.toggle("indet", st !== "downloading" || !known);
+    const pct = st === "downloading" ? (known ? ev.percent : 0) : st === "checking" ? 0 : 100;
+    $("upd-bar-i").style.width = Math.max(0, Math.min(100, pct)) + "%";
+    const nums = el("div", { class: "nums", dir: "ltr" });
+    const txt = el("div", {});
+    if (st === "downloading") {
+      nums.textContent = known
+        ? ev.percent.toFixed(1) + "% · " + mb(ev.downloaded) + " / " + mb(ev.total) + " MB · " + mb(ev.speed_bps) + " MB/s"
+        : mb(ev.downloaded) + " MB · " + mb(ev.speed_bps) + " MB/s";
+    } else if (st === "verifying") txt.textContent = t("upd_msg_verifying");
+    else if (st === "installing") txt.textContent = t(ev.via === "pkexec" ? "upd_via_pkexec" : ev.via === "appimage" ? "upd_via_appimage" : "upd_via_helper");
+    else if (st === "ready") txt.textContent = t("upd_msg_ready");
+    else if (st === "checking") txt.textContent = t("upd_msg_checking");
+    $("upd-stats").replaceChildren(nums, txt);
+    const err = $("upd-err");
+    err.hidden = st !== "error";
+    if (st === "error") err.textContent = t("upd_failed") + ": " + msgFa(String(ev.error || ""));
+    if (st === "error" || st === "ready") updLock(false);
+    $("btn-upd-restart").hidden = st !== "ready";
+    const ib = $("btn-upd-install");
+    if (ib && st === "ready") ib.hidden = true;
+  }
   async function checkUpdate() {
+    if (updRunning) return;
     const btn = $("btn-upd-check"), box = $("upd-box");
     btn.disabled = true;
     box.hidden = false;
+    $("upd-progress").hidden = true;
     box.replaceChildren(el("span", { class: "sub", text: t("upd_checking") }));
     try {
       const i = await invoke("check_update");
@@ -381,14 +459,59 @@
     btn.disabled = false;
   }
   async function installUpdate() {
-    const b = $("btn-upd-install");
-    if (b) b.disabled = true;
-    $("upd-box").prepend(el("div", { class: "sub", text: t("upd_installing") }));
+    if (updRunning) return;
+    updLock(true);
+    updStage = "checking";
+    showUpdProgress({ stage: "checking", percent: 0, downloaded: 0, total: 0, speed_bps: 0 });
     try {
       await invoke("install_update");
-      toast(t("upd_installed"));
-    } catch (e) { toast(String(e), true); }
-    if (b) b.disabled = false;
+    } catch (e) {
+      // the backend already sent an `error` event; this covers a failure before it could
+      showUpdProgress({ stage: "error", error: String(e) });
+      toast(String(e), true);
+    }
+    if (updRunning) updLock(false);
+  }
+
+  // ------------------------------------------- one-click IKEv2 prerequisites --
+  function renderIkeBox() {
+    const box = $("ike-box"), ike = wsInfo.ike;
+    if (!ike) { box.hidden = true; return; }
+    const needs = !ike.ready;
+    box.hidden = !(needs || ikeState === "installing" || ikeState === "ready" || ikeState === "error");
+    if (box.hidden) return;
+    const state = ikeState === "idle" ? "missing" : ikeState;
+    box.dataset.state = state;
+    const btn = $("btn-ike-install");
+    let msg;
+    if (ikeState === "installing") msg = t("ike_msg_installing").replace("{pm}", ike.manager || "apt/dnf/pacman");
+    else if (ikeState === "ready") msg = t(ikeVia === "helper" ? "ike_msg_ready_helper" : ikeVia === "pkexec" ? "ike_msg_ready_pkexec" : "ike_msg_ready");
+    else if (ikeState === "error") msg = t("ike_failed") + ": " + msgFa(ikeErr);
+    else if (!ike.can_install) msg = t("ike_msg_manual") + " " + wsInfo.install_hint;
+    else msg = t("ike_msg_missing").replace("{m}", (ike.missing || []).join(", "));
+    setT("ike-msg", msg);
+    btn.hidden = ikeState === "ready" || (!ike.can_install && ikeState !== "installing");
+    btn.disabled = ikeState === "installing";
+    setT("btn-ike-install", t(ikeState === "installing" ? "ike_installing" : ikeState === "error" ? "ike_retry" : "ike_install"));
+  }
+  async function installIke() {
+    if (ikeState === "installing") return;
+    ikeState = "installing";
+    ikeErr = "";
+    renderIkeBox();
+    try {
+      const r = await invoke("install_ike_prereqs");
+      ikeState = "ready";
+      ikeVia = (r && r.via) || "";
+      if (r && r.readiness) wsInfo.ike = r.readiness;
+      toast(t("ike_msg_ready"));
+    } catch (e) {
+      ikeState = "error";
+      ikeErr = String(e);
+      toast(t("ike_failed") + ": " + msgFa(ikeErr), true);
+    }
+    renderIkeBox();
+    await wsLoadAccounts(); // re-reads the disk: the protocol hint and the box follow the real state
   }
 
   // ---------------------------------------------------- smart memory reset --
@@ -570,7 +693,8 @@
     try {
       const v = await invoke("ws_accounts");
       wsAccts = v.accounts || [];
-      wsInfo = { strongswan: !!v.strongswan, install_hint: v.install_hint || "" };
+      wsInfo = { strongswan: !!v.strongswan, install_hint: v.install_hint || "", ike: v.ike || null, ike_busy: !!v.ike_busy };
+      if (wsInfo.ike_busy) ikeState = "installing";
     } catch (_) { /* the list simply stays as it was */ }
     renderWsAccount();
     renderWsLocations();
@@ -854,8 +978,10 @@
     if (sel.options.length !== ports.length) sel.replaceChildren(...ports.map((p) => el("option", { value: String(p), text: String(p) })));
     sel.value = String(S.windscribe_port || 443);
     $("ws-proto").value = S.windscribe_protocol || "auto";
+    const canInstall = !!(wsInfo.ike && wsInfo.ike.can_install);
     setT("ws-proto-hint", (S.windscribe_protocol === "ikev2" || S.windscribe_protocol === "auto") && !wsInfo.strongswan
-      ? t("wsp_ike_missing") + " " + wsInfo.install_hint : t("wsp_hint"));
+      ? (canInstall ? t("wsp_ike_missing_btn") : t("wsp_ike_missing") + " " + wsInfo.install_hint) : t("wsp_hint"));
+    renderIkeBox();
     const list = $("ws-list"), favBox = $("ws-fav-list");
     if (!isWs(S.mode)) return;
     if (!ws.logged_in || !wsInv) {
@@ -1141,6 +1267,8 @@
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === "fa" ? "rtl" : "ltr";
     document.querySelectorAll("[data-i18n]").forEach((e) => (e.textContent = t(e.dataset.i18n)));
+    if (lastUpd && !$("upd-progress").hidden) showUpdProgress(lastUpd);
+    renderIkeBox();
     document.querySelectorAll("[data-i18n-ph]").forEach((e) => (e.placeholder = t(e.dataset.i18nPh)));
     if (S) writeAll();
     renderStatus(last);
@@ -1178,6 +1306,10 @@
       await poll();
     });
     $("btn-upd-check").addEventListener("click", checkUpdate);
+    $("btn-ike-install").addEventListener("click", installIke);
+    $("btn-upd-restart").addEventListener("click", async () => {
+      try { await invoke("restart_app"); } catch (e) { toast(String(e), true); }
+    });
     $("split-add").addEventListener("click", addSplit);
     $("split-in").addEventListener("keydown", (e) => { if (e.key === "Enter") addSplit(); });
     $("dns-sel").addEventListener("change", dnsChanged);
@@ -1286,6 +1418,7 @@
     $("env-box").textContent = envText;
     applyLang();
     $("upd-ver").textContent = "v" + boot.version;
+    if (boot.update_busy) { updLock(true); showUpdProgress({ stage: "downloading", percent: 0, downloaded: 0, total: 0, speed_bps: 0 }); }
     await poll();
     startTimers();
     // hidden / minimised: stop every timer and pause CSS animations (no CPU/GPU wake-ups)
@@ -1295,6 +1428,17 @@
       else { poll(); startTimers(); }
     });
     if (TAURI.event && TAURI.event.listen) {
+      TAURI.event.listen("update-progress", (e) => {
+        if (!updRunning && e.payload && e.payload.stage !== "error" && e.payload.stage !== "ready") updLock(true); // a run started before this window was (re)opened
+        showUpdProgress(e.payload);
+      });
+      TAURI.event.listen("ike-install", (e) => {
+        const p = e.payload || {};
+        if (p.state === "installing") ikeState = "installing";
+        else if (p.state === "ready") { ikeState = "ready"; ikeVia = p.via || ""; }
+        else if (p.state === "error") { ikeState = "error"; ikeErr = String(p.error || ""); }
+        renderIkeBox();
+      });
       TAURI.event.listen("settings-changed", async () => {
         const b = await invoke("bootstrap");
         S = b.settings;

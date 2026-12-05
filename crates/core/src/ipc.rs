@@ -125,6 +125,25 @@ pub enum Request {
     WgEndpoint {
         endpoint: String,
     },
+    /// v0.5.6: install an official Sepehr `.deb`/`.rpm` that the client downloaded, without a
+    /// password prompt. The helper re-validates everything itself (path, name, version) and
+    /// compares the SHA-256 of its own root-owned copy with the `SHA256SUMS.txt` it fetches from
+    /// the official release - nothing the client says about the hash is trusted.
+    InstallUpdate {
+        /// Absolute path of the downloaded package (a regular file owned by the caller).
+        path: String,
+        /// Official file name, e.g. `sepehr_0.5.6_amd64.deb`.
+        name: String,
+        /// Release tag, e.g. `v0.5.6`.
+        tag: String,
+        /// Local bridge (`127.0.0.1:port`) to fetch `SHA256SUMS.txt` through when connected.
+        #[serde(default)]
+        proxy: Option<String>,
+    },
+    /// v0.5.6: install the strongSwan packages IKEv2 needs with the distribution's package
+    /// manager (apt / dnf / pacman, detected by the helper) and restart strongSwan. Takes no
+    /// parameters on purpose: the package list is fixed inside the helper.
+    InstallIke,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -227,16 +246,23 @@ impl Client {
     }
 
     pub async fn request(&mut self, req: &Request) -> Result<Response> {
+        self.request_timeout(req, std::time::Duration::from_secs(60))
+            .await
+    }
+
+    /// Like [`Client::request`] with a custom wait (package installs take minutes).
+    pub async fn request_timeout(
+        &mut self,
+        req: &Request,
+        wait: std::time::Duration,
+    ) -> Result<Response> {
         let mut line = serde_json::to_vec(req)?;
         line.push(b'\n');
         self.w.write_all(&line).await?;
         let mut resp = String::new();
-        let n = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            self.r.read_line(&mut resp),
-        )
-        .await
-        .map_err(|_| anyhow!("helper did not answer"))??;
+        let n = tokio::time::timeout(wait, self.r.read_line(&mut resp))
+            .await
+            .map_err(|_| anyhow!("helper did not answer"))??;
         if n == 0 {
             return Err(anyhow!("helper closed the connection"));
         }
@@ -273,6 +299,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(j, r#"{"cmd":"bypass_add","ips":["1.2.3.4"]}"#);
+        assert_eq!(
+            serde_json::to_string(&Request::InstallIke).unwrap(),
+            r#"{"cmd":"install_ike"}"#
+        );
+        let u: Request = serde_json::from_str(
+            r#"{"cmd":"install_update","path":"/x/a.deb","name":"a.deb","tag":"v1.0.0"}"#,
+        )
+        .unwrap();
+        assert!(matches!(u, Request::InstallUpdate { proxy: None, .. }));
     }
 
     #[tokio::test]

@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.5.6 — 2026-12-13 (live updater with no second password prompt, one-click IKEv2 prerequisites)
+
+### Added — live update progress (`crates/core/src/updater.rs`, `apps/desktop`)
+The in-app updater reports every step as an `update-progress` event: **check → download → SHA-256 → install → ready**. The download
+carries the exact percent, MB downloaded of MB total and the speed in MB/s (a 2-second sliding average, throttled to ~10 events a
+second by the pure `ProgressTracker`; the size falls back to the asset size of the release when the server sends no length). The
+Settings card shows a five-step indicator with a bar and the numbers, in Persian (RTL) and English (LTR). Errors (no internet,
+stalled link after 30 s, hash mismatch, no authorization) arrive as a `stage: "error"` event with a clear message in both languages;
+the buttons are always released (a backend `Busy` guard and a UI `updLock(false)` on every error path), and a window that was closed
+and re-opened mid-update re-attaches to the running job. New **Restart Sepehr** button (`restart_app`): the new version starts one
+second later so the single-instance lock is gone, the session is stopped cleanly first. Redirects may only lead to GitHub hosts; the
+checksum list is read into memory (no `SHA256SUMS.txt` left in a user-writable cache); `sepehr update --install` prints the same
+steps in the terminal.
+
+### Added — password-free install through `sepehr-helper` (`Request::InstallUpdate`)
+No sudo password is stored anywhere. `.deb`/`.rpm` updates are handed to the helper, which trusts nothing the client says:
+* the name must be an official `sepehr_X.Y.Z_amd64.deb` / `sepehr-X.Y.Z-1.x86_64.rpm`, the tag `vX.Y.Z` must match it, and the
+  version must be **newer** than the installed one (no downgrade through the privileged path);
+* the path must be absolute and canonical (no `..`, `.`, `//`, NUL), the file name must equal the package name, the directory must
+  be a real directory (not a symlink) owned by the caller or root and not writable by others; the file is opened with `O_NOFOLLOW`
+  and must be a regular, single-link, caller-owned file that nobody else can write;
+* the package is **copied into the root-owned `/var/lib/sepehr/updates` while it is hashed** (so the hash is of the bytes that get
+  installed - no check/use window), `SHA256SUMS.txt` is fetched by the helper itself from
+  `github.com/w15800974-debug/sepehr/releases/download/<tag>/` (redirects restricted to GitHub hosts) and the hashes must be equal;
+* the package manager runs from a transient `systemd-run` unit - outside the helper's own sandbox (small capability set,
+  `NoNewPrivileges`), which `dpkg`/`rpm` cannot work in, and so that an upgrade restarting the helper cannot kill it. If the helper
+  connection drops, the client waits for the installed version to change instead of guessing.
+If the helper is missing, the user is not authorized, the helper is older than the app, it cannot reach GitHub or `systemd-run`
+refuses, the updater falls back to the previous `pkexec` path automatically. A refusal on principle (`update rejected: …`) is final.
+
+### Added — one-click IKEv2 prerequisites (`crates/core/src/ikesetup.rs`, `Request::InstallIke`)
+When strongSwan or one of its plugins (`eap-mschapv2`, `eap-identity`, an MD4 provider) is missing, the Windscribe protocol row shows
+**Install IKEv2 prerequisites** with the live state *installing / ready / error*. The package manager is detected (apt, dnf,
+pacman) and a **constant** script installs `strongswan-swanctl charon-systemd libcharon-extauth-plugins libcharon-extra-plugins
+libstrongswan-standard-plugins` (apt; `strongswan` for dnf and pacman) and restarts strongSwan; the request has no parameters, so
+nothing can be injected. The readiness is read from the plugin files on disk (charon's VICI socket is root-only) and an unknown
+plugin layout is never accused. Helper first, `pkexec sh -c <the same script>` as the fallback.
+
+### Packaging (`scripts/package.sh`)
+The `.deb` now *Recommends* `strongswan-swanctl, charon-systemd, libcharon-extauth-plugins, libcharon-extra-plugins`, the `.rpm`
+*Recommends* `strongswan`, so fresh installs have IKEv2 ready.
+
+### Tests
+Progress arithmetic (exact percent, never above 100 %, sliding speed, throttling), a local HTTP server for the streamed download
+(monotonic percent, 100 % at the end, dead link → error, size limit), official package names and versions (traversal, wrong arch,
+pre-release, `..`), tag/name/newer-version rules, loopback-only proxy, canonical-path rules, symlinked file and directory,
+hard link, foreign owner, writable file/directory, FIFO-like and empty files, SHA-256 of the copy (match, swapped file, unlisted
+file, upper-case list, size limit), `Send`-ness of the flows (Tauri spawns them), package-manager detection, the constant
+install scripts, missing-plugin and readiness rules, the helper's `systemd-run` argument layout, one-install-at-a-time lock,
+IPC tags. UI checks cover the five steps, the events, the unlock-on-error rule and the new strings in both languages.
+
 ## 0.5.5 — 2026-12-12 (both kinds of account hash, IKE SA liveness, LAN share in every mode)
 
 ### Fixed — hashed login accepts the official hash too (`crates/core/src/windscribe.rs`)
