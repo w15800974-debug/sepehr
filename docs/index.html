@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="fa" dir="rtl" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>سپهر — فیلترشکن بومی، متن‌باز و هوشمند لینوکس | Sepehr</title>
+<meta name="description" content="سپهر (Sepehr) کلاینت بومی لینوکس برای Aether با حالت‌های اختیاری Psiphon و Windscribe، مسیریابی هوشمند سه‌مسیره و حالت هوش مصنوعی. متن‌باز، سبک و ساخته‌شده با Rust + Tauri.">
+<meta name="theme-color" content="#04060d">
+<meta property="og:title" content="سپهر — فیلترشکن بومی، متن‌باز و هوشمند لینوکس">
+<meta property="og:description" content="Native, open-source, smart Linux circumvention client — Aether · Psiphon · Windscribe, 3-lane smart routing and one-click AI Mode.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://w15800974-debug.github.io/sepehr/">
+<link rel="canonical" href="https://w15800974-debug.github.io/sepehr/">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2338bdf8'/%3E%3Cstop offset='1' stop-color='%23a78bfa'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='%2307091a'/%3E%3Ccircle cx='32' cy='32' r='17' fill='none' stroke='url(%23g)' stroke-width='4'/%3E%3Cellipse cx='32' cy='32' rx='28' ry='9' fill='none' stroke='url(%23g)' stroke-width='3' transform='rotate(-25 32 32)'/%3E%3Ccircle cx='32' cy='32' r='5' fill='url(%23g)'/%3E%3C/svg%3E">
+<link rel="preload" href="fonts/Vazirmatn-Regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/Vazirmatn-Bold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="styles.css">
+<script>
+(function(){var d=document.documentElement;d.classList.add('js');try{var t=localStorage.getItem('sepehr-theme');if(t==='light'||t==='dark')d.setAttribute('data-theme',t);else if(window.matchMedia&&matchMedia('(prefers-color-scheme: light)').matches&&!localStorage.getItem('sepehr-theme-set'))d.setAttribute('data-theme','dark');var l=localStorage.getItem('sepehr-lang');if(l==='en'){d.lang='en';d.dir='ltr';}}catch(e){}})();
+</script>
+</head>
+<body>
+
+<!-- ============ SVG SPRITE ============ -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <linearGradient id="gBrand" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#38bdf8"/><stop offset=".55" stop-color="#818cf8"/><stop offset="1" stop-color="#c084fc"/></linearGradient>
+    <symbol id="i-logo" viewBox="0 0 48 48"><circle cx="24" cy="24" r="12.5" fill="none" stroke="url(#gBrand)" stroke-width="3.4"/><ellipse cx="24" cy="24" rx="21" ry="7" fill="none" stroke="url(#gBrand)" stroke-width="2.4" transform="rotate(-25 24 24)"/><circle cx="24" cy="24" r="4" fill="url(#gBrand)"/><circle cx="41" cy="16.5" r="2.4" fill="#34d399"/></symbol>
+    <symbol id="i-github" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></g></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M21 12.8A9 9 0 1111.2 3a7 7 0 009.8 9.8z"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 3v12m0 0l-4-4m4 4l4-4M4 20h16"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 012-2h9"/></g></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" d="M5 12.5l5 5L20 7"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M12 3v9M6.4 6.4a8 8 0 1011.2 0"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M8.5 12l2.5 2.5 4.5-5"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M13 2L4 14h7l-1 8 9-12h-7z"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9m-3 3l3 3m-6-0l2 2"/></g></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.6-3.6 3.2-5.5 6.5-5.5s5.9 1.9 6.5 5.5"/><path d="M16 4.6a3.5 3.5 0 010 6.8M18 14.7c1.9.7 3.1 2.4 3.5 5.3"/></g></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></g></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 10l3 2-3 2M12.5 15H17"/></g></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M20 11a8 8 0 00-14-4M4 4v4h4M4 13a8 8 0 0014 4M20 20v-4h-4"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></g></symbol>
+    <symbol id="i-qr" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3m4-3v7h-4m-3 0v-3"/></g></symbol>
+    <symbol id="i-leaf" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5 20C4 11 9 4 20 4c0 11-6 16-15 16zM5 20l9-9"/></symbol>
+    <symbol id="i-route" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M6 16.5V10a3 3 0 013-3h6.5"/></g></symbol>
+    <symbol id="i-package" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
+    <symbol id="i-sparkles" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="4" y="10" width="16" height="11" rx="3"/><path d="M8 10V7a4 4 0 018 0v3"/></g></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></g></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M5 12h14m-5-5l5 5-5 5"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6"/></symbol>
+  </defs>
+</svg>
+
+<a class="skip" href="#main" data-i18n="skip">پرش به محتوا</a>
+<div class="progress" id="progress" aria-hidden="true"></div>
+<div class="bg-orbs" aria-hidden="true"><i></i><i></i><i></i></div>
+
+<!-- ============ NAV ============ -->
+<header class="nav-wrap">
+  <nav class="nav glass" id="nav" aria-label="Main">
+    <a class="brand" href="#top" aria-label="Sepehr">
+      <svg class="brand-logo"><use href="#i-logo"/></svg>
+      <span class="brand-name"><b data-i18n="brand">سپهر</b><small>Sepehr</small></span>
+    </a>
+    <ul class="nav-links" id="navLinks">
+      <li><a href="#simulator" data-i18n="nav_sim">شبیه‌ساز مسیریابی</a></li>
+      <li><a href="#modes" data-i18n="nav_modes">حالت‌ها</a></li>
+      <li><a href="#features" data-i18n="nav_feat">قابلیت‌ها</a></li>
+      <li><a href="#download" data-i18n="nav_dl">دانلود</a></li>
+      <li><a href="#faq" data-i18n="nav_faq">پرسش‌ها</a></li>
+    </ul>
+    <div class="nav-tools">
+      <button class="icon-btn lang-btn" id="langBtn" type="button" aria-label="Language"><span id="langLbl">EN</span></button>
+      <button class="icon-btn" id="themeBtn" type="button" aria-label="Theme"><svg class="ic i-sun"><use href="#i-sun"/></svg><svg class="ic i-moon"><use href="#i-moon"/></svg></button>
+      <a class="btn mini-btn gh-btn" href="https://github.com/w15800974-debug/sepehr" target="_blank" rel="noopener"><svg class="ic"><use href="#i-github"/></svg><span>GitHub</span></a>
+      <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Menu" aria-expanded="false"><svg class="ic"><use href="#i-menu"/></svg></button>
+    </div>
+  </nav>
+</header>
+
+<main id="main">
+<!-- ============ HERO ============ -->
+<section class="hero" id="top">
+  <canvas id="heroCanvas" aria-hidden="true"></canvas>
+  <div class="hero-fade" aria-hidden="true"></div>
+  <div class="container hero-grid">
+    <div class="hero-copy">
+      <a class="badge reveal" href="https://github.com/w15800974-debug/sepehr/releases/latest" target="_blank" rel="noopener">
+        <span class="pulse"></span><b id="heroVer">v0.9.0</b><span class="sep">·</span><span data-i18n="badge">رابط Bento Cockpit تازه</span>
+      </a>
+      <h1 class="reveal" data-delay="1">
+        <span data-i18n="h1a">فیلترشکن بومی،</span>
+        <span class="grad" data-i18n="h1b">متن‌باز و هوشمند</span>
+        <span data-i18n="h1c">برای لینوکس</span>
+      </h1>
+      <p class="lead reveal" data-delay="2" data-i18n="lead">سپهر یک کلاینت بومی لینوکس برای Aether است؛ با حالت‌های اختیاری Psiphon و Windscribe، مسیریابی هوشمند سه‌مسیره و یک کلید «حالت هوش مصنوعی». ساخته‌شده با Rust و Tauri v2 — بدون Electron.</p>
+      <div class="cta reveal" data-delay="3">
+        <a class="btn primary lg" id="heroDl" href="https://github.com/w15800974-debug/sepehr/releases/latest" target="_blank" rel="noopener">
+          <svg class="ic"><use href="#i-download"/></svg><span data-i18n="cta_dl">دانلود آخرین نسخه</span><small id="heroDlVer" class="ver-pill"></small>
+        </a>
+        <a class="btn ghost lg" href="https://github.com/w15800974-debug/sepehr" target="_blank" rel="noopener"><svg class="ic"><use href="#i-github"/></svg><span data-i18n="cta_gh">مشاهده در GitHub</span></a>
+      </div>
+      <ul class="lane-legend reveal" data-delay="4">
+        <li class="l-direct"><i></i><span data-i18n="lg_direct">مستقیم</span></li>
+        <li class="l-aether"><i></i><span data-i18n="lg_aether">اتر</span></li>
+        <li class="l-clean"><i></i><span data-i18n="lg_clean">آی‌پی تمیز</span></li>
+        <li class="l-block"><i></i><span data-i18n="lg_block">مسدود</span></li>
+      </ul>
+      <dl class="stats reveal" data-delay="5">
+        <div><dt><span data-count="4">4</span></dt><dd data-i18n="st_modes">حالت اتصال</dd></div>
+        <div><dt><span data-count="3">3</span></dt><dd data-i18n="st_lanes">مسیر هوشمند</dd></div>
+        <div><dt><span data-count="56">56</span></dt><dd data-i18n="st_regions">منطقهٔ سایفون</dd></div>
+        <div><dt>MIT</dt><dd data-i18n="st_open">متن‌باز کامل</dd></div>
+      </dl>
+    </div>
+
+    <!-- Interactive mockup -->
+    <div class="hero-demo reveal" data-delay="2">
+      <div class="mock glass" id="mock" data-state="idle">
+        <div class="mock-bar">
+          <span class="dots"><i></i><i></i><i></i></span>
+          <span class="mock-title">Sepehr — سپهر</span>
+          <span class="mock-pill" id="mkPill"><i></i><span id="mkPillTx">—</span></span>
+        </div>
+        <div class="mock-body">
+          <div class="mock-stage">
+            <button class="power" id="mkPower" type="button" aria-label="Connect">
+              <svg class="power-ring" viewBox="0 0 100 100"><circle cx="50" cy="50" r="45"/></svg>
+              <svg class="ic"><use href="#i-power"/></svg>
+            </button>
+            <div class="stage-text">
+              <strong id="mkStatus">—</strong>
+              <span id="mkSub">—</span>
+              <time id="mkTimer">00:00:00</time>
+            </div>
+            <div class="passport">
+              <small data-i18n="mk_exit">گذرنامهٔ خروجی</small>
+              <b id="mkCountry">—</b>
+              <code id="mkIp">—</code>
+              <button class="mini" id="mkRotate" type="button"><svg class="ic"><use href="#i-refresh"/></svg><span data-i18n="mk_rotate">تغییر IP</span></button>
+            </div>
+          </div>
+          <div class="mock-deck" role="radiogroup" aria-label="Mode">
+            <button type="button" class="mk-mode on" data-mode="aether" role="radio" aria-checked="true"><b data-i18n="m_aether">اتر خالی</b><small>Aether</small></button>
+            <button type="button" class="mk-mode" data-mode="chain" role="radio" aria-checked="false"><b data-i18n="m_chain">اتر + سایفون</b><small>Aether → Psiphon</small></button>
+            <button type="button" class="mk-mode" data-mode="ws" role="radio" aria-checked="false"><b data-i18n="m_ws">ویندسکرایب خالی</b><small>Windscribe</small></button>
+            <button type="button" class="mk-mode" data-mode="aews" role="radio" aria-checked="false"><b data-i18n="m_aews">اتر + ویندسکرایب</b><small>Aether → Windscribe</small></button>
+          </div>
+          <div class="mock-row">
+            <div class="seg" role="radiogroup" aria-label="Scope">
+              <button type="button" class="mk-scope on" data-scope="proxy" data-i18n="sc_proxy">پروکسی سیستم</button>
+              <button type="button" class="mk-scope" data-scope="tun" data-i18n="sc_tun">تونل کامل TUN</button>
+            </div>
+            <button type="button" class="switch on" id="mkAi" role="switch" aria-checked="true"><span class="knob"></span><span data-i18n="ai_mode">حالت هوش مصنوعی</span></button>
+          </div>
+          <div class="mock-topo" id="mkTopo" dir="auto"></div>
+          <div class="mock-metrics">
+            <div class="lane-count l-direct"><i></i><span data-i18n="lg_direct">مستقیم</span><b id="mkD">0</b></div>
+            <div class="lane-count l-aether"><i></i><span data-i18n="lg_aether">اتر</span><b id="mkA">0</b></div>
+            <div class="lane-count l-clean"><i></i><span data-i18n="lg_clean">آی‌پی تمیز</span><b id="mkC">0</b></div>
+          </div>
+          <div class="mock-telemetry">
+            <div><small>Ping</small><b id="mkPing">—</b></div>
+            <div><small>↓</small><b id="mkDown">—</b></div>
+            <div><small>↑</small><b id="mkUp">—</b></div>
+            <svg class="spark" id="mkSpark" viewBox="0 0 120 36" preserveAspectRatio="none" aria-hidden="true"><path class="area"/><path class="line"/></svg>
+          </div>
+          <p class="mock-hint" id="mkHint"></p>
+        </div>
+        <span class="demo-tag" data-i18n="demo">نسخهٔ نمایشی تعاملی</span>
+      </div>
+      <div class="float-chip fc-1 glass"><svg class="ic"><use href="#i-shield"/></svg><span data-i18n="fc1">Kill Switch فعال</span></div>
+      <div class="float-chip fc-2 glass"><svg class="ic"><use href="#i-sparkles"/></svg><span data-i18n="fc2">AI Mode</span></div>
+    </div>
+  </div>
+  <a class="scroll-hint" href="#simulator" aria-label="Scroll"><span></span></a>
+</section>
+
+<!-- ============ MARQUEE ============ -->
+<section class="marquee" aria-hidden="true">
+  <div class="marquee-track">
+    <span>Rust</span><span>Tauri v2</span><span>WireGuard</span><span>IKEv2</span><span>MASQUE</span><span>Aether</span><span>Psiphon</span><span>Windscribe</span><span>TUN</span><span>nftables</span><span>SHA-256</span><span>Polkit</span><span>MIT</span>
+    <span>Rust</span><span>Tauri v2</span><span>WireGuard</span><span>IKEv2</span><span>MASQUE</span><span>Aether</span><span>Psiphon</span><span>Windscribe</span><span>TUN</span><span>nftables</span><span>SHA-256</span><span>Polkit</span><span>MIT</span>
+  </div>
+</section>
+
+<!-- ============ SIMULATOR ============ -->
+<section class="section" id="simulator">
+  <div class="container">
+    <header class="sec-head reveal">
+      <span class="eyebrow" data-i18n="sim_eyebrow">مسیریابی هوشمند ۳ مسیره</span>
+      <h2 data-i18n="sim_title">ببینید هر پکت از کجا می‌گذرد</h2>
+      <p data-i18n="sim_sub">یک دامنه را انتخاب کنید یا خودتان بنویسید. سپهر قوانین را به ترتیب اولویت بررسی می‌کند و ترافیک را به مستقیم، اتر، آی‌پی تمیز یا مسدود می‌فرستد.</p>
+    </header>
+
+    <div class="sim glass reveal">
+      <div class="sim-top">
+        <div class="chips" id="simChips" role="listbox" aria-label="Domains"></div>
+        <form class="sim-form" id="simForm" autocomplete="off">
+          <input id="simInput" type="text" inputmode="url" spellcheck="false" dir="ltr" placeholder="example.com" data-i18n-ph="sim_ph" aria-label="Domain">
+          <button class="btn primary mini-btn" type="submit"><svg class="ic"><use href="#i-route"/></svg><span data-i18n="sim_go">مسیر را نشان بده</span></button>
+        </form>
+      </div>
+
+      <div class="sim-stage">
+        <div class="sim-canvas">
+          <svg id="simSvg" viewBox="0 0 960 440" role="img" aria-label="3-lane routing diagram">
+            <defs>
+              <filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+            </defs>
+            <g class="paths">
+              <path class="lane-path l-direct" data-lane="direct" d="M96 220 H214 C330 220 340 70 470 70 H650 C760 70 780 220 834 220"/>
+              <path class="lane-path l-aether" data-lane="aether" d="M96 220 H214 C330 220 340 170 470 170 H650 C760 170 780 220 834 220"/>
+              <path class="lane-path l-clean" data-lane="clean" d="M96 220 H214 C330 220 340 270 470 270 H650 C760 270 780 220 834 220"/>
+              <path class="lane-path l-block" data-lane="blocked" d="M96 220 H214 C330 220 340 370 440 370"/>
+            </g>
+            <g class="node node-you" transform="translate(60 220)"><circle r="36"/><use href="#i-monitor" x="-14" y="-14" width="28" height="28"/><text y="58" data-i18n="n_you">دستگاه شما</text></g>
+            <g class="node node-router" transform="translate(250 220)"><rect x="-38" y="-38" width="76" height="76" rx="22"/><use href="#i-logo" x="-24" y="-24" width="48" height="48"/><text y="62" data-i18n="n_router">مسیریاب سپهر</text></g>
+            <g class="lane-box l-direct" data-lane="direct" transform="translate(470 70)"><rect y="-28" width="180" height="56" rx="16"/><text x="90" y="-3" class="t1" data-i18n="lb_direct">مستقیم</text><text x="90" y="16" class="t2" data-i18n="lb_direct_s">بدون فیلترشکن</text></g>
+            <g class="lane-box l-aether" data-lane="aether" transform="translate(470 170)"><rect y="-28" width="180" height="56" rx="16"/><text x="90" y="-3" class="t1" data-i18n="lb_aether">اتر · Aether</text><text x="90" y="16" class="t2" data-i18n="lb_aether_s">ضد DPI · نامحدود</text></g>
+            <g class="lane-box l-clean" data-lane="clean" transform="translate(470 270)"><rect y="-28" width="180" height="56" rx="16"/><text x="90" y="-3" class="t1" data-i18n="lb_clean">آی‌پی تمیز</text><text x="90" y="16" class="t2" data-i18n="lb_clean_s">Windscribe · Psiphon</text></g>
+            <g class="lane-box l-block" data-lane="blocked" transform="translate(470 370)"><rect y="-28" width="180" height="56" rx="16"/><text x="90" y="-3" class="t1" data-i18n="lb_block">مسدود</text><text x="90" y="16" class="t2" data-i18n="lb_block_s">تبلیغات و ردیاب‌ها</text></g>
+            <g class="node node-web" transform="translate(870 220)"><circle r="36"/><use href="#i-globe" x="-15" y="-15" width="30" height="30"/><text y="58" data-i18n="n_web">اینترنت</text></g>
+            <g id="simPackets" filter="url(#glow)"></g>
+          </svg>
+        </div>
+
+        <aside class="sim-side">
+          <div class="sim-ai">
+            <button type="button" class="switch on" id="simAi" role="switch" aria-checked="true"><span class="knob"></span><span data-i18n="ai_mode">حالت هوش مصنوعی</span></button>
+            <button type="button" class="switch on" id="simAuto" role="switch" aria-checked="true"><span class="knob"></span><span data-i18n="sim_auto">پخش خودکار</span></button>
+          </div>
+          <div class="trace" id="simTrace" aria-live="polite"></div>
+          <div class="result" id="simResult" aria-live="polite"></div>
+        </aside>
+      </div>
+
+      <div class="sim-counters">
+        <div class="l-direct"><i></i><span data-i18n="lg_direct">مستقیم</span><b id="cD">0</b></div>
+        <div class="l-aether"><i></i><span data-i18n="lg_aether">اتر</span><b id="cA">0</b></div>
+        <div class="l-clean"><i></i><span data-i18n="lg_clean">آی‌پی تمیز</span><b id="cC">0</b></div>
+        <div class="l-block"><i></i><span data-i18n="lg_block">مسدود</span><b id="cB">0</b></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ MODES ============ -->
+<section class="section" id="modes">
+  <div class="container">
+    <header class="sec-head reveal">
+      <span class="eyebrow" data-i18n="mo_eyebrow">چهار حالت · دو روش شبکه</span>
+      <h2 data-i18n="mo_title">هر حالت، یک زنجیرهٔ متفاوت</h2>
+      <p data-i18n="mo_sub">جابه‌جایی زنده میان اتر و اتر + سایفون یا اتر + ویندسکرایب بدون قطع Aether انجام می‌شود.</p>
+    </header>
+
+    <div class="modes-grid">
+      <div class="mode-tabs reveal" id="modeTabs" role="tablist"></div>
+      <div class="mode-panel glass reveal" data-delay="1">
+        <div class="hops" id="modeHops" dir="auto"></div>
+        <div class="mode-info" id="modeInfo"></div>
+      </div>
+    </div>
+
+    <div class="scope glass reveal">
+      <div class="scope-head">
+        <div>
+          <h3 data-i18n="sc_title">پروکسی سیستم یا تونل کامل (TUN)؟</h3>
+          <p data-i18n="sc_sub">هر چهار حالت هر دو روش را پشتیبانی می‌کنند. ببینید ترافیک برنامه‌ها چه می‌کند.</p>
+        </div>
+        <div class="seg lg" id="scopeSeg" role="radiogroup">
+          <button type="button" class="on" data-scope="proxy" data-i18n="sc_proxy">پروکسی سیستم</button>
+          <button type="button" data-scope="tun" data-i18n="sc_tun">تونل کامل TUN</button>
+        </div>
+      </div>
+      <div class="scope-body">
+        <div class="scope-diagram">
+          <svg id="scopeSvg" viewBox="0 0 640 300" dir="ltr" role="img" aria-label="Traffic diagram">
+            <g class="paths">
+              <path class="sp sp-a" d="M120 60 H250 C290 60 290 150 330 150"/>
+              <path class="sp sp-b" d="M120 150 H330"/>
+              <path class="sp sp-c" d="M120 240 H250 C290 240 290 150 330 150"/>
+              <path class="sp sp-out" d="M440 150 H530"/>
+              <path class="sp sp-leak" d="M120 262 H520 C560 262 570 240 580 190"/>
+            </g>
+            <g class="app" transform="translate(20 60)"><rect y="-24" width="100" height="48" rx="14"/><text x="50" y="5" data-i18n="ap_browser">مرورگر</text></g>
+            <g class="app" transform="translate(20 150)"><rect y="-24" width="100" height="48" rx="14"/><text x="50" y="5" data-i18n="ap_tg">تلگرام</text></g>
+            <g class="app app-c" transform="translate(20 240)"><rect y="-24" width="100" height="48" rx="14"/><text x="50" y="5" data-i18n="ap_game">بازی / CLI</text></g>
+            <g class="tunbox" transform="translate(330 150)"><rect y="-46" width="110" height="92" rx="22"/><text x="55" y="-6" class="t1" id="scopeBoxT">System proxy</text><text x="55" y="16" class="t2" id="scopeBoxS">127.0.0.1</text></g>
+            <g class="node node-web" transform="translate(580 150)"><circle r="36"/><use href="#i-globe" x="-15" y="-15" width="30" height="30"/></g>
+            <g id="scopePackets" filter="url(#glow)"></g>
+          </svg>
+          <p class="scope-note" id="scopeNote"></p>
+        </div>
+        <div class="scope-table" id="scopeTable"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ FEATURES / BENTO ============ -->
+<section class="section" id="features">
+  <div class="container">
+    <header class="sec-head reveal">
+      <span class="eyebrow" data-i18n="ft_eyebrow">قابلیت‌های واقعی تا v0.9.0</span>
+      <h2 data-i18n="ft_title">هر چیزی که یک کلاینت جدی لازم دارد</h2>
+      <p data-i18n="ft_sub">از موتورهای WireGuard و IKEv2 تا آپدیتر ۵ مرحله‌ای — همه در یک اپ سبک و بومی.</p>
+    </header>
+
+    <div class="bento">
+      <article class="card b-engines reveal">
+        <div class="card-ic"><svg class="ic"><use href="#i-cpu"/></svg></div>
+        <h3 data-i18n="b1_t">موتورهای WireGuard و IKEv2</h3>
+        <p data-i18n="b1_p">WireGuard روی کرنل لینوکس یا userspace پرسرعت (پنجره‌های TCP یک مگابایتی، بافر UDP دو مگابایتی) و IKEv2 با نصب تک‌کلیکی پیش‌نیازهای strongSwan.</p>
+        <div class="engine-pills"><span>WireGuard · Kernel</span><span>WireGuard · Userspace</span><span>IKEv2 · strongSwan</span></div>
+        <div class="term" dir="ltr">
+          <div class="term-bar"><i></i><i></i><i></i><span>install-ikev2</span></div>
+          <pre><span class="tl" style="--i:0"><em>$</em> sepehr · Install IKEv2 prerequisites</span>
+<span class="tl dim" style="--i:1">→ package manager: apt</span>
+<span class="tl dim" style="--i:2">→ installing strongswan, libcharon-extra-plugins…</span>
+<span class="tl ok" style="--i:3">✓ IKEv2 ready · Linux kernel engine</span></pre>
+        </div>
+      </article>
+
+      <article class="card b-ai reveal" data-delay="1">
+        <div class="card-ic"><svg class="ic"><use href="#i-sparkles"/></svg></div>
+        <h3 data-i18n="b2_t">حالت هوش مصنوعی در یک کلیک</h3>
+        <p data-i18n="b2_p">سرویس‌های AI از آی‌پی تمیز می‌روند، بی‌آنکه حجم ویندسکرایب یا سایفون صرف بقیهٔ ترافیک شود.</p>
+        <div class="ai-orbit" aria-hidden="true">
+          <span class="core"><svg class="ic"><use href="#i-sparkles"/></svg></span>
+          <span class="sat s1">ChatGPT</span><span class="sat s2">Claude</span><span class="sat s3">Gemini</span>
+        </div>
+      </article>
+
+      <article class="card b-probe reveal">
+        <div class="card-ic"><svg class="ic"><use href="#i-bolt"/></svg></div>
+        <h3 data-i18n="b3_t">پروب هوشمند سریع‌ترین پورت</h3>
+        <p data-i18n="b3_p">اتصال مستقیم ویندسکرایب پورت‌های کش‌شده، ۴۴۳ و ۸۰ را هم‌زمان می‌آزماید؛ بسته‌بودن ۴۴۳ دیگر اتصال را معطل نمی‌کند.</p>
+        <ul class="probe" dir="ltr">
+          <li><code>cached</code><span class="bar"><i style="--d:.1s"></i></span><span class="res"><b class="pr">…</b><b class="rs ok">41 ms</b></span></li>
+          <li><code>:443</code><span class="bar"><i style="--d:.3s"></i></span><span class="res"><b class="pr">…</b><b class="rs bad">timeout</b></span></li>
+          <li class="win"><code>:80</code><span class="bar"><i style="--d:0s"></i></span><span class="res"><b class="pr">…</b><b class="rs ok">38 ms ✓</b></span></li>
+        </ul>
+      </article>
+
+      <article class="card b-acc reveal" data-delay="1">
+        <div class="card-ic"><svg class="ic"><use href="#i-users"/></svg></div>
+        <h3 data-i18n="b4_t">چندحسابی با سوییچ خودکار</h3>
+        <p data-i18n="b4_p">چند حساب ویندسکرایب؛ هنگام اتمام حجم، خودکار به حساب بعدی می‌روید. ورود با هش و ساخت حساب ناشناس هم هست.</p>
+        <div class="accs" id="bAcc"></div>
+      </article>
+
+      <article class="card b-upd reveal" data-delay="2">
+        <div class="card-ic"><svg class="ic"><use href="#i-refresh"/></svg></div>
+        <h3 data-i18n="b5_t">آپدیتر زندهٔ ۵ مرحله‌ای</h3>
+        <p data-i18n="b5_p">بدون پرسیدن دوبارهٔ رمز و با راستی‌آزمایی اجباری SHA-256؛ فایل تأییدنشده هرگز نصب نمی‌شود.</p>
+        <ol class="steps" id="bUpd"></ol>
+        <div class="progress-bar"><i id="bUpdBar"></i></div>
+      </article>
+
+      <article class="card b-lan reveal">
+        <div class="card-ic"><svg class="ic"><use href="#i-qr"/></svg></div>
+        <h3 data-i18n="b6_t">اشتراک اینترنت روی LAN</h3>
+        <p data-i18n="b6_p">با نام کاربری، گذرواژه و QR Code آفلاین، گوشی‌تان را در چند ثانیه به سپهر وصل کنید.</p>
+        <div class="qr-wrap"><canvas id="qr" width="132" height="132" aria-label="QR"></canvas><span class="scan"></span></div>
+      </article>
+
+      <article class="card b-light reveal" data-delay="1">
+        <div class="card-ic"><svg class="ic"><use href="#i-leaf"/></svg></div>
+        <h3 data-i18n="b7_t">فوق‌العاده سبک</h3>
+        <p data-i18n="b7_p">با بستن پنجره، WebView کاملاً نابود می‌شود و فقط بک‌اند Rust و آیکون Tray می‌ماند؛ مصرف GPU/RAM پس‌زمینه ≈ صفر.</p>
+        <div class="tray-demo" aria-hidden="true">
+          <div class="tw"><i></i><i></i><i></i></div>
+          <div class="tray"><span class="ti"></span><span>RAM ≈ 0</span></div>
+        </div>
+      </article>
+
+      <article class="card b-sec reveal" data-delay="2">
+        <div class="card-ic"><svg class="ic"><use href="#i-shield"/></svg></div>
+        <h3 data-i18n="b8_t">Kill Switch و Anti-WebRTC</h3>
+        <p data-i18n="b8_p">Kill Switch با nftables، جلوگیری از نشت WebRTC و ریزالور مجازی 198.18.0.2 داخل تونل — بدون نشت DNS.</p>
+        <div class="sec-badges"><span><i></i>nftables</span><span><i></i>Anti-WebRTC</span><span><i></i>DNS 198.18.0.2</span></div>
+      </article>
+
+      <article class="card b-test reveal">
+        <div class="card-ic"><svg class="ic"><use href="#i-route"/></svg></div>
+        <h3 data-i18n="b9_t">تستر تک‌کلیکی مسیریابی دامنه</h3>
+        <p data-i18n="b9_p">هر دامنه را بنویسید و ببینید کدام قانون و کدام مسیر انتخاب می‌شود.</p>
+        <form class="rt" id="rtForm" autocomplete="off">
+          <input id="rtInput" dir="ltr" spellcheck="false" placeholder="claude.ai" aria-label="Domain">
+          <button class="btn mini-btn primary" type="submit" data-i18n="b9_btn">تست</button>
+        </form>
+        <div class="rt-out" id="rtOut" aria-live="polite"></div>
+      </article>
+
+      <article class="card b-chart reveal" data-delay="1">
+        <div class="card-ic"><svg class="ic"><use href="#i-activity"/></svg></div>
+        <h3 data-i18n="b10_t">نمودار زندهٔ پینگ و سرعت</h3>
+        <p data-i18n="b10_p">اسپارک‌لاین‌های سبک SVG برای پینگ، جیتر و نرخ دانلود/آپلود — بدون سنگین‌کردن رابط.</p>
+        <div class="charts"><svg id="chartPing" viewBox="0 0 200 50" preserveAspectRatio="none"><path class="area"/><path class="line"/></svg><div class="chart-meta"><small>Ping</small><b id="chartPingV">—</b></div></div>
+        <div class="charts alt"><svg id="chartSpeed" viewBox="0 0 200 50" preserveAspectRatio="none"><path class="area"/><path class="line"/></svg><div class="chart-meta"><small>↓ Mbit/s</small><b id="chartSpeedV">—</b></div></div>
+      </article>
+
+      <article class="card b-oss reveal">
+        <div class="oss-copy">
+          <h3 data-i18n="b11_t">متن‌باز، بومی و شفاف</h3>
+          <p data-i18n="b11_p">Rust + Tauri v2 زیر مجوز MIT؛ GUI و CLI هرگز با root اجرا نمی‌شوند و هلپر امتیازدار هر آرگومان را اعتبارسنجی می‌کند. CSP برنامه: default-src 'self'.</p>
+        </div>
+        <div class="oss-tags"><span>Rust</span><span>Tauri v2</span><span>MIT</span><span>.deb</span><span>.rpm</span><span>AppImage</span><span>.tar.gz</span><span>CLI</span></div>
+        <a class="btn ghost" href="https://github.com/w15800974-debug/sepehr" target="_blank" rel="noopener"><svg class="ic"><use href="#i-github"/></svg><span data-i18n="b11_btn">سورس‌کد را ببینید</span></a>
+      </article>
+    </div>
+  </div>
+</section>
+
+<!-- ============ DOWNLOAD ============ -->
+<section class="section" id="download">
+  <div class="container">
+    <header class="sec-head reveal">
+      <span class="eyebrow" data-i18n="dl_eyebrow">دانلود و نصب</span>
+      <h2><span data-i18n="dl_title">آخرین نسخه، مستقیم از GitHub</span></h2>
+      <p data-i18n="dl_sub">اطلاعات نسخه به‌صورت زنده از GitHub Releases خوانده می‌شود. اگر API محدود شد، لینک ریلیزها جایگزین می‌شود.</p>
+    </header>
+
+    <div class="dl glass reveal">
+      <div class="dl-head">
+        <div class="dl-ver">
+          <svg class="ic"><use href="#i-package"/></svg>
+          <div><small data-i18n="dl_latest">آخرین نسخه</small><b id="dlVer">v0.9.0</b></div>
+          <span class="dl-date" id="dlDate"></span>
+        </div>
+        <a class="btn ghost mini-btn" id="dlAll" href="https://github.com/w15800974-debug/sepehr/releases/latest" target="_blank" rel="noopener"><span data-i18n="dl_all">همهٔ فایل‌ها در GitHub</span><svg class="ic flip"><use href="#i-arrow"/></svg></a>
+      </div>
+      <div class="dl-grid" id="dlGrid"></div>
+      <div class="install">
+        <div class="install-tabs" id="installTabs" role="tablist"></div>
+        <div class="install-box" dir="ltr">
+          <pre id="installCmd"></pre>
+          <button class="copy" id="copyCmd" type="button"><svg class="ic i-copy"><use href="#i-copy"/></svg><svg class="ic i-ok"><use href="#i-check"/></svg><span data-i18n="copy">کپی</span></button>
+        </div>
+        <p class="note" id="dlNote" data-i18n="dl_note">بسته‌ها sepehr-helper.socket را فعال می‌کنند و کاربر نصب‌کننده را به گروه sepehr اضافه می‌کنند؛ یک‌بار خارج و وارد شوید. ریلیز روی Ubuntu 24.04 ساخته می‌شود (glibc ≥ 2.38).</p>
+      </div>
+    </div>
+
+    <div class="cli glass reveal">
+      <div class="cli-head">
+        <svg class="ic"><use href="#i-terminal"/></svg>
+        <h3 data-i18n="cli_t">CLI کامل برای حرفه‌ای‌ها</h3>
+      </div>
+      <div class="cli-tabs" id="cliTabs"></div>
+      <div class="term" dir="ltr"><div class="term-bar"><i></i><i></i><i></i><span>sepehr</span></div><pre><span class="prompt">$ </span><span id="cliLine"></span><span class="caret"></span></pre></div>
+      <p class="note" id="cliNote"></p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ FAQ ============ -->
+<section class="section" id="faq">
+  <div class="container narrow">
+    <header class="sec-head reveal">
+      <span class="eyebrow" data-i18n="faq_eyebrow">پرسش‌های پرتکرار</span>
+      <h2 data-i18n="faq_title">صادقانه و شفاف</h2>
+    </header>
+    <div class="faq reveal">
+      <details open><summary><span data-i18n="q1">سپهر دقیقاً چیست؟</span><svg class="ic"><use href="#i-chev"/></svg></summary><p data-i18n="a1">یک کلاینت بومی لینوکس برای Aether (ضد DPI با MASQUE، WireGuard، gool و mim) با حالت‌های اختیاری Psiphon و Windscribe. کل پروژه Rust + Tauri v2 است.</p></details>
+      <details><summary><span data-i18n="q2">چه چیزهایی را عمداً ندارد؟</span><svg class="ic"><use href="#i-chev"/></svg></summary><p data-i18n="a2">Tor، Xray/V2Ray، کانفیگ دستی، چت هوش مصنوعی، پروفایل‌های آماده و شروع خودکار هنگام بوت — عمداً در پروژه نیستند تا ساده و قابل‌اتکا بماند.</p></details>
+      <details><summary><span data-i18n="q3">برای TUN به root نیاز دارم؟</span><svg class="ic"><use href="#i-chev"/></svg></summary><p data-i18n="a3">GUI و CLI با root اجرا نمی‌شوند. حالت TUN از sepehr-helper (Polkit/systemd) استفاده می‌کند، پس نصب .deb/.rpm/.tar.gz لازم است. AppImage برای پروکسی سیستم مناسب است.</p></details>
+      <details><summary><span data-i18n="q4">آیا فایل دانلودشده بررسی می‌شود؟</span><svg class="ic"><use href="#i-chev"/></svg></summary><p data-i18n="a4">بله. آپدیتر فقط از آدرس‌های HTTPS خود GitHub دانلود می‌کند و بدون تطابق SHA-256 با SHA256SUMS.txt هیچ نصبی انجام نمی‌دهد.</p></details>
+      <details><summary><span data-i18n="q5">روی کدام توزیع‌ها اجرا می‌شود؟</span><svg class="ic"><use href="#i-chev"/></svg></summary><p data-i18n="a5">ریلیز روی Ubuntu 24.04 ساخته می‌شود؛ پس glibc ≥ 2.38 لازم است: Ubuntu 24.04+، Debian 13، Fedora 39+ و Arch.</p></details>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer class="footer">
+  <div class="container foot-grid">
+    <div class="foot-brand">
+      <a class="brand" href="#top"><svg class="brand-logo"><use href="#i-logo"/></svg><span class="brand-name"><b data-i18n="brand">سپهر</b><small>Sepehr</small></span></a>
+      <p data-i18n="foot_tag">فیلترشکن بومی، متن‌باز و هوشمند لینوکس.</p>
+    </div>
+    <ul class="foot-links">
+      <li><a href="https://github.com/w15800974-debug/sepehr" target="_blank" rel="noopener" data-i18n="f_repo">مخزن GitHub</a></li>
+      <li><a href="https://github.com/w15800974-debug/sepehr/releases" target="_blank" rel="noopener" data-i18n="f_rel">ریلیزها</a></li>
+      <li><a href="https://github.com/w15800974-debug/sepehr/blob/main/CHANGELOG.md" target="_blank" rel="noopener" data-i18n="f_chg">تغییرات نسخه‌ها</a></li>
+      <li><a href="https://github.com/w15800974-debug/sepehr/issues" target="_blank" rel="noopener" data-i18n="f_iss">گزارش مشکل</a></li>
+      <li><a href="https://github.com/w15800974-debug/sepehr/blob/main/LICENSE" target="_blank" rel="noopener" data-i18n="f_lic">مجوز MIT</a></li>
+      <li><a href="https://github.com/CluvexStudio/Aether" target="_blank" rel="noopener">Aether</a></li>
+    </ul>
+  </div>
+  <div class="container foot-bottom"><span data-i18n="f_copy">© ۲۰۲۶ مشارکت‌کنندگان سپهر · مجوز MIT</span><span data-i18n="f_font">فونت Vazirmatn (OFL) · ساخته‌شده با ♥ برای لینوکس</span></div>
+</footer>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="app.js" defer></script>
+</body>
+</html>
