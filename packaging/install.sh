@@ -25,6 +25,8 @@ done
 install -d /usr/share/polkit-1/actions
 sed "s#/usr/libexec/sepehr/sepehr-helper#$LIBEXEC/sepehr-helper#" "$HERE/share/org.sepehr.helper.policy" > /usr/share/polkit-1/actions/org.sepehr.helper.policy
 chmod 644 /usr/share/polkit-1/actions/org.sepehr.helper.policy
+# IKEv2 uses a route-based XFRM interface; load the module now (the helper unit cannot)
+modprobe -q xfrm_interface 2>/dev/null || true
 # systemd units
 if [ -d /run/systemd/system ]; then
   for u in sepehr-helper.service sepehr-helper.socket; do

@@ -421,7 +421,7 @@ fn ws_account_reveal(id: String) -> Result<String, String> {
 /// Log in with an account hash instead of a password.
 #[tauri::command]
 async fn ws_login_hash(hash: String, via_aether: bool) -> Result<Value, String> {
-    let hash = hash.trim().to_string();
+    let hash = windscribe::normalize_account_hash(&hash);
     if !windscribe::valid_account_hash(&hash) {
         return Err(
             "Windscribe: the account hash is not valid (it is 32+ letters and digits)".into(),

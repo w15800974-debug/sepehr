@@ -1725,6 +1725,58 @@ mod tests {
         assert!(!dbg.contains("S3cretPass-word") && !dbg.contains("wsuser123"));
     }
 
+    const NOISE: &str = "plugin 'test-vectors': failed to load - test_vectors_plugin_create not found and no plugin file available\nplugin 'curl': failed to load - curl_plugin_create not found and no plugin file available\n";
+
+    #[test]
+    fn a_load_that_exits_zero_but_registers_nothing_is_not_a_success() {
+        // the v0.5.0 bug: exit 0, only plugin warnings, no connection loaded
+        assert!(ike::load_outcome(NOISE).is_err());
+        assert!(ike::load_outcome("").is_err());
+        let e =
+            ike::load_outcome(&format!("{NOISE}no connections found, 0 unloaded\n")).unwrap_err();
+        assert!(
+            e.contains("no connections found") && !e.contains("plugin"),
+            "{e}"
+        );
+        let bad = "loading connection 'sepehr-ike' failed: invalid value for: proposals\n";
+        assert!(ike::load_outcome(bad).is_err());
+        let ok = format!("{NOISE}loaded connection 'sepehr-ike'\nloaded eap secret 'eap-sepehr'\nsuccessfully loaded 1 connections, 0 unloaded\n");
+        assert!(ike::load_outcome(&ok).is_ok());
+    }
+
+    #[test]
+    fn plugin_warnings_never_hide_the_real_error() {
+        let t = format!("{NOISE}initiate failed: CHILD_SA config 'sepehr-child' not found\n");
+        let c = ike::clean_swanctl_text(&t);
+        assert_eq!(
+            c,
+            "initiate failed: CHILD_SA config 'sepehr-child' not found"
+        );
+        assert_eq!(ike::clean_swanctl_text(NOISE), "");
+        assert!(ike::clean_swanctl_text(&"x".repeat(900)).chars().count() <= 501);
+    }
+
+    #[test]
+    fn list_conns_must_show_the_connection_and_its_child() {
+        let out = "sepehr-ike: IKEv2, no reauthentication, rekeying every 14400s\n  local:  %any\n  remote: 185.1.2.3\n  sepehr-child: TUNNEL, rekeying every 3600s\n    local:  dynamic\n";
+        assert_eq!(ike::parse_conns(out), (true, true));
+        assert_eq!(ike::parse_conns("sepehr-ike: IKEv2\n"), (true, false));
+        assert_eq!(ike::parse_conns(NOISE), (false, false));
+        assert_eq!(
+            ike::parse_conns("other-sepehr-ike: IKEv2\n"),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn charon_needs_the_eap_mschapv2_plugins() {
+        let ok = "uptime: 5 seconds\nloaded plugins: charon aes sha2 md4 eap-mschapv2 eap-identity kernel-netlink\n";
+        assert!(ike::missing_plugins(ok).is_empty());
+        let bad = "loaded plugins: charon aes sha2 kernel-netlink\n";
+        assert_eq!(ike::missing_plugins(bad), vec!["eap-mschapv2", "md4"]);
+        assert!(ike::missing_plugins("uptime: 5 seconds\n").is_empty());
+    }
+
     #[test]
     fn every_ike_ruleset_is_generated() {
         let p = up_ike_params();

@@ -5,6 +5,8 @@
 set -e
 getent group sepehr >/dev/null || groupadd -r sepehr || true
 if command -v setcap >/dev/null 2>&1; then setcap cap_net_admin+ep /usr/libexec/sepehr/aether || true; fi
+# IKEv2 (route-based, XFRM interface): load the module now; the unit itself cannot (ProtectKernelModules=yes)
+modprobe -q xfrm_interface 2>/dev/null || true
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
   systemctl enable --now sepehr-helper.socket || echo "Sepehr: could not enable sepehr-helper.socket (run: sudo systemctl enable --now sepehr-helper.socket)"

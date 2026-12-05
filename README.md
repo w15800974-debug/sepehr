@@ -39,16 +39,16 @@
 
 ```bash
 # Debian / Ubuntu (پیشنهادی؛ شامل Polkit برای TUN)
-sudo apt install ./sepehr_0.5.0_amd64.deb
+sudo apt install ./sepehr_0.5.1_amd64.deb
 
 # Fedora
-sudo dnf install ./sepehr-0.5.0-1.x86_64.rpm
+sudo dnf install ./sepehr-0.5.1-1.x86_64.rpm
 
 # tar.gz (با install.sh / uninstall.sh)
-tar xzf sepehr-0.5.0-linux-x86_64.tar.gz && cd sepehr-0.5.0-linux-x86_64 && sudo ./install.sh
+tar xzf sepehr-0.5.1-linux-x86_64.tar.gz && cd sepehr-0.5.1-linux-x86_64 && sudo ./install.sh
 
 # AppImage (فقط GUI؛ نیازمند libwebkit2gtk-4.1 روی سیستم)
-chmod +x Sepehr-0.5.0-x86_64.AppImage && ./Sepehr-0.5.0-x86_64.AppImage
+chmod +x Sepehr-0.5.1-x86_64.AppImage && ./Sepehr-0.5.1-x86_64.AppImage
 ```
 
 بسته‌ها `sepehr-helper.socket` را فعال می‌کنند و کاربر نصب‌کننده را به گروه `sepehr` اضافه می‌کنند (یک بار خارج و وارد شوید).
@@ -131,7 +131,7 @@ node apps/desktop/ui/check.js
 scripts/build-engines.sh       # aether (Rust)، psiphon-tunnel-core (Go)، hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.5.0
+scripts/package.sh v0.5.1
 ```
 
 ---
@@ -170,10 +170,10 @@ Aether + Windscribe you ──► Aether ──► Windscribe (WireGuard) ──
 Download from [Releases](../../releases) and verify with `SHA256SUMS.txt`.
 
 ```bash
-sudo apt install ./sepehr_0.5.0_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
-sudo dnf install ./sepehr-0.5.0-1.x86_64.rpm               # Fedora
-tar xzf sepehr-0.5.0-linux-x86_64.tar.gz && cd sepehr-0.5.0-linux-x86_64 && sudo ./install.sh
-chmod +x Sepehr-0.5.0-x86_64.AppImage && ./Sepehr-0.5.0-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
+sudo apt install ./sepehr_0.5.1_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
+sudo dnf install ./sepehr-0.5.1-1.x86_64.rpm               # Fedora
+tar xzf sepehr-0.5.1-linux-x86_64.tar.gz && cd sepehr-0.5.1-linux-x86_64 && sudo ./install.sh
+chmod +x Sepehr-0.5.1-x86_64.AppImage && ./Sepehr-0.5.1-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
 ```
 
 The packages enable `sepehr-helper.socket` and add the installing user to the group `sepehr` (log in again once).
@@ -241,7 +241,7 @@ node apps/desktop/ui/check.js
 scripts/build-engines.sh       # aether (Rust), psiphon-tunnel-core (Go), hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.5.0
+scripts/package.sh v0.5.1
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) and [CHANGELOG.md](CHANGELOG.md). Licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (published with each release);
@@ -257,6 +257,7 @@ sepehr windscribe signup                                  # create a hashed (ano
 sepehr up --ws-auto-switch off                            # default on: next account with data when one runs out
 ```
 
+- **v0.5.1 fix (IKEv2):** `swanctl --load-all` exits 0 even when it loaded nothing, so v0.5.0 reported `CHILD_SA config 'sepehr-child' not found`. The helper now requires `loaded connection 'sepehr-ike'`, proves it with `swanctl --list-conns`, retries through a file/`/etc/swanctl/x509ca` (AppArmor-friendly), hides `plugin '…' failed to load` noise and tells you to install `libcharon-extauth-plugins` when charon lacks `eap-mschapv2`/`md4`. `login-hash` also accepts the official 32-character hash pasted as `Bearer …` / `authHash=…`.
 - **Fix (TUN, Windscribe):** the tunnel's resolver (`10.255.255.x`) lies inside the `10.0.0.0/8` LAN bypass range, so DNS was
   routed outside `sepehrwg0` and blocked by the DNS-leak guard; the connection test timed out after 20 s. The resolver (and
   Windscribe's `10.255.255.0/24`) is now carved out of every bypass set and always routed into the tunnel; the server's own resolver
@@ -294,6 +295,7 @@ sepehr mode aether-windscribe                # live switch from Aether, Aether s
 
 ### فارسی — v0.5.0: IKEv2 و حالت خودکار، چند حساب، حساب هَش‌شده
 
+- **رفع باگ v0.5.1 (IKEv2):** `swanctl --load-all` حتی وقتی چیزی لود نکند با کد ۰ خارج می‌شود و در v0.5.0 به خطای `CHILD_SA config 'sepehr-child' not found` می‌رسید. حالا helper عبارت `loaded connection 'sepehr-ike'` را لازم می‌داند، با `swanctl --list-conns` ثبتِ واقعی در charon را بررسی می‌کند، در صورت نیاز با فایل (سازگار با AppArmor) دوباره تلاش می‌کند، هشدارهای `plugin '…' failed to load` را از پیام خطا حذف می‌کند و اگر افزونهٔ `eap-mschapv2` نباشد نصب `libcharon-extauth-plugins` را پیشنهاد می‌دهد. ورود با هَش ۳۲ کاراکتری رسمی (حتی با `Bearer …` یا `authHash=…`) هم پذیرفته می‌شود.
 - **رفع باگ TUN ویندسکرایب:** DNS داخلی تونل (`10.255.255.x`) درون رنج بایپس `10.0.0.0/8` بود و بیرون از `sepehrwg0` مسیریابی و توسط محافظ نشت DNS
   مسدود می‌شد؛ «آزمایش اتصال» بعد از ۲۰ ثانیه تایم‌اوت می‌داد. حالا DNS تونل (و رنج `10.255.255.0/24`) از همهٔ لیست‌های بایپس کم می‌شود و همیشه
   داخل تونل می‌رود؛ DNS خود سرور (`cfg.dns`) استفاده می‌شود مگر DNS سفارشی بدهید.

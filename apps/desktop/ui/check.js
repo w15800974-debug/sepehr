@@ -64,7 +64,7 @@ for (const c of ["ws_accounts", "ws_accounts_refresh", "ws_account_use", "ws_acc
 if (!/windscribe_protocol/.test(js) || !/windscribe_auto_switch/.test(js)) fail("the protocol and auto-switch settings must be wired");
 for (const v of ["auto", "wireguard", "ikev2"]) if (!new RegExp('<option value="' + v + '"').test(html.slice(html.indexOf('id="ws-proto"')))) fail("protocol picker lacks " + v);
 for (const k of ["wsa_title", "wsa_auto", "wsh_login", "wsh_signup", "wsh_created_note", "wsp_title", "wsp_ike_missing"]) if (!fa.includes(k)) fail("missing i18n key " + k);
-for (const s of ["IKEv2 needs strongSwan", "Windscribe account switched automatically", "IKEv2 cannot run through Aether", "only creates accounts from its official apps"]) if (!js.includes(s)) fail("msgFa lacks a translation for: " + s);
+for (const s of ["IKEv2 needs strongSwan", "Windscribe account switched automatically", "IKEv2 cannot run through Aether", "swanctl could not register the IKEv2 connection", "strongSwan is unavailable: charon lacks", "IKEv2 did not connect", "only creates accounts from its official apps"]) if (!js.includes(s)) fail("msgFa lacks a translation for: " + s);
 if (/\.innerHTML\s*=/.test(js)) fail("account data must reach the page through textContent only");
 if (bad) process.exit(1);
 console.log("UI checks passed (" + fa.length + " strings, " + ids.size + " elements)");

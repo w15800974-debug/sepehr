@@ -1530,6 +1530,46 @@ pub fn valid_account_hash(h: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_.~+/=".contains(c))
 }
 
+/// The bare hash out of what a user pastes: the 32-character account hash of a hashed Windscribe
+/// account (the `authHash` of the official apps, i.e. their `session_auth_hash`), possibly with
+/// quotes, a `Bearer ` / `Authorization:` header prefix or an `authHash=` / `session_auth_hash=` key
+/// in front. It is the same token the official clients send as `Authorization: Bearer <hash>`.
+pub fn normalize_account_hash(input: &str) -> String {
+    const PREFIXES: [&str; 6] = [
+        "authorization:",
+        "bearer ",
+        "session_auth_hash",
+        "auth_hash",
+        "authhash",
+        "hash",
+    ];
+    let mut s = input.trim();
+    for _ in 0..4 {
+        let before = s;
+        s = s.trim_matches(|c: char| c == '"' || c == '\'' || c.is_whitespace());
+        let lower = s.to_ascii_lowercase();
+        for p in PREFIXES {
+            if lower.starts_with(p) {
+                let rest = s[p.len()..].trim_start();
+                // a key needs its separator; a header word / `Bearer ` does not
+                let rest = if p.ends_with(':') || p.ends_with(' ') {
+                    Some(rest)
+                } else {
+                    rest.strip_prefix('=').or_else(|| rest.strip_prefix(':'))
+                };
+                if let Some(r) = rest {
+                    s = r;
+                    break;
+                }
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s.to_string()
+}
+
 /// What a freshly created account looks like to the user (shown once, in the GUI).
 #[derive(Clone, PartialEq, Eq)]
 pub struct NewAccount {
@@ -1608,7 +1648,8 @@ impl Api {
     /// Log in with an account hash. Only the hash is stored (it is the session). The account
     /// becomes the active one.
     pub async fn login_hash(&self, hash: &str) -> std::result::Result<Stored, WsError> {
-        let hash = hash.trim();
+        let hash = normalize_account_hash(hash);
+        let hash = hash.as_str();
         if !valid_account_hash(hash) {
             return Err(WsError::SessionInvalid);
         }
@@ -2584,6 +2625,31 @@ mod tests {
         ] {
             assert!(!valid_account_hash(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn pasted_hashes_are_reduced_to_the_bare_32_character_hash() {
+        let h = "0123456789abcdef0123456789abcdef";
+        for pasted in [
+            h.to_string(),
+            format!("  {h}\n"),
+            format!("\"{h}\""),
+            format!("Bearer {h}"),
+            format!("Authorization: Bearer {h}"),
+            format!("authHash={h}"),
+            format!("authHash = '{h}'"),
+            format!("session_auth_hash: {h}"),
+        ] {
+            let n = normalize_account_hash(&pasted);
+            assert_eq!(n, h, "{pasted:?}");
+            assert!(valid_account_hash(&n));
+        }
+        // a hash that merely starts like a key word is left alone
+        assert_eq!(
+            normalize_account_hash("hashABCDEF0123456789abcdef"),
+            "hashABCDEF0123456789abcdef"
+        );
+        assert_eq!(normalize_account_hash(""), "");
     }
 
     #[test]

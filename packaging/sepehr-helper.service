@@ -14,6 +14,8 @@ AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_SETFCAP
 NoNewPrivileges=yes
 # (no ProtectHome: granting CAP_NET_ADMIN to a user-owned Aether copy must write its xattr)
 PrivateTmp=yes
+# The kernel auto-loads xfrm_interface itself when `ip link add type xfrm` asks for it; the unit never
+# needs CAP_SYS_MODULE (the installers also run `modprobe xfrm_interface` once).
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

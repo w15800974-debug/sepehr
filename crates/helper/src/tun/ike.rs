@@ -1,4 +1,4 @@
-//! Windscribe IKEv2 through strongSwan (`swanctl` + charon), v0.5.0.
+//! Windscribe IKEv2 through strongSwan (`swanctl` + charon), v0.5.1.
 //!
 //! Route-based: an XFRM interface (`sepehrike0`, `if_id`) carries the traffic, so the same policy
 //! routing, bypass set, DNS guard, IPv6 rejection and kill switch as `sepehrwg0` apply.
@@ -7,7 +7,12 @@
 //!   the kill switch), so they never enter their own tunnel.
 //! * The EAP password reaches `swanctl` through a pipe the root helper creates (`--file
 //!   /dev/stdin`): no argv, no file; only if the pipe is refused a `0600` file is used for one command.
-//! * Trust anchors: the system CA bundle, split into one PEM per certificate below `/run/sepehr/ca`.
+//! * Trust anchors: the system CA bundle, split into one PEM per certificate below `/run/sepehr/ca`
+//!   (a stricter AppArmor profile: `/etc/swanctl/x509ca/sepehr-N.pem`, removed right after the load).
+//! * v0.5.1: a `swanctl --load-all` that exits 0 but registers nothing (the Ubuntu/Debian case, with
+//!   `plugin '…': failed to load` warnings) is no longer taken for a success. The load is judged by its
+//!   `loaded connection 'sepehr-ike'` line and then confirmed by `swanctl --list-conns` (connection and
+//!   child); otherwise the next strategy is tried. Plugin warnings never hide the real error.
 use super::*;
 
 pub const CONN: &str = "sepehr-ike";
@@ -19,6 +24,9 @@ pub const DEAD_AGE: u64 = 100_000;
 const CA_DIR: &str = "/run/sepehr/ca";
 const FALLBACK_DIR: &str = "/etc/swanctl/conf.d";
 const FALLBACK_FILE: &str = ".sepehr-ike.conf";
+/// Where `swanctl` itself may always read trust anchors (AppArmor allows `/etc/swanctl/**`).
+const CA_ETC_DIR: &str = "/etc/swanctl/x509ca";
+const CA_ETC_PREFIX: &str = "sepehr-";
 const BUNDLES: [&str; 3] = [
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
@@ -106,17 +114,18 @@ pub fn split_pem(bundle: &str) -> Vec<String> {
 }
 
 /// Write the system trust anchors as one file per certificate; the paths for `authorities`.
-fn ca_files() -> Vec<String> {
-    let _ = fs::remove_dir_all(CA_DIR);
+/// `dir` is [`CA_DIR`] (files `N.pem`) or [`CA_ETC_DIR`] (files `sepehr-N.pem`).
+fn ca_files(dir: &str, prefix: &str) -> Vec<String> {
+    remove_ca_files(dir, prefix);
     let Some(text) = BUNDLES.iter().find_map(|b| fs::read_to_string(b).ok()) else {
         return vec![];
     };
-    if fs::create_dir_all(CA_DIR).is_err() {
+    if fs::create_dir_all(dir).is_err() {
         return vec![];
     }
     let mut paths = Vec::new();
     for (i, pem) in split_pem(&text).iter().enumerate().take(400) {
-        let f = format!("{CA_DIR}/{i}.pem");
+        let f = format!("{dir}/{prefix}{i}.pem");
         if fs::write(&f, pem).is_ok() {
             paths.push(f);
         }
@@ -124,18 +133,136 @@ fn ca_files() -> Vec<String> {
     paths
 }
 
-/// `swanctl <args>` with the text on stdin; the error text is scrubbed of the credentials.
-fn swanctl_stdin(args: &[&str], input: &str, k: &IkeParams) -> std::result::Result<(), String> {
+/// Remove our trust-anchor files again (never anybody else's: only `<prefix>N.pem`).
+fn remove_ca_files(dir: &str, prefix: &str) {
+    if prefix.is_empty() {
+        let _ = fs::remove_dir_all(dir);
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if is_our_ca_file(&n, prefix) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+fn is_our_ca_file(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .and_then(|r| r.strip_suffix(".pem"))
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// A `swanctl` plugin warning: harmless noise that must never be shown as "the" error.
+fn is_plugin_noise(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    l.contains("plugin '") && l.contains("failed to load")
+}
+
+/// The text of a failed `swanctl` call without the plugin warnings and empty lines, on one line.
+pub fn clean_swanctl_text(text: &str) -> String {
+    let joined = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !is_plugin_noise(l))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if joined.chars().count() > 500 {
+        let cut: String = joined.chars().take(500).collect();
+        format!("{cut}…")
+    } else {
+        joined
+    }
+}
+
+/// Did `swanctl --load-all` register the connection? Judged by its own output, never by the exit
+/// status alone: it exits 0 when it loaded nothing (no readable file, plugin trouble, a bad item).
+pub fn load_outcome(text: &str) -> std::result::Result<(), String> {
+    let lower = text.to_ascii_lowercase();
+    let loaded = lower.contains(&format!("loaded connection '{CONN}'"));
+    let failed = lower.contains(&format!("loading connection '{CONN}' failed"));
+    if loaded && !failed {
+        return Ok(());
+    }
+    let clean = clean_swanctl_text(text);
+    Err(if clean.is_empty() {
+        format!("swanctl loaded no connection '{CONN}' (it printed nothing else)")
+    } else {
+        format!("swanctl loaded no connection '{CONN}': {clean}")
+    })
+}
+
+/// Which of the names are in `swanctl --list-conns`: (the IKE connection, its child).
+pub fn parse_conns(out: &str) -> (bool, bool) {
+    let has = |name: &str| {
+        out.lines()
+            .map(str::trim_start)
+            .any(|l| l.strip_prefix(name).is_some_and(|r| r.starts_with(':')))
+    };
+    (has(CONN), has(CHILD))
+}
+
+/// Plugins `charon` must have for EAP-MSCHAPv2 (Debian/Ubuntu: `libcharon-extauth-plugins`).
+/// Empty when the list is not in the `--stats` text (then nothing is claimed).
+pub fn missing_plugins(stats: &str) -> Vec<&'static str> {
+    let Some(line) = stats
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("loaded plugins:"))
+    else {
+        return vec![];
+    };
+    let have: Vec<&str> = line["loaded plugins:".len()..].split_whitespace().collect();
+    ["eap-mschapv2", "md4"]
+        .into_iter()
+        .filter(|p| !have.contains(p))
+        .collect()
+}
+
+/// Is the connection (and its child) really known to charon now?
+fn conn_registered() -> bool {
+    for i in 0..6 {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let Ok(o) = Command::new("swanctl")
+            .arg("--list-conns")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        let (c, ch) = parse_conns(&String::from_utf8_lossy(&o.stdout));
+        if c && ch {
+            return true;
+        }
+    }
+    false
+}
+
+/// `swanctl --load-all …` (the config on stdin when `input` is given). Ok only when the output shows
+/// the connection loaded; the error text is scrubbed of the credentials and of plugin warnings.
+fn swanctl_load(
+    args: &[&str],
+    input: Option<&str>,
+    k: &IkeParams,
+) -> std::result::Result<(), String> {
     use std::io::Write;
     let mut c = Command::new("swanctl")
         .args(args)
-        .stdin(Stdio::piped())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run swanctl: {e}"))?;
-    if let Some(mut si) = c.stdin.take() {
-        let _ = si.write_all(input.as_bytes());
+    if let (Some(mut si), Some(text)) = (c.stdin.take(), input) {
+        let _ = si.write_all(text.as_bytes());
     }
     let out = c.wait_with_output().map_err(|e| e.to_string())?;
     let text = format!(
@@ -143,13 +270,34 @@ fn swanctl_stdin(args: &[&str], input: &str, k: &IkeParams) -> std::result::Resu
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    // swanctl prints "loading ... failed" for a single bad item but exits 0
-    if out.status.success() && !text.contains("loading connection")
-        || text.contains("loaded connection")
-    {
-        return Ok(());
+    load_outcome(&text).map_err(|e| redact(&e, k))
+}
+
+/// Any `swanctl` call whose failure text is cleaned of plugin warnings and credentials.
+fn swanctl_run(args: &[&str], k: &IkeParams) -> std::result::Result<String, String> {
+    let o = Command::new("swanctl")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run swanctl: {e}"))?;
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    if o.status.success() {
+        return Ok(out);
     }
-    Err(redact(text.trim(), k))
+    let text = format!("{out}\n{}", String::from_utf8_lossy(&o.stderr));
+    let clean = clean_swanctl_text(&text);
+    let clean = if clean.is_empty() {
+        format!(
+            "exit status {} (swanctl printed only plugin warnings)",
+            o.status.code().unwrap_or(-1)
+        )
+    } else {
+        clean
+    };
+    Err(redact(
+        &format!("swanctl {} failed: {clean}", args.first().unwrap_or(&"")),
+        k,
+    ))
 }
 
 pub fn redact(text: &str, k: &IkeParams) -> String {
@@ -162,40 +310,69 @@ pub fn redact(text: &str, k: &IkeParams) -> String {
     t
 }
 
-fn load_conf(conf: &str, k: &IkeParams) -> Result<()> {
-    let first = swanctl_stdin(
-        &["--load-all", "--noprompt", "--file", "/dev/stdin"],
-        conf,
-        k,
-    );
-    let err = match first {
-        Ok(()) => return Ok(()),
-        Err(e) => e,
-    };
-    if !err.to_lowercase().contains("permission denied") {
-        bail!("swanctl: {err}");
-    }
-    // a stricter AppArmor profile: one 0600 file in the directory swanctl may read, removed at once
+/// Strategy 2: one `0600` file in the directory `swanctl` may read and the trust anchors below
+/// `/etc/swanctl/x509ca`; everything is removed again at once.
+fn load_via_file(k: &IkeParams) -> std::result::Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
-    fs::create_dir_all(FALLBACK_DIR)?;
+    let cas = ca_files(CA_ETC_DIR, CA_ETC_PREFIX);
+    let text = conf(k, &cas);
     let f = Path::new(FALLBACK_DIR).join(FALLBACK_FILE);
+    let res = (|| -> std::result::Result<(), String> {
+        fs::create_dir_all(FALLBACK_DIR).map_err(|e| format!("{FALLBACK_DIR}: {e}"))?;
+        let _ = fs::remove_file(&f);
+        {
+            use std::io::Write;
+            let mut h = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&f)
+                .map_err(|e| format!("{}: {e}", f.display()))?;
+            h.write_all(text.as_bytes())
+                .map_err(|e| format!("{}: {e}", f.display()))?;
+        }
+        swanctl_load(
+            &["--load-all", "--noprompt", "--file", &f.to_string_lossy()],
+            None,
+            k,
+        )
+    })();
+    let registered = res.is_ok() && conn_registered();
     let _ = fs::remove_file(&f);
-    {
-        use std::io::Write;
-        let mut h = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&f)?;
-        h.write_all(conf.as_bytes())?;
+    remove_ca_files(CA_ETC_DIR, CA_ETC_PREFIX);
+    match res {
+        Ok(()) if registered => Ok(()),
+        Ok(()) => Err(format!(
+            "charon does not list '{CONN}' after loading {}",
+            f.display()
+        )),
+        Err(e) => Err(e),
     }
-    let res = run(
-        "swanctl",
-        &["--load-all", "--noprompt", "--file", &f.to_string_lossy()],
-    );
-    let _ = fs::remove_file(&f);
-    res.map(|_| ())
-        .map_err(|e| anyhow!("swanctl: {}", redact(&format!("{e}"), k)))
+}
+
+/// Register `sepehr-ike` / `sepehr-child` in charon and prove it. Strategy 1 is the pipe
+/// (`--file /dev/stdin`, no file with the password); if that loads nothing or charon does not list
+/// the connection afterwards, strategy 2 (a file) is tried. Never "Ok" on an unproven load.
+fn load_conf(k: &IkeParams) -> Result<()> {
+    let mut notes: Vec<String> = Vec::new();
+    let text = conf(k, &ca_files(CA_DIR, ""));
+    match swanctl_load(
+        &["--load-all", "--noprompt", "--file", "/dev/stdin"],
+        Some(&text),
+        k,
+    ) {
+        Ok(()) if conn_registered() => return Ok(()),
+        Ok(()) => notes.push(format!("pipe: charon does not list '{CONN}'")),
+        Err(e) => notes.push(format!("pipe: {e}")),
+    }
+    match load_via_file(k) {
+        Ok(()) => return Ok(()),
+        Err(e) => notes.push(format!("file: {e}")),
+    }
+    bail!(
+        "swanctl could not register the IKEv2 connection in charon ({}); on Ubuntu/Debian check AppArmor (aa-status) and `journalctl -u strongswan`",
+        notes.join(" | ")
+    )
 }
 
 fn charon_ready() -> bool {
@@ -283,6 +460,7 @@ pub fn terminate() {
 
 pub fn cleanup() {
     let _ = fs::remove_dir_all(CA_DIR);
+    remove_ca_files(CA_ETC_DIR, CA_ETC_PREFIX);
     let _ = fs::remove_file(Path::new(FALLBACK_DIR).join(FALLBACK_FILE));
 }
 
@@ -296,9 +474,24 @@ pub fn up_ike(p: &UpParams, k: &IkeParams, rp_all: Option<String>, dns: Ipv4Addr
         rp_all_restore(rp_all.as_deref());
         bail!("strongSwan is unavailable: the charon daemon (VICI) is not running");
     }
+    if let Ok(stats) = swanctl_run(&["--stats"], k) {
+        let missing = missing_plugins(&stats);
+        if !missing.is_empty() {
+            rp_all_restore(rp_all.as_deref());
+            bail!(
+                "strongSwan is unavailable: charon lacks the plugin(s) {} (Debian/Ubuntu: sudo apt install libcharon-extauth-plugins)",
+                missing.join(", ")
+            );
+        }
+    }
     let name = p.tun_name.clone();
     let result = (|| -> Result<Resolver> {
         let id = IF_ID.to_string();
+        let _ = Command::new("modprobe")
+            .args(["-q", "xfrm_interface"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         run(
             "ip",
             &[
@@ -308,11 +501,10 @@ pub fn up_ike(p: &UpParams, k: &IkeParams, rp_all: Option<String>, dns: Ipv4Addr
         .map_err(|e| {
             anyhow!("strongSwan is unavailable: kernel XFRM interfaces are missing: {e}")
         })?;
-        load_conf(&conf(k, &ca_files()), k)?;
+        load_conf(k)?;
         // the IKE/ESP packets must reach the node outside the tunnel before the SA exists
         ip_batch(&server_rule(k, true), false)?;
-        let out = run(
-            "swanctl",
+        swanctl_run(
             &[
                 "--initiate",
                 "--ike",
@@ -322,9 +514,9 @@ pub fn up_ike(p: &UpParams, k: &IkeParams, rp_all: Option<String>, dns: Ipv4Addr
                 "--timeout",
                 "25",
             ],
+            k,
         )
-        .map_err(|e| anyhow!("IKEv2 did not connect: {}", redact(&format!("{e}"), k)))?;
-        let _ = out;
+        .map_err(|e| anyhow!("IKEv2 did not connect: {e}"))?;
         let sas = list_sas().unwrap_or_default();
         if !parse_established(&sas) {
             bail!("IKEv2 did not connect: the IKE SA is not established");

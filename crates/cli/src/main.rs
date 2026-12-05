@@ -746,7 +746,7 @@ async fn windscribe_cmd(args: &[String]) -> Result<i32> {
                 _ => read_secret("Account hash: ", true)?,
             };
             ws_api(flag("--via-aether"))
-                .login_hash(hash.trim())
+                .login_hash(&hash)
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
             print_ws_status();

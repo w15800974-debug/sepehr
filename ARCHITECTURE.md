@@ -154,3 +154,13 @@ tunnel's resolver `/32` and, for Windscribe, `10.255.255.0/24`. The `route_out` 
 
 **Accounts** (`wsaccounts.rs`): vault + mirror of the active account into `windscribe.json` (`Stored::save` syncs), so older code paths
 are unchanged. `wsmode::with_account_failover` wraps `wg_config` / `ike_config`; `monitor()` re-checks the quota every 5 minutes.
+
+## v0.5.1
+
+**IKEv2 load is proven, not assumed.** `swanctl --load-all` exits 0 when it loads nothing, so `ike::load_conf` never trusts the exit
+status: `load_outcome` needs `loaded connection 'sepehr-ike'` in the output and `conn_registered` needs `swanctl --list-conns` to list
+`sepehr-ike:` and `sepehr-child:`. Strategy 1 is the pipe (`--file /dev/stdin`), strategy 2 a `0600` file in `/etc/swanctl/conf.d` with
+the trust anchors as `/etc/swanctl/x509ca/sepehr-N.pem` (readable under the Ubuntu/Debian AppArmor profile); both are removed right
+after the load and by `cleanup`. `clean_swanctl_text` strips `plugin '…': failed to load` lines from the error shown to the user;
+`missing_plugins` checks `swanctl --stats` for `eap-mschapv2`/`md4`. **Hashes:** `windscribe::normalize_account_hash` accepts the
+official `authHash` (= `session_auth_hash`) as pasted (`Bearer …`, `authHash=…`, quotes) before `login_hash`.

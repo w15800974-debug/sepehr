@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.5.1 — 2026-12-08 (IKEv2 connection registration fix)
+
+### Fixed — IKEv2: `CHILD_SA config 'sepehr-child' not found`
+In the real v0.5.0 test on Linux WireGuard (direct and through Aether), hashed accounts and account switching all worked, but IKEv2
+failed with `swanctl --initiate … failed: … plugin '…' failed to load … initiate failed: CHILD_SA config 'sepehr-child' not found`
+and the session fell back to WireGuard.
+
+**Cause.** `swanctl_stdin` decided with `out.status.success() && !text.contains("loading connection") || text.contains("loaded
+connection")`. `swanctl --load-all --noprompt --file /dev/stdin` exits `0` when it loads nothing (the input is unreadable under the
+distribution's AppArmor profile, a broken plugin, …), so the helper took *nothing loaded* for a success: the file fallback never ran,
+`sepehr-ike` / `sepehr-child` never reached charon and `--initiate` failed. The harmless `plugin '…': failed to load` warnings were the
+first lines of the error text and hid the real cause.
+
+**Fix** (`crates/helper/src/tun/ike.rs`).
+- A load only counts when swanctl prints `loaded connection 'sepehr-ike'` (`load_outcome`), and it is then **proved** with
+  `swanctl --list-conns` (the connection *and* `sepehr-child` must be listed, `conn_registered`). Anything else tries the next strategy.
+- Two strategies: (1) the pipe `--file /dev/stdin` (no file with the password); (2) a `0600` file in `/etc/swanctl/conf.d` and the trust
+  anchors as `/etc/swanctl/x509ca/sepehr-N.pem` (paths a stricter Ubuntu/Debian AppArmor profile lets `swanctl` read), both removed at
+  once, also by `cleanup`. The final error lists what each strategy said.
+- `clean_swanctl_text` drops the `plugin '…': failed to load` warnings from every swanctl error shown to the user (and from the
+  `--initiate` error); credentials stay redacted.
+- Before the tunnel is built, `swanctl --stats` is checked for the charon plugins EAP-MSCHAPv2 needs (`eap-mschapv2`, `md4`); if they
+  are missing the error says `sudo apt install libcharon-extauth-plugins` (Persian text in the UI) and WireGuard is used.
+- `modprobe xfrm_interface` is tried before the XFRM link is created and by the `.deb`/`.rpm` post-install and `install.sh`
+  (`ProtectKernelModules=yes` stays: the kernel auto-loads the module itself, the unit never needs `CAP_SYS_MODULE`).
+
+### Added
+- **Official 32-character hash.** `normalize_account_hash` reduces what a user pastes (quotes, `Bearer …`, `Authorization: Bearer …`,
+  `authHash=…`, `session_auth_hash: …`) to the bare hash. It is the `authHash` of the official apps (= their `session_auth_hash`), which
+  `login_hash` sends as `Authorization: Bearer <hash>` to `GET /Session`, exactly like Windscribe/Desktop-App's login with an auth hash.
+  The GUI and `sepehr windscribe login-hash` use it; the hash is still stored only in the `0600` vault and never logged.
+- Tests: load outcome (the exact v0.5.0 case), plugin-noise filtering, `--list-conns` parsing, charon plugin check, pasted-hash forms.
+
 ## 0.5.0 — 2026-12-07 (Windscribe TUN fix, IKEv2 + Auto, several accounts, hashed accounts)
 
 ### Fixed — Windscribe in TUN mode stuck at «checking the connection with a real request…»
