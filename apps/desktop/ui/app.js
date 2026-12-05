@@ -20,24 +20,26 @@
   let lastNoticeSeq = 0;
   let lanSig = "";
   let ws = { logged_in: false }; // Windscribe account view (the backend never sends secrets)
-  let wsInv = null; // { premium, ports, locations } for the Countries tab
+  let wsInv = null; // { premium, ports, locations } for the Servers tab
   let wsNeed2fa = false;
-  let wsCaptcha = null; // the CAPTCHA the login waits for ({kind, ...}), null when none
+  let wsCaptcha = null; // pending CAPTCHA ({kind, ...}), null when none
   let wsStatusAt = 0;
   let wsAccts = []; // saved accounts (no hashes, no passwords)
-  let wsAdding = false; // the add-account form is open while an account is already active
-  let wsFlow = "login"; // which flow the CAPTCHA on screen belongs to: "login" | "signup"
-  let wsCreated = null; // {username, password, hash} of a just created account, shown once
-  let wsInfo = { strongswan: true, install_hint: "", ike: null, ike_busy: false }; // ike = {installed, ready, missing[], manager, can_install}
-  let ikeState = "idle"; // idle | installing | ready | error (the one-click IKEv2 install)
+  let wsAdding = false; // add-account form is open while an account is active
+  let wsFlow = "login"; // "login" | "signup"
+  let wsCreated = null; // {username, password, hash} of a just-created account, shown once
+  let wsInfo = { strongswan: true, install_hint: "", ike: null, ike_busy: false };
+  let ikeState = "idle"; // idle | installing | ready | error
   let ikeVia = "", ikeErr = "";
-  let updStage = null, updRunning = false, lastUpd = null; // live update progress
+  let updStage = null, updRunning = false, lastUpd = null;
   function wsSet(v) { ws = v || { logged_in: false }; if (ws.accounts) wsAccts = ws.accounts; }
   let chainDirect = null; // chain diagram layout currently drawn
   const hist = { down: [], up: [], ping: [] };
   const SPARK_N = 60;
   let favOnly = false;
   let pingMetaManual = "";
+  let ruleDest = "direct"; // selected destination in unified custom rules: direct | aether | clean | block
+  let ruleFilter = "all"; // active filter pill in unified rules: all | direct | aether | clean | block
 
   const t = (k) => (window.I18N[lang] && window.I18N[lang][k]) || k;
   const norm = (s) => String(s).toLowerCase().replace(/ي/g, "ی").replace(/ك/g, "ک").replace(/[\u200c\u200f]/g, "");
@@ -50,7 +52,7 @@
   // Only touch the DOM when the value really changed (no needless relayout/repaint).
   function setT(id, v) {
     const e = $(id);
-    if (e.textContent !== v) e.textContent = v;
+    if (e && e.textContent !== v) e.textContent = v;
   }
 
   // ---- Persian status / error messages (the core speaks English) ----------
@@ -155,8 +157,6 @@
     [/Windscribe: API error 500/i, "ویندسکرایب: خطای داخلی سرور (۵۰۰)؛ کمی بعد دوباره امتحان کنید."],
     [/Windscribe: API error (\d+)/i, (m) => "ویندسکرایب: خطای سرور (کد " + m[1] + ")؛ کمی بعد دوباره امتحان کنید."],
   ];
-  // English: the same errors, without the transport details
-  // the protocol named in the connect line: WireGuard and IKEv2 as they are, Auto = chosen by the network probe
   function wsProtoFa(name) {
     const n = String(name || "").toLowerCase();
     return n === "ikev2" ? "IKEv2" : n === "wireguard" ? "WireGuard" : "حالت خودکار";
@@ -249,8 +249,9 @@
   };
 
   // ---------------------------------------------------------------- settings --
+  // `block_ads` and `bypass_iran` live cleanly inside the unified Routing tab;
+  // Security, network & background tray settings live in Settings.
   const MAIN = [
-    { k: "block_ads", i: "o_ads" },
     { k: "kill_switch", i: "o_ks" },
     { k: "anti_webrtc", i: "o_webrtc" },
     { k: "lan_share", i: "o_lan" },
@@ -340,39 +341,11 @@
     box.replaceChildren(...kids);
   }
 
-  // ------------------------------------------------- split tunnelling + DNS --
+  // --------------------------------------------------- DNS (TUN mode) --
   const IPV4 = /^(\d{1,3})(\.\d{1,3}){3}(\/(\d|[12]\d|3[0-2]))?$/;
   const DOMAIN = /^(\*\.)?([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]*[a-z0-9])?$/i;
   function validIp(v) {
-    return IPV4.test(v) && v.split("/")[0].split(".").every((n) => +n <= 255);
-  }
-  function renderSplit() {
-    if (!S) return;
-    const mk = (label, kind, list, key) => list.map((v) => el("span", { class: "tag" }, el("span", { text: kind + " · " + v }),
-      el("button", { title: "×", onclick: () => { S[key] = S[key].filter((x) => x !== v); persist(); renderSplit(); } }, "×")));
-    $("split-tags").replaceChildren(
-      ...mk("d", t("split_direct"), S.split_bypass_cidrs || [], "split_bypass_cidrs"),
-      ...mk("d", t("split_direct"), S.split_direct_domains || [], "split_direct_domains"),
-      ...mk("b", t("split_block"), S.split_block_domains || [], "split_block_domains"));
-  }
-  function addSplit() {
-    const v = $("split-in").value.trim().toLowerCase();
-    const kind = $("split-kind").value;
-    if (!v) return;
-    if (validIp(v)) {
-      if (kind === "block") return toast(t("split_block_ip"), true);
-      const c = v.includes("/") ? v : v + "/32";
-      if (!S.split_bypass_cidrs.includes(c)) S.split_bypass_cidrs.push(c);
-    } else if (DOMAIN.test(v) && v.includes(".")) {
-      const d = v.replace(/^\*\./, "");
-      const key = kind === "block" ? "split_block_domains" : "split_direct_domains";
-      if (!S[key].includes(d)) S[key].push(d);
-    } else {
-      return toast(t("split_bad"), true);
-    }
-    $("split-in").value = "";
-    persist();
-    renderSplit();
+    return IPV4.test(v) && v.split("/")[0].split(".").every((n) => (n === "0" || !n.startsWith("0")) && +n <= 255);
   }
   function renderDns() {
     const cur = (S.dns_servers || []).join(",");
@@ -396,22 +369,25 @@
     persist();
   }
 
-  // ------------------------------------------- v0.6.0: AI Mode + three lanes --
-  // Direct / Aether / Clean-IP: every destination takes exactly one lane. The Direct list is the same
-  // `split_direct_domains` as the split-tunnelling card; the other two are new (serde defaults, so
-  // an old settings file simply has them empty).
-  const LANES = [
-    { id: "direct", key: "split_direct_domains" },
-    { id: "aether", key: "route_aether_domains" },
-    { id: "clean", key: "route_clean_domains" },
-  ];
+  // -------------------------- v0.8.0: Unified Routing & Split Tunneling --
+  // Every destination maps cleanly to existing Rust Settings fields:
+  //   direct -> split_direct_domains (domains) + split_bypass_cidrs (IP/CIDR in TUN)
+  //   aether -> route_aether_domains
+  //   clean  -> route_clean_domains
+  //   block  -> split_block_domains
+  const RULE_DESTS = {
+    direct: { key: "split_direct_domains", label: "rule_dest_direct" },
+    aether: { key: "route_aether_domains", label: "rule_dest_aether" },
+    clean: { key: "route_clean_domains", label: "rule_dest_clean" },
+    block: { key: "split_block_domains", label: "rule_dest_block" },
+  };
+  const RULE_DOMAIN_KEYS = ["split_direct_domains", "route_aether_domains", "route_clean_domains", "split_block_domains"];
   const MAX_LANE = 1000;
   const twoEngines = (m) => m === "chain" || m === "aether_windscribe";
-  const laneList = (key) => (Array.isArray(S[key]) ? S[key] : (S[key] = []));
-  const laneBadge = (id) => el("span", { class: "lane-badge " + id, text: t("lane_" + id) });
-  const laneTags = {};
+  const laneList = (cfg, key) => (Array.isArray(cfg[key]) ? cfg[key] : (cfg[key] = []));
+  const laneBadge = (id) => el("span", { class: "lane-badge " + id, text: id === "block" ? t("rt_block") : t("lane_" + id) });
 
-  // a clean, bare host name from whatever the user pasted ("https://Example.com/path" -> "example.com")
+  // Clean bare host name from pasted URL/wildcard ("https://Example.com/path" -> "example.com")
   function normDomain(v) {
     return String(v || "").trim().toLowerCase()
       .replace(/^[a-z][a-z0-9+.-]*:\/\//, "")
@@ -422,13 +398,43 @@
       .replace(/^\.+|\.+$/g, "");
   }
   function validLaneDomain(d) {
-    return d.length > 0 && d.length <= 253 && d.includes(".") && DOMAIN.test(d) && !validIp(d);
+    const tld = d.split(".").pop() || "";
+    return d.length > 0 && d.length <= 253 && d.includes(".") && DOMAIN.test(d) && !validIp(d) && !/^\d+$/.test(tld);
   }
-  // true when only one engine runs but AI Mode / a Clean-IP rule was asked for (a hint, never an error)
+  function applyUnifiedRule(cfg, raw, dest) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return { ok: false, empty: true };
+    const ipCandidate = trimmed.toLowerCase();
+    if (validIp(ipCandidate)) {
+      if (dest !== "direct") return { ok: false, err: "rule_ip_direct_only" };
+      const cidr = ipCandidate.includes("/") ? ipCandidate : ipCandidate + "/32";
+      const list = laneList(cfg, "split_bypass_cidrs");
+      if (!list.includes(cidr)) {
+        if (list.length >= MAX_LANE) return { ok: false, err: "lane_full" };
+        list.push(cidr);
+      }
+      return { ok: true, kind: "cidr", value: cidr, key: "split_bypass_cidrs" };
+    }
+    const d = normDomain(trimmed);
+    if (!validLaneDomain(d)) return { ok: false, err: "rule_bad" };
+    const target = RULE_DESTS[dest];
+    if (!target) return { ok: false, err: "rule_bad" };
+    // A domain lives in exactly one of the four destination lists
+    RULE_DOMAIN_KEYS.forEach((k) => {
+      if (k !== target.key) cfg[k] = laneList(cfg, k).filter((x) => x !== d);
+    });
+    const list = laneList(cfg, target.key);
+    if (!list.includes(d)) {
+      if (list.length >= MAX_LANE) return { ok: false, err: "lane_full" };
+      list.push(d);
+    }
+    return { ok: true, kind: "domain", value: d, key: target.key };
+  }
+
   function smartSingle() {
     if (!S) return false;
     if (last && last.attached && last.smart) return last.smart === "single";
-    return !!(S.ai_mode || laneList("route_clean_domains").length) && !twoEngines(S.mode);
+    return !!(S.ai_mode || laneList(S, "route_clean_domains").length) && !twoEngines(S.mode);
   }
   function setAi(on) {
     S.ai_mode = !!on;
@@ -446,53 +452,87 @@
       el("div", { class: "row-t" }, el("b", {}, t(d.i), laneBadge(d.lane)), el("small", { text: t(d.i + "_d") })),
       el("label", { class: "switch" }, input, el("span", { class: "track" }), el("span", { class: "knob" })));
   }
-  function addLane(L, input) {
-    const d = normDomain(input.value);
-    if (!d) return;
-    if (!validLaneDomain(d)) { input.classList.add("bad"); return toast(t("lane_bad"), true); }
-    // a domain lives in exactly one lane: adding it here takes it out of the others
-    LANES.forEach((o) => { if (o.id !== L.id) S[o.key] = laneList(o.key).filter((x) => x !== d); });
-    const list = laneList(L.key);
-    if (!list.includes(d)) {
-      if (list.length >= MAX_LANE) return toast(t("lane_full"), true);
-      list.push(d);
-    }
-    input.value = "";
-    input.classList.remove("bad");
-    persist();
-    renderLanes();
-    renderSplit();
-  }
-  function buildLanes() {
-    $("lanes-box").replaceChildren(...LANES.map((L) => {
-      const input = el("input", { class: "input", dir: "ltr", placeholder: t("lane_ph"), spellcheck: "false", autocapitalize: "off", autocomplete: "off" });
-      input.addEventListener("keydown", (e) => { if (e.key === "Enter") addLane(L, input); });
-      input.addEventListener("input", () => input.classList.remove("bad"));
-      laneTags[L.id] = el("div", { class: "tags" });
-      return el("div", { class: "row col lane-block" },
-        el("div", { class: "row-t" }, el("b", {}, t("lane_" + L.id), laneBadge(L.id)), el("small", { text: t("lane_" + L.id + "_d") })),
-        el("div", { class: "add-row" }, input, el("button", { class: "btn small", onclick: () => addLane(L, input) }, t("split_add"))),
-        laneTags[L.id]);
-    }));
-  }
-  function renderLanes() {
-    if (!S) return;
-    LANES.forEach((L) => {
-      const box = laneTags[L.id];
-      if (!box) return;
-      box.replaceChildren(...laneList(L.key).map((v) => el("span", { class: "tag lane-" + L.id },
-        el("span", { text: v }),
-        el("button", { title: "×", onclick: () => { S[L.key] = laneList(L.key).filter((x) => x !== v); persist(); renderLanes(); renderSplit(); } }, "×"))));
-    });
-  }
   function buildSmart() {
     $("smart-toggles").replaceChildren(
       smartRow({ k: "ai_mode", i: "cat_ai", lane: "clean", ai: true }),
       smartRow({ k: "bypass_iran", i: "cat_iran", lane: "direct" }),
-      smartRow({ k: "route_aether_defaults", i: "cat_daily", lane: "aether" }));
-    buildLanes();
+      smartRow({ k: "route_aether_defaults", i: "cat_daily", lane: "aether" }),
+      smartRow({ k: "block_ads", i: "cat_ads", lane: "block" })
+    );
   }
-  // the home toggle, the settings toggle and both hints always show the same state
+  function setRuleDest(dest) {
+    if (!RULE_DESTS[dest]) return;
+    ruleDest = dest;
+    document.querySelectorAll("#rule-dest button").forEach((b) => b.classList.toggle("on", b.dataset.dest === dest));
+  }
+  function setRuleFilter(f) {
+    ruleFilter = f;
+    document.querySelectorAll("#rule-filter button").forEach((b) => b.classList.toggle("on", b.dataset.f === f));
+    renderUnifiedRules();
+  }
+  function addUnifiedRule() {
+    if (!S) return;
+    const input = $("rule-in");
+    const res = applyUnifiedRule(S, input.value, ruleDest);
+    if (!res.ok) {
+      if (res.empty) return;
+      input.classList.add("bad");
+      return toast(t(res.err), true);
+    }
+    input.value = "";
+    input.classList.remove("bad");
+    persist();
+    if (ruleFilter !== "all" && ruleFilter !== ruleDest) setRuleFilter(ruleDest);
+    else renderUnifiedRules();
+  }
+  function renderUnifiedRules() {
+    if (!S) return;
+    const cidrs = laneList(S, "split_bypass_cidrs");
+    const directs = laneList(S, "split_direct_domains");
+    const aethers = laneList(S, "route_aether_domains");
+    const cleans = laneList(S, "route_clean_domains");
+    const blocks = laneList(S, "split_block_domains");
+    const counts = {
+      direct: cidrs.length + directs.length,
+      aether: aethers.length,
+      clean: cleans.length,
+      block: blocks.length,
+    };
+    counts.all = counts.direct + counts.aether + counts.clean + counts.block;
+    const filterKeys = { all: "rule_filter_all", direct: "lane_direct", aether: "lane_aether", clean: "lane_clean", block: "rt_block" };
+    document.querySelectorAll("#rule-filter button").forEach((b) => {
+      const f = b.dataset.f;
+      b.textContent = t(filterKeys[f]) + " (" + (counts[f] || 0) + ")";
+    });
+
+    const mkTag = (dest, key, val, isCidr) => el("span", { class: "tag lane-" + dest },
+      el("span", { class: "tag-kind", text: isCidr ? t("rule_cidr_tag") : t("rule_dest_" + dest) }),
+      el("span", { class: "tag-val", text: val }),
+      el("button", {
+        title: "×",
+        onclick: () => {
+          S[key] = laneList(S, key).filter((x) => x !== val);
+          persist();
+          renderUnifiedRules();
+        },
+      }, "×"));
+
+    const items = [];
+    if (ruleFilter === "all" || ruleFilter === "direct") {
+      cidrs.forEach((v) => items.push(mkTag("direct", "split_bypass_cidrs", v, true)));
+      directs.forEach((v) => items.push(mkTag("direct", "split_direct_domains", v, false)));
+    }
+    if (ruleFilter === "all" || ruleFilter === "aether") {
+      aethers.forEach((v) => items.push(mkTag("aether", "route_aether_domains", v, false)));
+    }
+    if (ruleFilter === "all" || ruleFilter === "clean") {
+      cleans.forEach((v) => items.push(mkTag("clean", "route_clean_domains", v, false)));
+    }
+    if (ruleFilter === "all" || ruleFilter === "block") {
+      blocks.forEach((v) => items.push(mkTag("block", "split_block_domains", v, false)));
+    }
+    $("rules-list").replaceChildren(...(items.length ? items : [el("div", { class: "empty", text: t("rules_empty") })]));
+  }
   function renderSmart() {
     if (!S) return;
     document.querySelectorAll("input[data-ai]").forEach((i) => { i.checked = !!S.ai_mode; });
@@ -515,14 +555,12 @@
   let updInfo = null;
   const UPD_STAGES = ["checking", "downloading", "verifying", "installing", "ready"];
   const mb = (n) => (n / 1048576).toFixed(1);
-  // the buttons are locked only while a run is really going on; every error path unlocks them
   function updLock(on) {
     updRunning = on;
     $("btn-upd-check").disabled = on;
     const b = $("btn-upd-install");
     if (b) b.disabled = on;
   }
-  // One live step of the update flow (the `update-progress` event of the backend).
   function showUpdProgress(ev) {
     lastUpd = ev;
     const st = ev.stage;
@@ -571,7 +609,7 @@
         const kids = [el("b", { text: t("upd_new").replace("{v}", i.latest) }), el("div", { class: "sub", text: t("upd_kind") + ": " + (i.kind || "?") })];
         if (i.notes) kids.push(el("pre", { dir: "ltr", text: i.notes }));
         if (i.kind !== "manual" && i.asset_url) {
-          kids.push(el("button", { class: "btn", id: "btn-upd-install", onclick: installUpdate, text: t("upd_install") }));
+          kids.push(el("button", { class: "btn small", id: "btn-upd-install", onclick: installUpdate, text: t("upd_install") }));
         } else {
           kids.push(el("div", { class: "sub", text: t("upd_manual") }));
         }
@@ -591,7 +629,6 @@
     try {
       await invoke("install_update");
     } catch (e) {
-      // the backend already sent an `error` event; this covers a failure before it could
       showUpdProgress({ stage: "error", error: String(e) });
       toast(String(e), true);
     }
@@ -636,7 +673,7 @@
       toast(t("ike_failed") + ": " + msgFa(ikeErr), true);
     }
     renderIkeBox();
-    await wsLoadAccounts(); // re-reads the disk: the protocol hint and the box follow the real state
+    await wsLoadAccounts();
   }
 
   // ---------------------------------------------------- smart memory reset --
@@ -679,8 +716,7 @@
     $("in-lanpw").value = S.lan_password || "";
     $("in-ech").value = S.ech && S.ech !== "auto" ? S.ech : "";
     syncVisibility();
-    renderSplit();
-    renderLanes();
+    renderUnifiedRules();
     renderSmart();
     renderDns();
     renderChip();
@@ -705,7 +741,6 @@
   function snapshot() {
     return JSON.stringify(SNAP_KEYS.map((k) => S[k]));
   }
-  // a live switch already applied the new mode: patch it into the running snapshot
   function applyLiveMode(mode) {
     if (applied) {
       const a = JSON.parse(applied);
@@ -714,23 +749,25 @@
     }
   }
   let saveTimer = 0;
+  async function flushSave(skipRouteRefresh) {
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+    try {
+      const saved = await invoke("save_settings", { settings: S });
+      S = saved;
+      refreshLan();
+      renderUnifiedRules();
+      renderSmart();
+      renderChip();
+      syncRegionTexts();
+      updateBanner();
+      if (!skipRouteRefresh && !$("rt-out").hidden && $("rt-host").textContent) runRouteTest($("rt-host").textContent);
+    } catch (e) { toast(String(e), true); }
+  }
   function persist() {
     S.lang = lang;
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(async () => {
-      try {
-        const saved = await invoke("save_settings", { settings: S });
-        S = saved;
-        refreshLan();
-        renderSplit();
-        renderLanes();
-        renderSmart();
-        renderChip();
-        syncRegionTexts();
-        updateBanner();
-        if (!$("rt-out").hidden && $("rt-host").textContent) runRouteTest($("rt-host").textContent);
-      } catch (e) { toast(String(e), true); }
-    }, 250);
+    saveTimer = setTimeout(() => flushSave(false), 250);
     updateBanner();
     $("routing-hint").textContent = S.routing === "tun" ? t("hint_tun") : t("hint_proxy");
     renderSmart();
@@ -756,8 +793,6 @@
 
   // -------------------------------------------------------------- Windscribe --
   const fmtGB = (b) => (b / 1073741824).toFixed(1) + " GB";
-  // The account card lives in Settings; with a Windscribe mode selected and no login it
-  // moves to the Home tab as the quick-access card.
   function placeWsCard() {
     if (!S) return;
     const slot = $(isWs(S.mode) && !ws.logged_in ? "ws-quick-slot" : "ws-settings-slot");
@@ -789,7 +824,6 @@
     setT("ws-usage", unl ? fmtGB(used) + " / " + t("ws_unlimited") : fmtGB(used) + " / " + fmtGB(max));
     setT("ws-reset", ws.last_reset ? t("ws_reset") + ": " + ws.last_reset : ws.exhausted ? t("ws_exhausted") : "");
   }
-  // One answer of the backend to a login step: logged in, 2FA wanted, or a CAPTCHA to solve.
   function wsLoginResult(r) {
     if (r.captcha) {
       wsShowCaptcha(r.captcha);
@@ -821,14 +855,13 @@
       loadWsLocations(true);
     }
   }
-  // ---- v0.5.0: several accounts, hashed login, hashed sign-up ----
   async function wsLoadAccounts() {
     try {
       const v = await invoke("ws_accounts");
       wsAccts = v.accounts || [];
       wsInfo = { strongswan: !!v.strongswan, install_hint: v.install_hint || "", ike: v.ike || null, ike_busy: !!v.ike_busy };
       if (wsInfo.ike_busy) ikeState = "installing";
-    } catch (_) { /* the list simply stays as it was */ }
+    } catch (_) { /* keep cached list */ }
     renderWsAccount();
     renderWsLocations();
   }
@@ -866,7 +899,7 @@
     } catch (e) { toast(String(e), true); }
   }
   async function wsAccountCopyHash(id) {
-    try { await copyText(await invoke("ws_account_reveal", { id })); toast(t("copied")); }
+    try { await copyText(await invoke("ws_account_reveal", { id })); }
     catch (e) { toast(String(e), true); }
   }
   async function wsAccountsRefresh() {
@@ -900,7 +933,6 @@
   async function wsCreatedCopy() {
     if (!wsCreated) return;
     await copyText("user: " + wsCreated.username + "\npassword: " + wsCreated.password + "\nhash: " + wsCreated.hash);
-    toast(t("copied"));
   }
   function wsCreatedClose() {
     wsCreated = null;
@@ -921,8 +953,8 @@
     btn.disabled = false;
   }
 
-  // ---- Windscribe CAPTCHA: the text variant (digits drawn with characters) and the slider puzzle ----
-  const CS_W = 274, CS_KNOB = 32; // same geometry as the official client
+  // ---- Windscribe CAPTCHA (ASCII digits & slider puzzle) ----
+  const CS_W = 274, CS_KNOB = 32;
   let csDrag = null;
   function wsShowCaptcha(c) {
     wsCaptcha = c;
@@ -959,7 +991,6 @@
       else wsLoginResult(await invoke("ws_login_captcha", { ...args, code: $("ws-captcha-2fa").value.trim() || null }));
     } catch (e) {
       toast(String(e), true);
-      // after a network error the CAPTCHA stays valid; any other error ended the attempt
       if (!/network error/i.test(String(e))) wsHideCaptcha();
       else if (wsCaptcha && wsCaptcha.kind === "slider") wsSliderReset();
     }
@@ -979,10 +1010,8 @@
   }
   async function wsCaptchaCancel() {
     wsHideCaptcha();
-    try { await invoke(wsFlow === "signup" ? "ws_signup_cancel" : "ws_login_cancel"); } catch (_) { /* nothing is pending anyway */ }
+    try { await invoke(wsFlow === "signup" ? "ws_signup_cancel" : "ws_login_cancel"); } catch (_) {}
   }
-  // slider: the piece and the knob move together with a cheap transform; the answer goes out when
-  // the pointer is released (answer = offset in background pixels, plus the pointer trail)
   function wsSliderSetup(c) {
     csDrag = null;
     const bg = $("ws-cs-bg"), pc = $("ws-cs-piece");
@@ -1135,7 +1164,7 @@
         if (isFav) rows.push(wsRow(loc, dc));
       }
     }
-    const auto = el("div", { class: "region" + (!S.windscribe_location ? " sel" : "") , role: "option" },
+    const auto = el("div", { class: "region" + (!S.windscribe_location ? " sel" : ""), role: "option" },
       flagEl(""), el("div", { class: "nm" }, el("span", { text: t("ws_auto") })), icon("check", "tick"));
     auto.addEventListener("click", () => { S.windscribe_location = 0; persist(); renderWsLocations(); renderChip(); });
     $("ws-fav-card").hidden = favs.length === 0;
@@ -1212,7 +1241,7 @@
     else if (activeMode === "chain") pill = t("mode_chain");
     setT("lanes-mode-pill", pill);
 
-    const directOn = !!(S && (S.bypass_iran || (S.split_direct_domains || []).length > 0));
+    const directOn = !!(S && (S.bypass_iran || (S.split_direct_domains || []).length > 0 || (S.split_bypass_cidrs || []).length > 0));
     $("tl-direct").className = "lane-tile direct " + (connected && directOn ? "active" : "off");
     setT("tl-direct-st", directOn ? (S && S.bypass_iran ? t("lane_bypass_on") : t("lane_bypass_off")) : t("lane_idle"));
     setT("tl-direct-cnt", connected ? String(st.lane_direct || 0) : "0");
@@ -1250,7 +1279,6 @@
     const n = $(id);
     n.setAttribute("class", "node" + (id === "n-s2" ? " " + s2kind : "") + (cls ? " " + cls : ""));
   }
-  // direct Windscribe: You → Windscribe → Web (no Aether node); otherwise You → Aether → stage 2 → Web
   function layoutChain(direct) {
     if (chainDirect === direct) return;
     chainDirect = direct;
@@ -1260,7 +1288,7 @@
     $("f-2").style.display = direct ? "none" : "";
     $("n-s2").setAttribute("transform", direct ? "translate(-120 0)" : "");
     $("c-s2").setAttribute("x", direct ? "160" : "280");
-    const d3 = direct ? "M182 38H338" : "M302 38H338";
+    const d3 = direct ? "M182 36H338" : "M302 36H338";
     $("l-3").setAttribute("d", d3);
     $("f-3").setAttribute("d", d3);
   }
@@ -1288,11 +1316,11 @@
     const on = phase !== "idle" && phase !== "error";
     $("btn-connect").setAttribute("aria-label", on ? t("btn_disconnect") : t("btn_connect"));
     $("btn-connect").title = on ? t("btn_disconnect") : t("btn_connect");
-    $("seg-routing").classList.toggle("disabled", !!(st && st.attached)); // mode can be switched live, even on a CLI session
+    $("seg-routing").classList.toggle("disabled", !!(st && st.attached));
 
     // chain diagram
     const mode = st && st.mode ? st.mode : S && S.mode;
-    const chain = mode === "chain" || isWs(mode); // stage 2 present
+    const chain = mode === "chain" || isWs(mode);
     const direct = mode === "windscribe";
     layoutChain(direct);
     s2kind = isWs(mode) ? "ws" : "psi";
@@ -1316,14 +1344,14 @@
     setT("c-net", connected && st.exit_country ? st.exit_country : "");
 
     renderLiveLanes(st);
-    // stats
+
     const dash = "—";
     const ipStr = connected && st.exit_ip ? st.exit_ip : dash;
     setT("s-ip", ipStr);
     $("btn-copy-ip").hidden = !(connected && st.exit_ip);
     const cc = $("s-cc");
     const code = connected ? (st.exit_country || "").toUpperCase() : "";
-    if (code !== flagCode) { // rebuilt only when the country really changed
+    if (code !== flagCode) {
       flagCode = code;
       $("s-flag").replaceChildren(...(code.length === 2 ? [flagEl(code)] : []));
     }
@@ -1372,7 +1400,7 @@
       renderStatus(last);
       if (busy && ["connecting", "connected", "error"].includes(last.phase)) busy = false;
       $("btn-connect").disabled = busy && last.phase === "idle";
-    } catch (e) { /* backend not ready yet */ }
+    } catch (_) {}
   }
 
   async function doConnect() {
@@ -1385,6 +1413,7 @@
     $("btn-connect").disabled = true;
     applied = snapshot();
     clearTimeout(saveTimer);
+    saveTimer = 0;
     try {
       await invoke("connect", { settings: S });
     } catch (e) {
@@ -1507,6 +1536,7 @@
     }
     input.value = d;
     input.classList.remove("bad");
+    if (saveTimer) await flushSave(true);
     try {
       const res = await invoke("test_domain_route", { domain: d });
       $("rt-out").hidden = false;
@@ -1528,6 +1558,7 @@
     syncHeaderControls();
     if (S) writeAll();
     renderStatus(last);
+    if (!$("rt-out").hidden && $("rt-host").textContent) runRouteTest($("rt-host").textContent);
   }
 
   // -------------------------------------------------------------------- wiring --
@@ -1545,7 +1576,7 @@
     try {
       envText = await invoke("env_for", { port });
       setT("env-box", envText);
-    } catch (_) { /* keep the old text */ }
+    } catch (_) {}
   }
 
   function wire() {
@@ -1556,7 +1587,6 @@
     $("banner-btn").addEventListener("click", doConnect);
     $("ai-home").addEventListener("change", () => setAi($("ai-home").checked));
     $("ws-clean-path").addEventListener("change", () => { S.windscribe_direct_clean = $("ws-clean-path").value !== "aether"; persist(); });
-    // the hint's shortcuts do exactly what a click on the mode switch does (live switch when connected)
     $("ai-go-ws").addEventListener("click", () => document.querySelector('#seg-mode button[data-v="aether_windscribe"]').click());
     $("ai-go-psi").addEventListener("click", () => document.querySelector('#seg-mode button[data-v="chain"]').click());
     document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
@@ -1571,8 +1601,17 @@
     $("btn-upd-restart").addEventListener("click", async () => {
       try { await invoke("restart_app"); } catch (e) { toast(String(e), true); }
     });
-    $("split-add").addEventListener("click", addSplit);
-    $("split-in").addEventListener("keydown", (e) => { if (e.key === "Enter") addSplit(); });
+    $("rule-dest").addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-dest]");
+      if (b) setRuleDest(b.dataset.dest);
+    });
+    $("rule-filter").addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-f]");
+      if (b) setRuleFilter(b.dataset.f);
+    });
+    $("rule-add").addEventListener("click", addUnifiedRule);
+    $("rule-in").addEventListener("keydown", (e) => { if (e.key === "Enter") addUnifiedRule(); });
+    $("rule-in").addEventListener("input", () => $("rule-in").classList.remove("bad"));
     $("dns-sel").addEventListener("change", dnsChanged);
     $("dns-custom").addEventListener("change", dnsCustom);
     armed($("btn-mem"), () => resetMemory(false));
@@ -1587,8 +1626,6 @@
       renderWsAccount();
       if (isWs(S.mode) && ws.logged_in && !wsInv) loadWsLocations(false);
       if (connected) {
-        // LIVE hot-switch: Aether stays connected, only stage 2 (Psiphon / Windscribe) changes;
-        // any other change reconnects by itself
         applyLiveMode(S.mode);
         invoke("set_mode_live", { mode: S.mode }).catch((err) => toast(String(err), true)).finally(poll);
       } else {
@@ -1625,7 +1662,7 @@
       applyLang();
     });
     $("btn-copy-ip").addEventListener("click", async () => {
-      if (last && last.exit_ip) { await copyText(last.exit_ip); toast(t("copied")); }
+      if (last && last.exit_ip) await copyText(last.exit_ip);
     });
     $("btn-quick-ping").addEventListener("click", runQuickPing);
     $("btn-fav-only").addEventListener("click", () => {
@@ -1642,11 +1679,16 @@
       if (b) runRouteTest(b.dataset.domain);
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") {
-        if (wsCaptcha) wsCaptchaCancel();
-        else if (document.activeElement === $("region-search") && $("region-search").value) {
-          $("region-search").value = ""; renderRegions(); renderWsLocations();
-        }
+      if (e.key !== "Escape") return;
+      if (wsCaptcha) wsCaptchaCancel();
+      else if (document.activeElement === $("region-search") && $("region-search").value) {
+        $("region-search").value = ""; renderRegions(); renderWsLocations();
+      } else if (document.activeElement === $("rule-in") && $("rule-in").value) {
+        $("rule-in").value = ""; $("rule-in").classList.remove("bad");
+      } else if (document.activeElement === $("rt-in") && $("rt-in").value) {
+        $("rt-in").value = ""; $("rt-in").classList.remove("bad");
+      } else if (document.activeElement === $("log-search") && $("log-search").value) {
+        $("log-search").value = ""; renderLogs();
       }
     });
     $("region-search").addEventListener("input", () => { renderRegions(); renderWsLocations(); });
@@ -1677,7 +1719,7 @@
       if (v && !(validIp(v) && !v.includes("/"))) return toast(t("dns_bad"), true);
       S.windscribe_dns = v; persist();
     });
-    $("in-port").addEventListener("input", refreshEnv); // the env box follows the typed port at once
+    $("in-port").addEventListener("input", refreshEnv);
     $("in-port").addEventListener("change", () => { S.bridge_port = parseInt($("in-port").value, 10) || 18180; persist(); refreshEnv(); });
     $("in-lanpw").addEventListener("change", () => { S.lan_password = $("in-lanpw").value; persist(); });
     $("in-ech").addEventListener("change", () => { const v = $("in-ech").value.trim(); S.ech = v === "" ? "auto" : v; persist(); });
@@ -1723,7 +1765,6 @@
     if (boot.update_busy) { updLock(true); showUpdProgress({ stage: "downloading", percent: 0, downloaded: 0, total: 0, speed_bps: 0 }); }
     await poll();
     startTimers();
-    // hidden / minimised: stop every timer and pause CSS animations (no CPU/GPU wake-ups)
     document.addEventListener("visibilitychange", () => {
       document.documentElement.classList.toggle("hidden-window", document.hidden);
       if (document.hidden) stopTimers();
@@ -1731,7 +1772,7 @@
     });
     if (TAURI.event && TAURI.event.listen) {
       TAURI.event.listen("update-progress", (e) => {
-        if (!updRunning && e.payload && e.payload.stage !== "error" && e.payload.stage !== "ready") updLock(true); // a run started before this window was (re)opened
+        if (!updRunning && e.payload && e.payload.stage !== "error" && e.payload.stage !== "ready") updLock(true);
         showUpdProgress(e.payload);
       });
       TAURI.event.listen("ike-install", (e) => {
@@ -1755,7 +1796,7 @@
   }
   // test hook of `node check.js` (the flag is never set inside the app)
   if (window.__SEPEHR_TEST__) {
-    window.__SEPEHR_TEST__.api = { msgFa, normDomain, validLaneDomain, setLang: (l) => { lang = l; } };
+    window.__SEPEHR_TEST__.api = { msgFa, normDomain, validLaneDomain, applyUnifiedRule, setLang: (l) => { lang = l; } };
   }
   document.addEventListener("DOMContentLoaded", () => init().catch((e) => toast(String(e), true)));
 })();

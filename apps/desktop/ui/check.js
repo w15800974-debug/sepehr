@@ -44,7 +44,7 @@ for (const c of ["ws_login_captcha", "ws_login_captcha_new", "ws_login_cancel"])
 for (const k of ["ws_captcha_hint", "ws_captcha_slide", "ws_captcha_ph", "ws_captcha_ok", "ws_captcha_new", "ws_captcha_cancel", "ws_captcha_wrong"]) if (!fa.includes(k)) fail("missing i18n key " + k);
 if (!/r\.captcha/.test(js)) fail("the login result handler must show a CAPTCHA");
 
-// GPU / CPU rules (v0.3.0)
+// GPU / CPU rules (v0.3.0+)
 if (/backdrop-filter/.test(css)) fail("style.css must not use backdrop-filter");
 if (/drop-shadow\(/.test(css)) fail("style.css must not use drop-shadow()");
 if (/background-attachment\s*:\s*fixed/.test(css)) fail("style.css must not use background-attachment: fixed");
@@ -66,7 +66,7 @@ for (const v of ["auto", "wireguard", "ikev2"]) if (!new RegExp('<option value="
 for (const k of ["wsa_title", "wsa_auto", "wsh_login", "wsh_signup", "wsh_created_note", "wsp_title", "wsp_ike_missing"]) if (!fa.includes(k)) fail("missing i18n key " + k);
 for (const s of ["IKEv2 needs strongSwan", "Windscribe account switched automatically", "IKEv2 cannot run through Aether", "swanctl could not register the IKEv2 connection", "strongSwan is unavailable: charon lacks", "IKEv2 did not connect", "only creates accounts from its official apps"]) if (!js.includes(s)) fail("msgFa lacks a translation for: " + s);
 if (/\.innerHTML\s*=/.test(js)) fail("account data must reach the page through textContent only");
-if (bad) process.exit(1);
+
 // v0.5.6: live updater (steps, bar, MB, MB/s, errors that never lock the UI) and one-click IKEv2 install
 for (const id of ["upd-progress", "upd-steps", "upd-bar", "upd-bar-i", "upd-stats", "upd-err", "btn-upd-restart", "ike-box", "ike-msg", "btn-ike-install"]) if (!ids.has(id)) fail("index.html lacks #" + id);
 const stages = [...html.matchAll(/<li data-st="([a-z]+)"/g)].map((m) => m[1]);
@@ -79,17 +79,41 @@ for (const k of ["upd_st_checking", "upd_st_downloading", "upd_st_verifying", "u
 for (const s of ["SHA-256 mismatch", "cannot reach GitHub", "download stalled", "update rejected", "installation failed", "no supported package manager"]) if (!js.includes(s)) fail("msgFa lacks a translation for: " + s);
 if (!/ike\.can_install/.test(js) || !/ike\.manager/.test(js)) fail("the IKEv2 box must use the readiness the backend reports");
 
+// v0.6.0–v0.8.0: AI Mode, unified 5-tab navigation, unified Routing tab (Smart Routing + Split Tunneling)
+const tabNames = [...html.matchAll(/<button data-tab="([a-z]+)"/g)].map((m) => m[1]);
+if (JSON.stringify(tabNames) !== JSON.stringify(["home", "regions", "routing", "settings", "diag"])) fail("nav tabs must be home, regions, routing, settings, diag; got " + tabNames);
+for (const tabName of tabNames) if (!ids.has("view-" + tabName)) fail("index.html lacks #view-" + tabName);
 
-// v0.6.0: AI Mode, the three lanes and the honest Windscribe protocol in the live status line
-for (const id of ["ai-card", "ai-home", "ai-state", "ai-note", "ai-note-t", "ai-go-ws", "ai-go-psi", "lane-stats", "smart-card", "smart-toggles", "smart-note", "lanes-box", "row-ws-clean-path", "ws-clean-path"]) if (!ids.has(id)) fail("index.html lacks #" + id);
-for (const k of ["ai_title", "ai_desc", "ai_state_on", "smart_single", "smart_title", "smart_hint", "cat_ai", "cat_iran", "cat_daily", "lane_direct", "lane_aether", "lane_clean", "lane_title", "lane_bad", "lane_stats", "ws_clean_path", "ws_clean_path_d", "ws_clean_direct", "ws_clean_aether"]) if (!fa.includes(k)) fail("missing i18n key " + k);
-for (const k of ["ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains", "split_direct_domains", "windscribe_direct_clean"]) if (!js.includes('"' + k + '"')) fail("app.js must use the setting " + k);
-if (!/SNAP_KEYS = \[[^\]]*"ai_mode"[^\]]*"route_clean_domains"[^\]]*"windscribe_direct_clean"/.test(js)) fail("the lane settings must be part of the reconnect snapshot");
+for (const id of [
+  "ai-card", "ai-home", "ai-state", "ai-note", "ai-note-t", "ai-go-ws", "ai-go-psi", "lane-stats",
+  "smart-card", "smart-toggles", "smart-note", "row-ws-clean-path", "ws-clean-path",
+  "rules-card", "rule-dest", "rule-in", "rule-add", "rule-hint", "rule-filter", "rules-list",
+]) if (!ids.has(id)) fail("index.html lacks #" + id);
+
+const destBtns = [...html.matchAll(/<button type="button" data-dest="([a-z]+)"/g)].map((m) => m[1]);
+if (JSON.stringify(destBtns) !== JSON.stringify(["direct", "aether", "clean", "block"])) fail("rule-dest must offer direct, aether, clean, block; got " + destBtns);
+
+for (const k of ["tab_routing", "ai_title", "ai_desc", "ai_state_on", "smart_single", "smart_hint", "cat_ai", "cat_iran", "cat_daily", "cat_ads", "lane_direct", "lane_aether", "lane_clean", "lane_stats", "ws_clean_path", "ws_clean_path_d", "ws_clean_direct", "ws_clean_aether", "routing_title", "rules_title", "rules_hint", "rule_dest_direct", "rule_dest_aether", "rule_dest_clean", "rule_dest_block", "rule_cidr_hint", "rule_ip_direct_only", "rule_bad", "rules_empty"]) {
+  if (!fa.includes(k)) fail("missing i18n key " + k);
+}
+for (const k of ["ai_mode", "bypass_iran", "route_aether_defaults", "block_ads", "route_aether_domains", "route_clean_domains", "split_direct_domains", "split_bypass_cidrs", "split_block_domains", "windscribe_direct_clean"]) {
+  if (!js.includes('"' + k + '"')) fail("app.js must wire setting " + k);
+}
+const snapLine = (js.match(/SNAP_KEYS = \[[^\]]+\]/) || [""])[0];
+for (const k of ["mode", "routing", "bypass_iran", "block_ads", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains", "windscribe_direct_clean"]) {
+  if (!snapLine.includes('"' + k + '"')) fail("SNAP_KEYS lacks " + k);
+}
 if (!js.includes("Direct Windscribe was unreachable")) fail("msgFa lacks a translation for direct Windscribe fallback");
-// the home AI toggle comes before the stats and the settings card sits above the main toggles
+
+// Layout integrity: #ai-home on Home, unified Routing in #view-routing, and obsolete #row-split removed from Settings
 if (html.indexOf('id="ai-home"') < 0 || html.indexOf('id="ai-home"') > html.indexOf('id="view-regions"')) fail("the AI Mode switch belongs on the home page");
-if (html.indexOf('id="smart-card"') > html.indexOf('id="toggles"')) fail("the smart routing card belongs above the main toggles");
-// bilingual: every new i18n pair exists in both languages with the {d}/{a}/{c} placeholders intact
+const routingHtml = html.slice(html.indexOf('id="view-routing"'), html.indexOf('id="view-settings"'));
+for (const id of ["smart-card", "smart-toggles", "ws-clean-path", "rules-card", "rule-dest", "rule-in", "rules-list", "route-tester"]) {
+  if (!routingHtml.includes('id="' + id + '"')) fail("#" + id + " belongs inside #view-routing");
+}
+if (ids.has("row-split") || ids.has("split-kind")) fail("obsolete separate Split Tunneling elements must stay merged into #view-routing");
+
+// bilingual: every placeholder-carrying string stays intact across both languages
 for (const l of ["fa", "en"]) for (const ph of ["{d}", "{a}", "{c}"]) if (!window.I18N[l].lane_stats.includes(ph)) fail("lane_stats lacks " + ph + " in " + l);
 
 {
@@ -102,7 +126,6 @@ for (const l of ["fa", "en"]) for (const ph of ["{d}", "{a}", "{c}"]) if (!windo
   else {
     api.setLang("fa");
     const fa_ = (m) => api.msgFa(m);
-    // the connect line names the protocol the core really connects with
     const wg = fa_("connecting to Windscribe (WireGuard)…");
     const ike = fa_("connecting to Windscribe (IKEv2)…");
     const auto = fa_("connecting to Windscribe (Auto)…");
@@ -114,11 +137,32 @@ for (const l of ["fa", "en"]) for (const ph of ["{d}", "{a}", "{c}"]) if (!windo
     api.setLang("en");
     if (/WireGuard/.test(api.msgFa("connecting to Windscribe (IKEv2)…"))) fail("English IKEv2 line mentions WireGuard");
     if (api.msgFa("connecting to Windscribe (Auto)…") === "connecting to Windscribe (Auto)…") fail("English Auto line should be readable");
+
     // lane domain input: normalised and validated
     const n = api.normDomain;
     for (const [i, o] of [["Example.COM", "example.com"], ["https://Chat.OpenAI.com:443/path?x=1", "chat.openai.com"], ["*.claude.ai", "claude.ai"], [" .foo.net. ", "foo.net"], ["user@host.example.org", "host.example.org"]]) if (n(i) !== o) fail("normDomain(" + i + ") = " + n(i) + ", want " + o);
     for (const g of ["example.com", "a-b.c.example.net", "xn--mgbaam7a8h.ir"]) if (!api.validLaneDomain(n(g))) fail("should be a valid lane domain: " + g);
     for (const b of ["", "localhost", "1.2.3.4", "10.0.0.0/8", "bad domain.com", "-x.com", "a..b.com", "exa$mple.com", "a".repeat(260) + ".com"]) if (api.validLaneDomain(n(b))) fail("should be rejected as a lane domain: " + b);
+
+    // v0.8.0: unified custom rules routing (Direct domain + CIDR, Aether, Clean-IP, Block + deduplication)
+    const cfg = { split_bypass_cidrs: [], split_direct_domains: [], route_aether_domains: [], route_clean_domains: [], split_block_domains: [] };
+    const ipOk = api.applyUnifiedRule(cfg, "1.2.3.4", "direct");
+    if (!ipOk.ok || ipOk.value !== "1.2.3.4/32" || !cfg.split_bypass_cidrs.includes("1.2.3.4/32")) fail("bare IPv4 in direct must normalize to /32 in split_bypass_cidrs");
+    const cidrOk = api.applyUnifiedRule(cfg, "10.20.0.0/16", "direct");
+    if (!cidrOk.ok || !cfg.split_bypass_cidrs.includes("10.20.0.0/16")) fail("CIDR in direct failed");
+    for (const d of ["aether", "clean", "block"]) {
+      const badIp = api.applyUnifiedRule(cfg, "10.0.0.0/8", d);
+      if (badIp.ok || badIp.err !== "rule_ip_direct_only") fail("IP/CIDR must be rejected for destination " + d);
+    }
+    const rClean = api.applyUnifiedRule(cfg, "https://Chat.OpenAI.com/c/123", "clean");
+    if (!rClean.ok || rClean.value !== "chat.openai.com" || !cfg.route_clean_domains.includes("chat.openai.com")) fail("URL rule should normalize into route_clean_domains");
+    api.applyUnifiedRule(cfg, "chat.openai.com", "block");
+    if (cfg.route_clean_domains.includes("chat.openai.com") || !cfg.split_block_domains.includes("chat.openai.com")) fail("moving a domain to block must remove it from clean");
+    api.applyUnifiedRule(cfg, "chat.openai.com", "aether");
+    if (cfg.split_block_domains.includes("chat.openai.com") || !cfg.route_aether_domains.includes("chat.openai.com")) fail("moving a domain to aether must remove it from block");
+    if (api.applyUnifiedRule(cfg, "01.2.3.4", "direct").ok) fail("leading-zero IPv4 should be rejected");
+    if (api.applyUnifiedRule(cfg, "localhost", "direct").ok) fail("localhost should be rejected");
+
     // v0.6.2: update rejection keeps the exact helper reason visible
     api.setLang("fa");
     const rej = api.msgFa("update rejected: the package is writable by other users");
@@ -134,9 +178,9 @@ for (const l of ["fa", "en"]) for (const ph of ["{d}", "{a}", "{c}"]) if (!windo
   }
 }
 
-// v0.7.0: 3-lane live home card, ping SVG chart, domain route tester, quick theme/lang & copy IP
+// v0.7.0+ telemetry, quick ping, domain route tester, quick theme/lang & copy IP
 for (const id of ["lanes-live-card", "lanes-mode-pill", "tl-direct", "tl-aether", "tl-clean", "tl-direct-st", "tl-aether-st", "tl-clean-st", "tl-direct-cnt", "tl-aether-cnt", "tl-clean-cnt", "sp-ping", "s-ping-meta", "btn-quick-ping", "btn-quick-ping-t", "btn-copy-ip", "btn-fav-only", "btn-quick-theme", "ic-quick-theme", "btn-quick-lang", "route-tester", "rt-in", "btn-rt-test", "rt-chips", "rt-out", "rt-host", "rt-lane", "rt-why"]) {
-  if (!ids.has(id)) fail("index.html lacks v0.7.0 element #" + id);
+  if (!ids.has(id)) fail("index.html lacks element #" + id);
 }
 for (const c of ["test_domain_route", "quick_ping_test"]) {
   if (!js.includes('"' + c + '"')) fail("app.js must call " + c);
@@ -149,4 +193,5 @@ for (const m of msgFaBlock.matchAll(/^\s*\[(\/[^\n]+?\/i?),/gm)) {
 }
 if (/pkexec is not available/.test(js.split("WireGuard هسته")[1] || "")) fail("duplicate trailing MSG_FA rules must stay removed");
 
+if (bad) process.exit(1);
 console.log("UI checks passed (" + fa.length + " strings, " + ids.size + " elements)");

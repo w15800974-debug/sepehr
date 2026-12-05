@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.0 — ground-up UI/UX redesign & unified Routing
+
+### Redesigned — modern desktop UI/UX & dual-theme design system (`apps/desktop/ui/index.html`, `style.css`, `app.js`, `i18n.js`)
+* **Ground-up visual architecture**: Introduced the **Obsidian Horizon** dark theme and **Alabaster Sky** light theme with crisp hairline borders, balanced surface hierarchy, local `Vazirmatn` typography with `tabular-nums`, and full RTL/LTR logical CSS support.
+* **5-tab navigation dock**: Streamlined top command bar (`#pill`, quick theme & language buttons) and responsive navigation dock (bottom bar below `780px`, inline-start side rail at `>= 780px`) across **Home**, **Servers**, **Routing**, **Settings**, and **Diagnostics**.
+* **Uncluttered Home cockpit**: Sculpted orbital Hero Power Control (`#ring`, `#btn-connect`), 4-mode & Proxy/TUN deck, one-tap AI Mode quick toggle (`#ai-home`), Exit Country/IP header with one-click copy (`#btn-copy-ip`), Live 3-Lane Pipeline (`Direct` / `Aether` / `Clean-IP`), dynamic hop topology diagram (`#chain-svg`), and live SVG sparklines for Ping/Jitter (`quick_ping_test`) and Download/Upload rates.
+* **WebKitGTK-light performance**: Zero `backdrop-filter`, zero `drop-shadow()`, zero `background-attachment: fixed`, zero `stroke-dashoffset`, zero idle animations, `visibilitychange` timer suspension, and zero `.innerHTML =` usage.
+
+### Unified — Smart Routing & Split Tunneling (`apps/desktop/ui/`)
+* **Single dedicated Routing tab (`#view-routing`)**: Merged the previously separate Smart Routing and Split Tunneling sections into one unified view with a visual rule-precedence bar, four one-click switches (**AI Mode**, **Iran bypass**, **YouTube/Telegram on Aether**, **Ad & tracker blocking**), Windscribe Clean-IP path selector (`ws-clean-path`), and instant Domain Route Tester (`test_domain_route`).
+* **Unified 4-destination custom rules**: Enter any domain or IPv4/CIDR and assign it to **Direct** (`split_direct_domains` / `split_bypass_cidrs` in TUN mode), **Aether** (`route_aether_domains`), **Clean-IP** (`route_clean_domains`), or **Block** (`split_block_domains`), with cross-lane deduplication, IP/CIDR destination validation, and filter pills with live counts while keeping all Rust `Settings` fields 100% backwards-compatible.
+
+### Verified (`apps/desktop/ui/check.js`)
+* Updated `check.js` to validate the 5-tab layout, unified Routing tab, `applyUnifiedRule` CIDR/domain normalization & cross-lane deduplication, i18n parity, GPU/security guards, and `MSG_FA` rules.
+
 ## 0.7.0 — stability, performance, and UI/UX overhaul
 
 ### Fixed — helper lifecycle, post-update restart, race-port routing, QUIC & UI clarity
