@@ -69,7 +69,7 @@ build_psi() {
     cd "$WORK/psiphon"
     if [ -n "$goarm" ]; then export GOARM="$goarm"; else unset GOARM || true; fi
     CGO_ENABLED=1 GOOS=android GOARCH="$goarch" CC="$cc" GOFLAGS=-mod=vendor \
-      go build -trimpath -ldflags "-s -w -extldflags=-Wl,-z,max-page-size=16384" \
+      go build -trimpath -ldflags "-s -w -checklinkname=0 -extldflags=-Wl,-z,max-page-size=16384" \
       -o "$JNI_DIR/$abi/libpsiphon.so" ./ConsoleClient
   )
 }

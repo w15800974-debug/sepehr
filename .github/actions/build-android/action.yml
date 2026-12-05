@@ -47,10 +47,10 @@ runs:
       with:
         key: android
 
-    - name: Set up Go 1.22 (Psiphon)
+    - name: Set up Go 1.26 (Psiphon)
       uses: actions/setup-go@v5
       with:
-        go-version: "1.22"
+        go-version: "1.26"
         cache: false
 
     - name: Set up Node 20 (UI check)
