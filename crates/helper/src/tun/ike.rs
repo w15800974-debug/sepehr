@@ -1,4 +1,4 @@
-//! Windscribe IKEv2 through strongSwan (`swanctl` + charon), v0.5.1.
+//! Windscribe IKEv2 through strongSwan (`swanctl` + charon), v0.5.2.
 //!
 //! Route-based: an XFRM interface (`sepehrike0`, `if_id`) carries the traffic, so the same policy
 //! routing, bypass set, DNS guard, IPv6 rejection and kill switch as `sepehrwg0` apply.
@@ -13,6 +13,8 @@
 //!   `plugin '…': failed to load` warnings) is no longer taken for a success. The load is judged by its
 //!   `loaded connection 'sepehr-ike'` line and then confirmed by `swanctl --list-conns` (connection and
 //!   child); otherwise the next strategy is tried. Plugin warnings never hide the real error.
+//! * v0.5.2: the plugin check no longer demands a literal `md4` plugin: MD4/DES for `eap-mschapv2` also
+//!   come from `openssl` (legacy provider) or `gcrypt` on current Debian/Ubuntu/Fedora/Arch.
 use super::*;
 
 pub const CONN: &str = "sepehr-ike";
@@ -203,7 +205,15 @@ pub fn parse_conns(out: &str) -> (bool, bool) {
     (has(CONN), has(CHILD))
 }
 
-/// Plugins `charon` must have for EAP-MSCHAPv2 (Debian/Ubuntu: `libcharon-extauth-plugins`).
+/// The name reported when charon has no crypto provider for the MD4/DES that EAP-MSCHAPv2 needs.
+pub const CRYPTO_PROVIDER: &str = "md4|openssl|gcrypt";
+/// Plugins that can provide MD4 (and DES) for `eap-mschapv2`. Older strongSwan builds ship a
+/// separate `md4` plugin; current Debian/Ubuntu/Fedora/Arch get it from `openssl` (legacy provider)
+/// or `gcrypt` (`wolfssl`/`botan` are accepted as well, so a healthy system is never turned away).
+const MD4_PROVIDERS: [&str; 5] = ["md4", "openssl", "gcrypt", "wolfssl", "botan"];
+
+/// What `charon` must have for EAP-MSCHAPv2: the `eap-mschapv2` plugin itself and *some* plugin that
+/// provides MD4/DES (see [`MD4_PROVIDERS`]); a literal `md4` plugin is not required.
 /// Empty when the list is not in the `--stats` text (then nothing is claimed).
 pub fn missing_plugins(stats: &str) -> Vec<&'static str> {
     let Some(line) = stats
@@ -214,10 +224,34 @@ pub fn missing_plugins(stats: &str) -> Vec<&'static str> {
         return vec![];
     };
     let have: Vec<&str> = line["loaded plugins:".len()..].split_whitespace().collect();
-    ["eap-mschapv2", "md4"]
-        .into_iter()
-        .filter(|p| !have.contains(p))
-        .collect()
+    let mut missing = Vec::new();
+    if !have.contains(&"eap-mschapv2") {
+        missing.push("eap-mschapv2");
+    }
+    if !MD4_PROVIDERS.iter().any(|p| have.contains(p)) {
+        missing.push(CRYPTO_PROVIDER);
+    }
+    missing
+}
+
+/// The user-facing error for [`missing_plugins`], with the package to install per distribution.
+pub fn missing_plugins_error(missing: &[&str]) -> String {
+    let mut hints = Vec::new();
+    if missing.contains(&"eap-mschapv2") {
+        hints.push(
+            "eap-mschapv2: Debian/Ubuntu: sudo apt install libcharon-extauth-plugins; Fedora: sudo dnf install strongswan; Arch: sudo pacman -S strongswan",
+        );
+    }
+    if missing.contains(&CRYPTO_PROVIDER) {
+        hints.push(
+            "MD4/DES provider (any one of md4, openssl, gcrypt): Debian/Ubuntu: sudo apt install libstrongswan-standard-plugins; Fedora/Arch: the strongswan package (openssl plugin)",
+        );
+    }
+    format!(
+        "strongSwan is unavailable: charon lacks the plugin(s) {} ({})",
+        missing.join(", "),
+        hints.join("; ")
+    )
 }
 
 /// Is the connection (and its child) really known to charon now?
@@ -478,10 +512,7 @@ pub fn up_ike(p: &UpParams, k: &IkeParams, rp_all: Option<String>, dns: Ipv4Addr
         let missing = missing_plugins(&stats);
         if !missing.is_empty() {
             rp_all_restore(rp_all.as_deref());
-            bail!(
-                "strongSwan is unavailable: charon lacks the plugin(s) {} (Debian/Ubuntu: sudo apt install libcharon-extauth-plugins)",
-                missing.join(", ")
-            );
+            bail!("{}", missing_plugins_error(&missing));
         }
     }
     let name = p.tun_name.clone();

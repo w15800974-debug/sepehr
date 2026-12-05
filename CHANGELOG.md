@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.2 — 2026-12-09 (IKEv2 plugin check fix for Ubuntu/Debian)
+
+### Fixed — IKEv2: `charon lacks the plugin(s) md4`
+On Ubuntu, v0.5.1 stopped before connecting: `ikev2 failed: strongSwan is unavailable: charon lacks the plugin(s) md4`, although
+`swanctl --stats` listed `eap-mschapv2`, `openssl`, `gcrypt` and `vici`.
+
+**Cause.** `ike::missing_plugins` required the literal plugin name `md4`. Current Debian/Ubuntu/Fedora/Arch strongSwan builds have no
+separate `md4` plugin: the MD4/DES for `eap-mschapv2` come from `openssl` (legacy provider) or `gcrypt`.
+
+**Fix.** The check now needs `eap-mschapv2` and any one MD4 provider (`md4`, `openssl`, `gcrypt`; `wolfssl`/`botan` are accepted as
+well). A real gap is reported with the matching packages (Debian/Ubuntu `libcharon-extauth-plugins` / `libstrongswan-standard-plugins`,
+Fedora `strongswan`, Arch `strongswan`). Unit tests cover the real Ubuntu `swanctl --stats` output, each provider alone and the
+messages. No other obstacle was found on the IKEv2 path.
+
 ## 0.5.1 — 2026-12-08 (IKEv2 connection registration fix)
 
 ### Fixed — IKEv2: `CHILD_SA config 'sepehr-child' not found`

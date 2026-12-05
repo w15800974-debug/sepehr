@@ -164,3 +164,9 @@ the trust anchors as `/etc/swanctl/x509ca/sepehr-N.pem` (readable under the Ubun
 after the load and by `cleanup`. `clean_swanctl_text` strips `plugin '…': failed to load` lines from the error shown to the user;
 `missing_plugins` checks `swanctl --stats` for `eap-mschapv2`/`md4`. **Hashes:** `windscribe::normalize_account_hash` accepts the
 official `authHash` (= `session_auth_hash`) as pasted (`Bearer …`, `authHash=…`, quotes) before `login_hash`.
+
+## v0.5.2
+
+**Plugin check follows the crypto, not a name.** `ike::missing_plugins` wants `eap-mschapv2` plus one MD4/DES provider out of
+`md4`, `openssl`, `gcrypt`, `wolfssl`, `botan` (current distributions have no `md4` plugin; OpenSSL's legacy provider or libgcrypt does
+the work). `ike::missing_plugins_error` names the package per distribution. The real Ubuntu `--stats` line is a unit test.

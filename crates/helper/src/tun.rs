@@ -1773,8 +1773,49 @@ mod tests {
         let ok = "uptime: 5 seconds\nloaded plugins: charon aes sha2 md4 eap-mschapv2 eap-identity kernel-netlink\n";
         assert!(ike::missing_plugins(ok).is_empty());
         let bad = "loaded plugins: charon aes sha2 kernel-netlink\n";
-        assert_eq!(ike::missing_plugins(bad), vec!["eap-mschapv2", "md4"]);
+        assert_eq!(
+            ike::missing_plugins(bad),
+            vec!["eap-mschapv2", ike::CRYPTO_PROVIDER]
+        );
         assert!(ike::missing_plugins("uptime: 5 seconds\n").is_empty());
+    }
+
+    /// The real `swanctl --stats` of Ubuntu: no `md4` plugin, MD4/DES come from openssl/gcrypt.
+    const UBUNTU_STATS: &str = "uptime: 2 hours, since Dec 08 04:11:02 2026\nworker threads: 16 of 16 idle, 5/0/0/0 working, job queue: 0/0/0/0, scheduled: 3\nloaded plugins: charon-systemd test-vectors ldap pkcs11 tpm aesni aes rc2 sha2 sha1 md5 mgf1 rdrand random nonce x509 revocation constraints pubkey pkcs1 pkcs7 pkcs12 pgp dnskey sshkey pem openssl gcrypt pkcs8 af-alg fips-prf gmp curve25519 agent chapoly xcbc cmac hmac kdf ctr ccm gcm drbg curl attr kernel-netlink resolve socket-default connmark vici updown eap-mschapv2 xauth-generic counters\n";
+
+    #[test]
+    fn ubuntu_without_a_md4_plugin_is_healthy() {
+        assert!(ike::missing_plugins(UBUNTU_STATS).is_empty());
+    }
+
+    #[test]
+    fn any_md4_provider_is_enough() {
+        for p in ["md4", "openssl", "gcrypt"] {
+            let s = format!("loaded plugins: charon aes sha2 {p} eap-mschapv2 vici\n");
+            assert!(ike::missing_plugins(&s).is_empty(), "{p}");
+        }
+        // only the provider, a similar name is not enough
+        let s = "loaded plugins: charon aes sha2 eap-mschapv2 vici\n";
+        assert_eq!(ike::missing_plugins(s), vec![ike::CRYPTO_PROVIDER]);
+        // eap-mschapv2 is still a must, whatever provides the crypto
+        let s = "loaded plugins: charon aes sha2 openssl gcrypt vici eap-identity\n";
+        assert_eq!(ike::missing_plugins(s), vec!["eap-mschapv2"]);
+    }
+
+    #[test]
+    fn plugin_error_names_the_right_packages() {
+        let e = ike::missing_plugins_error(&["eap-mschapv2"]);
+        assert!(
+            e.contains("libcharon-extauth-plugins") && e.contains("dnf") && e.contains("pacman")
+        );
+        assert!(!e.contains("MD4/DES"));
+        let e = ike::missing_plugins_error(&[ike::CRYPTO_PROVIDER]);
+        assert!(
+            e.contains("openssl")
+                && e.contains("gcrypt")
+                && e.contains("libstrongswan-standard-plugins")
+        );
+        assert!(!e.contains("libcharon-extauth-plugins"));
     }
 
     #[test]
