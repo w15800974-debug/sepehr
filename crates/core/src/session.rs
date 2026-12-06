@@ -23,10 +23,10 @@ use crate::routes::{self, RouteIndex};
 use crate::sysproxy;
 #[cfg(target_os = "linux")]
 use crate::tunshim::BypassMsg;
-#[cfg(target_os = "linux")]
-use crate::tunshim::{self, Shim};
 #[cfg(not(target_os = "linux"))]
 use crate::tunshim::Shim;
+#[cfg(target_os = "linux")]
+use crate::tunshim::{self, Shim};
 use crate::uplink::{self, Uplink};
 #[cfg(target_os = "linux")]
 use crate::wgudp::{Relay, Upstream};
