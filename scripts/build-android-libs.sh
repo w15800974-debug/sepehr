@@ -111,9 +111,11 @@ for abi in arm64-v8a armeabi-v7a x86_64; do
     test -s "$p"
     "$STRIP" --strip-unneeded "$p"
   done
-  "$NM" -D "$JNI_DIR/$abi/libhev_socks5_tunnel.so" | grep -q "hev_socks5_tunnel_main_from_str"
-  "$NM" -D "$JNI_DIR/$abi/libhev_socks5_tunnel.so" | grep -q "hev_socks5_tunnel_quit"
-  "$NM" -D "$JNI_DIR/$abi/libsepehr_android.so" | grep -q "Java_org_sepehr_app_NativeCore_init"
+  hev_syms="$("$NM" -D "$JNI_DIR/$abi/libhev_socks5_tunnel.so")"
+  grep -q "hev_socks5_tunnel_main_from_str" <<<"$hev_syms" || { echo "Missing hev_socks5_tunnel_main_from_str in $abi" >&2; echo "$hev_syms" >&2; exit 1; }
+  grep -q "hev_socks5_tunnel_quit" <<<"$hev_syms" || { echo "Missing hev_socks5_tunnel_quit in $abi" >&2; echo "$hev_syms" >&2; exit 1; }
+  sepehr_syms="$("$NM" -D "$JNI_DIR/$abi/libsepehr_android.so")"
+  grep -q "Java_org_sepehr_app_NativeCore_init" <<<"$sepehr_syms" || { echo "Missing Java_org_sepehr_app_NativeCore_init in $abi" >&2; echo "$sepehr_syms" >&2; exit 1; }
   file "$JNI_DIR/$abi/"*.so
 done
 echo "::endgroup::"
