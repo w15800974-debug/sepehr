@@ -693,12 +693,12 @@ pub fn up_ike(p: &UpParams, k: &IkeParams, rp_all: Option<String>, dns: Ipv4Addr
         )?;
         nft_apply(&nft_route(p, sepehr_gid()))?;
         ip_batch(&rest_up, false)?;
+        nm_connectivity_pause(true);
         nft_apply(&nft_main(p))?;
         if p.kill_switch {
             nft_apply(&nft_killswitch(p))?;
         }
-        apply_dns_redirect(p)?;
-        set_dns(&name, system_dns(p, dns))
+        setup_tunnel_dns(p, &name, dns)
     })();
     match result {
         Ok(resolver) => {
@@ -707,12 +707,7 @@ pub fn up_ike(p: &UpParams, k: &IkeParams, rp_all: Option<String>, dns: Ipv4Addr
                 serde_json::json!({"tun": name, "batch": route_batch(p, false), "rp_all": rp_all})
                     .to_string(),
             );
-            Ok(Tun {
-                hev: None,
-                name,
-                resolver,
-                rp_all,
-            })
+            Ok(Tun::new(None, name, resolver, rp_all))
         }
         Err(e) => {
             terminate();

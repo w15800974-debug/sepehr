@@ -367,19 +367,21 @@ async fn run(
         if *crx.borrow() {
             break;
         }
-        say(
-            &tx,
-            if first {
-                Phase::Connecting
-            } else {
-                Phase::Reconnecting
-            },
-            if first {
-                "connecting…"
-            } else {
-                "reconnecting…"
-            },
-        );
+        publish(&tx, |s| {
+            reset_status(
+                s,
+                if first {
+                    Phase::Connecting
+                } else {
+                    Phase::Reconnecting
+                },
+                if first {
+                    "connecting…"
+                } else {
+                    "reconnecting…"
+                },
+            );
+        });
         let started = Instant::now();
         #[cfg(target_os = "android")]
         let attempt = tokio::select! {
@@ -448,20 +450,36 @@ async fn run(
     finish(nw, &tx).await;
 }
 
+fn reset_status(s: &mut Status, phase: Phase, message: &str) {
+    let mode = s.mode;
+    let routing = s.routing;
+    let region_selected = std::mem::take(&mut s.region_selected);
+    let notice = std::mem::take(&mut s.notice);
+    let notice_seq = s.notice_seq;
+    let pid = s.pid;
+    *s = Status {
+        phase,
+        message: message.into(),
+        mode,
+        routing,
+        region_selected,
+        notice,
+        notice_seq,
+        pid,
+        ..Default::default()
+    };
+}
+
 async fn finish(nw: tokio::task::JoinHandle<()>, tx: &watch::Sender<Status>) {
     nw.abort();
     #[cfg(target_os = "linux")]
     sysproxy::recover(false);
     publish(tx, |s| {
-        if s.phase != Phase::Error {
-            *s = Status {
-                phase: Phase::Idle,
-                message: "disconnected".into(),
-                mode: s.mode,
-                routing: s.routing,
-                pid: s.pid,
-                ..Default::default()
-            };
+        if s.phase == Phase::Error {
+            let msg = s.message.clone();
+            reset_status(s, Phase::Error, &msg);
+        } else {
+            reset_status(s, Phase::Idle, "disconnected");
         }
     });
 }

@@ -37,7 +37,11 @@ const NFT_UDP: &str = "sepehr_udp";
 const NFT_RT: &str = "sepehr_rt";
 /// v0.5.7: `redirect` of the virtual resolver to the session's DNS-only resolver (kernel tunnels).
 const NFT_DNS: &str = "sepehr_dns";
-const NM_DROPIN: &str = "/run/NetworkManager/conf.d/90-sepehr-dns.conf";
+const NM_DIR: &str = "/run/NetworkManager/conf.d";
+const NM_DROPIN_NAME: &str = "90-sepehr-dns.conf";
+const NM_CONNECTIVITY_DROPIN_NAME: &str = "91-sepehr-connectivity.conf";
+const NM_CONNECTIVITY_BODY: &str = "[connectivity]\nenabled=false\n";
+const TUN_IFACES: [&str; 3] = sepehr_core::TUN_IFACES;
 const RP_ALL: &str = "/proc/sys/net/ipv4/conf/all/rp_filter";
 
 mod ike;
@@ -46,8 +50,9 @@ pub struct Tun {
     /// `None` for the Kernel WireGuard backend (no relay process at all).
     hev: Option<Child>,
     name: String,
-    resolver: Resolver,
+    resolver: Option<Resolver>,
     rp_all: Option<String>,
+    torn_down: bool,
 }
 
 enum Resolver {
@@ -386,12 +391,24 @@ pub fn nft_dns_redirect(port: u16) -> String {
     )
 }
 
+/// Pure plan for the DNS step of any TUN bring-up: optional local redirect port + system resolver.
+fn tunnel_dns_plan(p: &UpParams, tunnel_dns: Ipv4Addr) -> (Option<u16>, Ipv4Addr) {
+    (p.dns_local, system_dns(p, tunnel_dns))
+}
+
 /// Install the redirect when the parameters ask for the DNS-only resolver.
 fn apply_dns_redirect(p: &UpParams) -> Result<()> {
     match p.dns_local {
         Some(port) => nft_apply(&nft_dns_redirect(port)),
         None => Ok(()),
     }
+}
+
+/// Shared DNS bring-up across all three TUN backends (`up`, `up_wg`, `ike::up_ike`).
+fn setup_tunnel_dns(p: &UpParams, name: &str, dns: Ipv4Addr) -> Result<Resolver> {
+    let (_redirect, sys_dns) = tunnel_dns_plan(p, dns);
+    apply_dns_redirect(p)?;
+    set_dns(name, sys_dns)
 }
 
 /// DNS-aware bypass: add the addresses of an Iranian domain to the dynamic set.
@@ -611,22 +628,16 @@ fn set_dns(name: &str, dns: Ipv4Addr) -> Result<Resolver> {
     })
 }
 
-/// NetworkManager would rewrite /etc/resolv.conf (`rc-manager=file|symlink`)
-/// whenever a lease or link changes. A runtime drop-in tells it to keep its
-/// hands off while the tunnel is up; [`ResolvGuard`] is the second line of defence.
-fn nm_hands_off(on: bool) {
-    let active = Command::new("systemctl")
+fn nm_active() -> bool {
+    Command::new("systemctl")
         .args(["is-active", "--quiet", "NetworkManager"])
         .status()
         .map(|s| s.success())
-        .unwrap_or(false);
-    if on {
-        if !active {
-            return;
-        }
-        let _ = fs::create_dir_all("/run/NetworkManager/conf.d");
-        let _ = fs::write(NM_DROPIN, "[main]\nrc-manager=unmanaged\n");
-    } else if fs::remove_file(NM_DROPIN).is_err() {
+        .unwrap_or(false)
+}
+
+fn nm_reload_conf() {
+    if !have("nmcli") {
         return;
     }
     let _ = Command::new("nmcli")
@@ -634,6 +645,84 @@ fn nm_hands_off(on: bool) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+fn nm_connectivity_check_async() {
+    if !have("nmcli") {
+        return;
+    }
+    if let Ok(mut child) = Command::new("nmcli")
+        .args(["networking", "connectivity", "check"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        // Reap in a detached thread so teardown stays non-blocking and leaves no zombies.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+fn write_nm_dropin(dir: &Path, filename: &str, body: &str, nm_running: bool) -> bool {
+    if !nm_running {
+        return false;
+    }
+    let _ = fs::create_dir_all(dir);
+    fs::write(dir.join(filename), body).is_ok()
+}
+
+fn remove_nm_dropin(dir: &Path, filename: &str) -> bool {
+    fs::remove_file(dir.join(filename)).is_ok()
+}
+
+fn nm_hands_off_at(dir: &Path, nm_running: bool, on: bool) -> bool {
+    if on {
+        write_nm_dropin(
+            dir,
+            NM_DROPIN_NAME,
+            "[main]\nrc-manager=unmanaged\n",
+            nm_running,
+        )
+    } else {
+        remove_nm_dropin(dir, NM_DROPIN_NAME)
+    }
+}
+
+fn nm_connectivity_pause_at(dir: &Path, nm_running: bool, on: bool) -> bool {
+    if on {
+        write_nm_dropin(
+            dir,
+            NM_CONNECTIVITY_DROPIN_NAME,
+            NM_CONNECTIVITY_BODY,
+            nm_running,
+        )
+    } else {
+        remove_nm_dropin(dir, NM_CONNECTIVITY_DROPIN_NAME)
+    }
+}
+
+/// NetworkManager would rewrite /etc/resolv.conf (`rc-manager=file|symlink`)
+/// whenever a lease or link changes. A runtime drop-in tells it to keep its
+/// hands off while the tunnel is up; [`ResolvGuard`] is the second line of defence.
+fn nm_hands_off(on: bool) {
+    if nm_hands_off_at(Path::new(NM_DIR), on && nm_active(), on) {
+        nm_reload_conf();
+    }
+}
+
+/// Pause NetworkManager's periodic connectivity check while any TUN is active
+/// (independent of `systemd-resolved`), preventing Kill-Switch-blocked probes on
+/// the physical interface from turning the GNOME/Ubuntu Wi-Fi icon to `?`.
+fn nm_connectivity_pause(on: bool) {
+    if !nm_connectivity_pause_at(Path::new(NM_DIR), on && nm_active(), on) {
+        return;
+    }
+    nm_reload_conf();
+    if !on {
+        nm_connectivity_check_async();
+    }
 }
 
 fn restore_dns(r: &mut Resolver, name: &str) {
@@ -664,6 +753,16 @@ fn restore_resolv_conf(backup: &Path, link: Option<&Path>) {
     }
     let _ = fs::remove_file(backup);
     let _ = fs::remove_file(Path::new(RUN_DIR).join("resolv.conf.link"));
+}
+
+fn restore_resolv_backup_if_present() {
+    let bak = Path::new(RUN_DIR).join("resolv.conf.bak");
+    if bak.exists() {
+        let link = fs::read_to_string(Path::new(RUN_DIR).join("resolv.conf.link"))
+            .ok()
+            .map(PathBuf::from);
+        restore_resolv_conf(&bak, link.as_deref());
+    }
 }
 
 fn nft_apply(rules: &str) -> Result<()> {
@@ -795,12 +894,12 @@ pub fn up(p: &UpParams) -> Result<Tun> {
         )?;
         nft_apply(&nft_route(p, sepehr_gid()))?;
         ip_batch(&route_batch(p, true), false)?;
+        nm_connectivity_pause(true);
         nft_apply(&nft_main(p))?;
         if p.kill_switch {
             nft_apply(&nft_killswitch(p))?;
         }
-        apply_dns_redirect(p)?;
-        set_dns(&name, system_dns(p, dns))
+        setup_tunnel_dns(p, &name, dns)
     })();
     match result {
         Ok(resolver) => {
@@ -809,12 +908,7 @@ pub fn up(p: &UpParams) -> Result<Tun> {
                 serde_json::json!({"tun": name, "batch": route_batch(p, false), "rp_all": rp_all})
                     .to_string(),
             );
-            Ok(Tun {
-                hev: Some(hev),
-                name,
-                resolver,
-                rp_all,
-            })
+            Ok(Tun::new(Some(hev), name, resolver, rp_all))
         }
         Err(e) => {
             let _ = hev.kill();
@@ -1037,11 +1131,12 @@ fn up_wg(p: &UpParams, w: &WgParams, rp_all: Option<String>, dns: Ipv4Addr) -> R
         )?;
         nft_apply(&nft_route(p, sepehr_gid()))?;
         ip_batch(&route_batch(p, true), false)?;
+        nm_connectivity_pause(true);
         nft_apply(&nft_main(p))?;
         if p.kill_switch {
             nft_apply(&nft_killswitch(p))?;
         }
-        set_dns(&name, dns)
+        setup_tunnel_dns(p, &name, dns)
     })();
     match result {
         Ok(resolver) => {
@@ -1050,12 +1145,7 @@ fn up_wg(p: &UpParams, w: &WgParams, rp_all: Option<String>, dns: Ipv4Addr) -> R
                 serde_json::json!({"tun": name, "batch": route_batch(p, false), "rp_all": rp_all})
                     .to_string(),
             );
-            Ok(Tun {
-                hev: None,
-                name,
-                resolver,
-                rp_all,
-            })
+            Ok(Tun::new(None, name, resolver, rp_all))
         }
         Err(e) => {
             wg_remove_leftovers();
@@ -1092,6 +1182,9 @@ fn teardown_system(name: &str, batch: Option<&str>, rp_all: Option<&str>) {
         .args(["link", "del", name])
         .stderr(Stdio::null())
         .status();
+    restore_resolv_backup_if_present();
+    nm_hands_off(false);
+    nm_connectivity_pause(false);
 }
 
 /// Is this the XFRM interface of the IKEv2 backend (`sepehrike*`)?
@@ -1152,6 +1245,16 @@ pub fn wg_set_endpoint(name: &str, peer_pub: &str, endpoint: &str) -> Result<()>
 }
 
 impl Tun {
+    fn new(hev: Option<Child>, name: String, resolver: Resolver, rp_all: Option<String>) -> Self {
+        Self {
+            hev,
+            name,
+            resolver: Some(resolver),
+            rp_all,
+            torn_down: false,
+        }
+    }
+
     pub fn is_wg(&self) -> bool {
         self.hev.is_none()
     }
@@ -1168,55 +1271,93 @@ impl Tun {
         }
     }
 
-    /// Idempotent full teardown.
-    pub fn down(mut self, p: &UpParams) {
-        restore_dns(&mut self.resolver, &self.name);
+    fn cleanup_with(&mut self, batch: Option<&str>) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
+        if let Some(mut r) = self.resolver.take() {
+            restore_dns(&mut r, &self.name);
+        }
         if let Some(h) = self.hev.as_mut() {
             let _ = h.kill();
             let _ = h.wait();
         }
-        teardown_system(
-            &self.name,
-            Some(&route_batch(p, false)),
-            self.rp_all.as_deref(),
-        );
+        teardown_system(&self.name, batch, self.rp_all.as_deref());
         let _ = fs::remove_file(Path::new(RUN_DIR).join("state.json"));
+    }
+
+    /// Idempotent full teardown.
+    pub fn down(mut self, p: &UpParams) {
+        self.cleanup_with(Some(&route_batch(p, false)));
+    }
+}
+
+impl Drop for Tun {
+    fn drop(&mut self) {
+        if self.torn_down {
+            return;
+        }
+        let batch = fs::read_to_string(Path::new(RUN_DIR).join("state.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v["batch"].as_str().map(|s| s.to_string()));
+        self.cleanup_with(batch.as_deref());
     }
 }
 
 /// Undo whatever a crashed helper left behind.
 pub fn cleanup_stale() {
     let state = Path::new(RUN_DIR).join("state.json");
-    let (name, batch, rp_all) = fs::read_to_string(&state)
+    let (state_name, batch, rp_all) = fs::read_to_string(&state)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .map(|v| {
             (
-                v["tun"].as_str().unwrap_or("sepehr0").to_string(),
+                v["tun"]
+                    .as_str()
+                    .filter(|s| valid_ifname(s))
+                    .map(|s| s.to_string()),
                 v["batch"].as_str().map(|s| s.to_string()),
                 v["rp_all"].as_str().map(|s| s.to_string()),
             )
         })
-        .unwrap_or_else(|| ("sepehr0".into(), None, None));
-    if !valid_ifname(&name) {
-        return;
+        .unwrap_or((None, None, None));
+
+    let mut ifaces: Vec<String> = Vec::new();
+    if let Some(n) = state_name {
+        ifaces.push(n);
     }
-    let had = state.exists() || Path::new(&format!("/sys/class/net/{name}")).exists();
-    if had {
-        let _ = Command::new("resolvectl")
-            .args(["revert", &name])
-            .stderr(Stdio::null())
-            .status();
-        let bak = Path::new(RUN_DIR).join("resolv.conf.bak");
-        if bak.exists() {
-            let link = fs::read_to_string(Path::new(RUN_DIR).join("resolv.conf.link"))
-                .ok()
-                .map(PathBuf::from);
-            restore_resolv_conf(&bak, link.as_deref());
+    for n in TUN_IFACES {
+        if !ifaces.iter().any(|x| x == n) {
+            ifaces.push(n.to_string());
         }
-        nm_hands_off(false);
-        teardown_system(&name, batch.as_deref(), rp_all.as_deref());
+    }
+    let existing: Vec<&str> = ifaces
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|n| Path::new(&format!("/sys/class/net/{n}")).exists())
+        .collect();
+
+    if state.exists() || !existing.is_empty() {
+        for n in &ifaces {
+            let _ = Command::new("resolvectl")
+                .args(["revert", n])
+                .stderr(Stdio::null())
+                .status();
+        }
+        for n in existing {
+            teardown_system(n, None, None);
+        }
+        teardown_system(ifaces[0].as_str(), batch.as_deref(), rp_all.as_deref());
         let _ = fs::remove_file(&state);
+    } else {
+        restore_resolv_backup_if_present();
+        nm_hands_off(false);
+        nm_connectivity_pause(false);
+        for (family, table) in TEARDOWN_TABLES {
+            nft_drop(family, table);
+        }
     }
     wg_remove_leftovers();
     nft_drop("ip", NFT_RT);
@@ -2138,5 +2279,70 @@ mod tests {
         assert!(!rp_needs_relax("0", false));
         assert!(!rp_needs_relax("2", false));
         assert!(!rp_needs_relax("2", true));
+    }
+
+    #[test]
+    fn nm_connectivity_dropin_created_cleaned_and_isolated_from_dns_dropin() {
+        let dir =
+            std::env::temp_dir().join(format!("sepehr-nm-dropin-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // When NM is not active, no drop-in is written
+        assert!(!nm_connectivity_pause_at(&dir, false, true));
+        assert!(!dir.join(NM_CONNECTIVITY_DROPIN_NAME).exists());
+
+        // When NM is active, 91-sepehr-connectivity.conf is created with exact contents
+        assert!(nm_connectivity_pause_at(&dir, true, true));
+        let conn_path = dir.join(NM_CONNECTIVITY_DROPIN_NAME);
+        let dns_path = dir.join(NM_DROPIN_NAME);
+        assert_eq!(
+            fs::read_to_string(&conn_path).unwrap(),
+            "[connectivity]\nenabled=false\n"
+        );
+        // Independent from 90-sepehr-dns.conf
+        assert!(!dns_path.exists());
+
+        // Enabling and disabling 90-sepehr-dns.conf must never remove or alter 91-sepehr-connectivity.conf
+        assert!(nm_hands_off_at(&dir, true, true));
+        assert!(dns_path.exists());
+        assert_eq!(
+            fs::read_to_string(&conn_path).unwrap(),
+            "[connectivity]\nenabled=false\n"
+        );
+        assert!(nm_hands_off_at(&dir, true, false));
+        assert!(!dns_path.exists());
+        assert!(conn_path.exists());
+
+        // Disabling connectivity pause removes 91-sepehr-connectivity.conf cleanly and is idempotent
+        assert!(nm_connectivity_pause_at(&dir, false, false));
+        assert!(!conn_path.exists());
+        assert!(!nm_connectivity_pause_at(&dir, false, false));
+
+        // Enabling connectivity pause must never touch 90-sepehr-dns.conf
+        assert!(nm_hands_off_at(&dir, true, true));
+        assert!(nm_connectivity_pause_at(&dir, true, true));
+        assert!(nm_connectivity_pause_at(&dir, false, false));
+        assert!(dns_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn up_wg_dns_plan_routes_through_localdns_when_enabled() {
+        let dns: Ipv4Addr = "10.255.255.1".parse().unwrap();
+        let mut p = ws_params("10.255.255.1", &["192.168.0.0/16"]);
+        p.tun_name = "sepehrwg0".into();
+
+        // When dns_local is set (plain Windscribe Kernel WG), up_wg must redirect DNS through localdns
+        p.dns_local = Some(18185);
+        let (redirect, sys_dns) = tunnel_dns_plan(&p, dns);
+        assert_eq!(redirect, Some(18185));
+        assert_eq!(sys_dns, sepehr_core::tunshim::VIRTUAL_DNS);
+        let nft = nft_dns_redirect(redirect.unwrap());
+        assert!(nft.contains("ip daddr 198.18.0.2 udp dport 53 redirect to :18185"));
+
+        // When dns_local is None (e.g. via Aether bridge), keep tunnel DNS directly
+        p.dns_local = None;
+        assert_eq!(tunnel_dns_plan(&p, dns), (None, dns));
     }
 }

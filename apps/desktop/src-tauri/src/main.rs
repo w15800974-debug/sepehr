@@ -35,6 +35,8 @@ const TRAY_ERROR: &[u8] = include_bytes!("../icons/tray-error.png");
 #[derive(Default)]
 struct App {
     session: Mutex<Option<(Session, control::Guard)>>,
+    /// Serializes connect/disconnect/toggle/mode-switch lifecycle transitions.
+    op_lock: tokio::sync::Mutex<()>,
     /// Settings live in memory; the tray loop never re-reads settings.json.
     settings: Mutex<Option<Settings>>,
     /// A Windscribe login that waits for the user's CAPTCHA answer. Lives in memory only (the
@@ -171,11 +173,10 @@ fn save_settings(app: State<'_, App>, settings: Settings) -> Result<Settings, St
     Ok(s)
 }
 
-#[tauri::command]
-async fn connect(app: State<'_, App>, settings: Settings) -> Result<(), String> {
+async fn connect_inner(app: &App, settings: Settings) -> Result<(), String> {
     let s = settings.sanitize();
     s.save().map_err(|e| e.to_string())?;
-    store(&app, &s);
+    store(app, &s);
     let old = app.session.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some((old, guard)) = old {
         drop(guard);
@@ -188,19 +189,24 @@ async fn connect(app: State<'_, App>, settings: Settings) -> Result<(), String> 
         );
     }
     let session = Session::start(s);
-    let guard = control::serve(
+    let guard = match control::serve(
         session.subscribe(),
         session.cancel_handle(),
         session.commands(),
     )
     .await
-    .map_err(|e| e.to_string())?;
+    {
+        Ok(g) => g,
+        Err(e) => {
+            session.stop().await;
+            return Err(e.to_string());
+        }
+    };
     *app.session.lock().unwrap_or_else(|e| e.into_inner()) = Some((session, guard));
     Ok(())
 }
 
-#[tauri::command]
-async fn disconnect(app: State<'_, App>) -> Result<(), String> {
+async fn disconnect_inner(app: &App) -> Result<(), String> {
     let old = app.session.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some((s, guard)) = old {
         s.stop().await;
@@ -216,13 +222,21 @@ async fn disconnect(app: State<'_, App>) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn connect(app: State<'_, App>, settings: Settings) -> Result<(), String> {
+    let _op = app.op_lock.lock().await;
+    connect_inner(&app, settings).await
+}
+
+#[tauri::command]
+async fn disconnect(app: State<'_, App>) -> Result<(), String> {
+    let _op = app.op_lock.lock().await;
+    disconnect_inner(&app).await
+}
+
 /// Live switch on a running session (own or CLI-owned): Aether-only <-> Aether + Psiphon
 /// and Aether-only <-> Aether + Windscribe never drop Aether; any other change reconnects.
-async fn live_mode(app: &App, mode: Mode) -> Result<(), String> {
-    let mut s = cached(app);
-    s.mode = mode;
-    let _ = s.save();
-    store(app, &s);
+async fn live_mode_inner(app: &App, mode: Mode) -> Result<(), String> {
     let own = app
         .session
         .lock()
@@ -230,20 +244,24 @@ async fn live_mode(app: &App, mode: Mode) -> Result<(), String> {
         .as_ref()
         .map(|(sess, _)| sess.commands());
     if let Some(tx) = own {
-        return tx.send(Command::SetMode(mode)).map_err(|e| e.to_string());
-    }
-    if control::is_running().await {
+        tx.send(Command::SetMode(mode)).map_err(|e| e.to_string())?;
+    } else if control::is_running().await {
         control::request(json!({"cmd": "mode", "mode": mode.id()}))
             .await
             .map_err(|e| e.to_string())?;
     }
+    let mut s = cached(app);
+    s.mode = mode;
+    s.save().map_err(|e| e.to_string())?;
+    store(app, &s);
     Ok(())
 }
 
 #[tauri::command]
 async fn set_mode_live(app: State<'_, App>, handle: AppHandle, mode: String) -> Result<(), String> {
     let m = Mode::parse(&mode).ok_or_else(|| format!("unknown mode '{mode}'"))?;
-    live_mode(&app, m).await?;
+    let _op = app.op_lock.lock().await;
+    live_mode_inner(&app, m).await?;
     let _ = handle.emit("settings-changed", ());
     Ok(())
 }
@@ -722,11 +740,13 @@ fn clean_deleted_exe_path(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// After an update: resolve the new binary (`$APPIMAGE` on AppImage, otherwise `/proc/self/exe`
-/// stripped of `" (deleted)"`), wait up to 10 s for the current PID to finish exiting (so
-/// `shutdown` and the single-instance lock release cleanly), then `exec` the new version.
+/// stripped of `" (deleted)"`), tear down the active session asynchronously so the GTK loop stays
+/// responsive, wait up to 10 s for the current PID to finish exiting (so single-instance releases
+/// cleanly), then `exec` the new version.
 #[tauri::command]
-fn restart_app(handle: AppHandle) -> Result<(), String> {
+async fn restart_app(handle: AppHandle) -> Result<(), String> {
     let bin = resolve_restart_binary(&handle)?;
+    shutdown_async(&handle).await;
     let pid = std::process::id().to_string();
     let mut cmd = std::process::Command::new("sh");
     cmd.arg("-c")
@@ -752,7 +772,6 @@ fn restart_app(handle: AppHandle) -> Result<(), String> {
         cmd.process_group(0);
     }
     cmd.spawn().map_err(|e| e.to_string())?;
-    shutdown(&handle);
     handle.exit(0);
     Ok(())
 }
@@ -845,22 +864,27 @@ async fn logs(app: State<'_, App>) -> Result<Vec<String>, String> {
     Ok(sepehr_core::log::tail(300))
 }
 
-fn shutdown(app: &AppHandle) {
+async fn shutdown_async(app: &AppHandle) {
     let state = app.state::<App>();
+    let _op = state.op_lock.lock().await;
     let old = state
         .session
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
     if let Some((s, guard)) = old {
-        tauri::async_runtime::block_on(s.stop());
+        s.stop().await;
         drop(guard);
     }
     // only clean up when NO session (GUI or CLI) is alive: a CLI session on the
     // control socket owns the system proxy now
-    if !control::is_running_blocking() {
-        sysproxy::recover(false);
+    if !control::is_running().await {
+        let _ = tokio::task::spawn_blocking(|| sysproxy::recover(false)).await;
     }
+}
+
+fn shutdown(app: &AppHandle) {
+    tauri::async_runtime::block_on(shutdown_async(app));
 }
 
 /// (Re)create the WebView window. Used at start-up, from the tray and from a
@@ -892,12 +916,13 @@ fn show_main(app: &AppHandle) {
 /// Connect when idle, disconnect otherwise (tray action).
 async fn toggle(handle: &AppHandle) {
     let state = handle.state::<App>();
+    let _op = state.op_lock.lock().await;
     let st = current_status(&state).await;
     if matches!(st.phase, Phase::Idle | Phase::Error) && !st.attached {
         let s = cached(&state);
-        let _ = connect(state, s).await;
+        let _ = connect_inner(&state, s).await;
     } else {
-        let _ = disconnect(state).await;
+        let _ = disconnect_inner(&state).await;
     }
 }
 
@@ -905,8 +930,10 @@ async fn toggle(handle: &AppHandle) {
 /// Aether stays connected, only Psiphon is added or removed.
 async fn set_mode(handle: &AppHandle, mode: Mode) {
     let state = handle.state::<App>();
-    let _ = live_mode(&state, mode).await;
-    let _ = handle.emit("settings-changed", ());
+    let _op = state.op_lock.lock().await;
+    if live_mode_inner(&state, mode).await.is_ok() {
+        let _ = handle.emit("settings-changed", ());
+    }
 }
 
 /// Keeps the tray icon, tooltip and menu in step with the session. Settings come

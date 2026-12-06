@@ -32,15 +32,14 @@ pub fn notify_network_changed() {
 #[cfg(not(target_os = "android"))]
 pub fn fingerprint() -> String {
     let route = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
-    let mut parts = vec![];
-    for line in route.lines().skip(1) {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() > 2 && f[1] == "00000000" && f[0] != crate::TUN_NAME {
-            let state = std::fs::read_to_string(format!("/sys/class/net/{}/operstate", f[0]))
+    let mut parts: Vec<String> = crate::default_gateway_entries(&route)
+        .into_iter()
+        .map(|(iface, gw)| {
+            let state = std::fs::read_to_string(format!("/sys/class/net/{iface}/operstate"))
                 .unwrap_or_default();
-            parts.push(format!("{}@{}:{}", f[0], f[2], state.trim()));
-        }
-    }
+            format!("{iface}@{gw}:{}", state.trim())
+        })
+        .collect();
     parts.sort();
     parts.join("|")
 }
@@ -289,5 +288,20 @@ mod tests {
             Some(Poke::Resume)
         );
         assert_eq!(classify_prepare_for_sleep(&mut st, "BOOLEAN false;"), None);
+    }
+
+    #[test]
+    fn default_gateway_entries_skip_all_sepehr_tun_interfaces() {
+        let route = "\
+Iface\tDestination\tGateway\tFlags\n\
+sepehr0\t00000000\t00000000\t0003\n\
+sepehrwg0\t00000000\t00000000\t0003\n\
+sepehrike0\t00000000\t00000000\t0003\n\
+wlp3s0\t00000000\tE9BD510A\t0003\n\
+wlp3s0\t00BD510A\t00000000\t0001\n";
+        assert_eq!(
+            crate::default_gateway_entries(route),
+            vec![("wlp3s0", "E9BD510A")]
+        );
     }
 }

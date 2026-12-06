@@ -83,5 +83,25 @@ pub const SHIM_PORT: u16 = 18181;
 pub const LOCAL_DNS_PORT: u16 = 18185;
 /// Name of the TUN interface.
 pub const TUN_NAME: &str = "sepehr0";
+/// All Linux TUN interface names owned by Sepehr (`sepehr0`, Kernel WireGuard, StrongSwan IKEv2).
+pub const TUN_IFACES: [&str; 3] = [TUN_NAME, "sepehrwg0", "sepehrike0"];
 /// MTU of the TUN interface.
 pub const TUN_MTU: u32 = 1280;
+
+/// Returns true for any Linux TUN interface created by `sepehr-helper`.
+pub fn is_tunnel_iface(name: &str) -> bool {
+    TUN_IFACES.contains(&name)
+}
+
+/// Extract `(iface, gateway_hex)` pairs for non-Sepehr default routes in `/proc/net/route`.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) fn default_gateway_entries(route_table: &str) -> Vec<(&str, &str)> {
+    route_table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            (f.len() > 2 && f[1] == "00000000" && !is_tunnel_iface(f[0])).then_some((f[0], f[2]))
+        })
+        .collect()
+}

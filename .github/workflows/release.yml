@@ -3,6 +3,12 @@ on:
   push:
     tags: ["v*.*.*"]
   workflow_dispatch:
+    inputs:
+      include_android:
+        description: "Also build signed Android APKs alongside Linux"
+        type: boolean
+        required: false
+        default: false
 permissions:
   contents: write
 env:
@@ -59,6 +65,7 @@ jobs:
           path: dist/*
 
   android:
+    if: github.event_name == 'workflow_dispatch' && inputs.include_android
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -77,7 +84,7 @@ jobs:
 
   release:
     needs: [linux-x86_64, android]
-    if: startsWith(github.ref, 'refs/tags/')
+    if: always() && startsWith(github.ref, 'refs/tags/') && needs.linux-x86_64.result == 'success' && (needs.android.result == 'success' || needs.android.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -91,23 +98,41 @@ jobs:
           name: sepehr-linux-x86_64
           path: release-out
       - uses: actions/download-artifact@v4
+        if: needs.android.result == 'success'
         with:
           name: sepehr-android-apks
           path: release-out
-      - name: Compute unified SHA256SUMS.txt
+      - name: Compute SHA256SUMS.txt
+        shell: bash
         run: |
+          set -euo pipefail
           cd release-out
           rm -f SHA256SUMS.txt SHA256SUMS-android.txt
-          sha256sum *.AppImage *.deb *.rpm *.tar.gz *.apk > SHA256SUMS.txt
+          shopt -s nullglob
+          files=(*.AppImage *.deb *.rpm *.tar.gz)
+          if [ "${{ needs.android.result }}" = "success" ]; then
+            files+=(*.apk)
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Prepare release asset list
+        id: assets
+        shell: bash
+        run: |
+          {
+            echo "files<<EOF"
+            echo "release-out/*.AppImage"
+            echo "release-out/*.deb"
+            echo "release-out/*.rpm"
+            echo "release-out/*.tar.gz"
+            if [ "${{ needs.android.result }}" = "success" ]; then
+              echo "release-out/*.apk"
+            fi
+            echo "release-out/SHA256SUMS.txt"
+            echo "release-out/THIRD_PARTY_NOTICES.md"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
         with:
-          files: |
-            release-out/*.AppImage
-            release-out/*.deb
-            release-out/*.rpm
-            release-out/*.tar.gz
-            release-out/*.apk
-            release-out/SHA256SUMS.txt
-            release-out/THIRD_PARTY_NOTICES.md
+          files: ${{ steps.assets.outputs.files }}
           body_path: RELEASE_NOTES.md

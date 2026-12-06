@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.10.2 — Linux NetworkManager Wi-Fi Fix, Kernel WireGuard LocalDNS, Lifecycle & UI Polish
+
+### Fixed — Linux TUN Connectivity & Smart DNS (`crates/helper/src/tun.rs`, `crates/helper/src/tun/ike.rs`)
+* **Eliminated Ubuntu/GNOME Wi-Fi `?` icon in TUN mode**: Added an independent runtime NetworkManager drop-in (`/run/NetworkManager/conf.d/91-sepehr-connectivity.conf` with `[connectivity]\nenabled=false\n`) via `nm_connectivity_pause(on: bool)` completely separate from `nm_hands_off` / `systemd-resolved`, applied across all three TUN backends (`up`, `up_wg`, `ike::up_ike`), removed on disconnect (`Tun::down` / `Drop` / `teardown_system`) and `cleanup_stale()` with `nmcli general reload conf` plus non-blocking `nmcli networking connectivity check` refresh, and covered by unit tests verifying isolation from `90-sepehr-dns.conf`.
+* **Fixed `up_wg()` bypassing smart local DNS in Kernel WireGuard TUN (`crates/helper/src/tun.rs`)**: Unified all three TUN bring-ups around `setup_tunnel_dns` (`apply_dns_redirect(p)?; set_dns(&name, system_dns(p, dns))`) so plain Windscribe Kernel WireGuard (`sepehrwg0`) properly routes DNS through `localdns` (`198.18.0.2`), instead of bypassing Iran-domain split DNS and ad blocking.
+* **Hardened stale cleanup & failed-setup teardown (`crates/helper/src/tun.rs`)**: Added a `Drop` guard on `Tun`, ensured `teardown_system()` always cleans any partial `/etc/resolv.conf` backup and NetworkManager drop-ins, and updated `cleanup_stale()` to clean `sepehr0`, `sepehrwg0`, `sepehrike0`, and leftover nftables/drop-ins even if no `state.json` was written.
+
+### Fixed — Linux Core, Diagnostics & Desktop Lifecycle (`crates/core/`, `apps/desktop/src-tauri/src/main.rs`)
+* **Tunnel interface exclusion in network monitoring (`crates/core/src/lib.rs`, `netwatch.rs`, `memory.rs`)**: Excluded all Sepehr TUN interfaces (`sepehr0`, `sepehrwg0`, `sepehrike0`) from default-gateway fingerprinting so Kernel WireGuard / IKEv2 bring-ups no longer register as physical network changes.
+* **Multi-TUN DNS & resolver checks in diagnostics (`crates/core/src/diagnose.rs`)**: Updated Linux TUN diagnostics to inspect whichever interface of `sepehr0`, `sepehrwg0`, or `sepehrike0` is active rather than only `sepehr0`.
+* **Session status resets & desktop lifecycle locking (`crates/core/src/session.rs`, `apps/desktop/src-tauri/src/main.rs`)**: Cleared stale connection telemetry across reconnect attempts and `finish()` error states, serialized desktop connect/disconnect/toggle/live-mode transitions via `op_lock`, ensured `connect` cleans up a newly spawned `Session` if `control::serve` fails, persisted live mode switches only after success, and converted `restart_app` to an async command with `shutdown_async`.
+
+### Polished — Linux Desktop UI (`apps/desktop/ui/`)
+* **Light theme contrast & control visibility**: Improved `--text-3`, `--warn`, active mode pills, and unchecked `.switch` track/knob contrast under `[data-theme="light"]`, and replaced the yellow warning fill on unlimited Windscribe quota bars (`.bar.unl`) with calm green/teal styling.
+* **Dropdown, Bidi & layout fixes**: Aligned `#dns-dd-menu` options consistently in both RTL and LTR and added viewport-aware menu placement while preserving Escape/outside-click dismissal; removed forced `dir="ltr"` on `#topo-summary`; prevented orphan separators in `.priority-strip`; avoided mid-word splits in `#log`; disabled Smart Memory reset buttons while connected; omitted trailing colons when `install_hint` is empty; avoided `404` on `AUTO` flags; showed the sign-in hint cleanly when switching logged-out to Windscribe; and hardened `copyText()` fallback for WebKitGTK.
+
+### Changed — Release Workflow (`.github/workflows/release.yml`)
+* Scoped `v*.*.*` tag releases to build and publish Linux x86_64 artifacts only (`.AppImage`, `.deb`, `.rpm`, `.tar.gz`, and Linux-only `SHA256SUMS.txt`), while preserving `.github/workflows/android.yml` and keeping optional Android APK packaging behind manual `workflow_dispatch` (`include_android: false` by default).
+
 ## 0.10.1 — Android Real-Device Linker, Notification Permission & VPN Lifecycle Fixes
 
 ### Fixed — Android Native Runtime & Child Process Linking

@@ -174,19 +174,42 @@ fn virtual_resolver_answers() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn system_dns_points_at_tunnel() -> bool {
-    let v = crate::tunshim::VIRTUAL_DNS.to_string();
-    if std::fs::read_to_string("/etc/resolv.conf")
-        .map(|c| c.lines().any(|l| l.trim() == format!("nameserver {v}")))
-        .unwrap_or(false)
+fn active_tun_iface() -> Option<&'static str> {
+    crate::TUN_IFACES
+        .iter()
+        .copied()
+        .find(|iface| std::path::Path::new(&format!("/sys/class/net/{iface}")).exists())
+}
+
+#[cfg(target_os = "linux")]
+fn dns_points_at_tunnel(resolv_conf: &str, resolvectl_out: &str) -> bool {
+    let virt = crate::tunshim::VIRTUAL_DNS.to_string();
+    if resolv_conf
+        .lines()
+        .any(|l| l.trim() == format!("nameserver {virt}"))
     {
         return true;
     }
-    std::process::Command::new("resolvectl")
-        .args(["dns", crate::TUN_NAME])
+    resolvectl_out.contains(&virt) || resolvectl_out.contains("10.255.255.")
+}
+
+#[cfg(target_os = "linux")]
+fn system_dns_points_at_tunnel(iface: &str) -> (bool, bool) {
+    let resolv_conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let resolvectl = std::process::Command::new("resolvectl")
+        .args(["dns", iface])
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&v))
-        .unwrap_or(false)
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let virt = crate::tunshim::VIRTUAL_DNS.to_string();
+    let uses_virtual = resolv_conf
+        .lines()
+        .any(|l| l.trim() == format!("nameserver {virt}"))
+        || resolvectl.contains(&virt);
+    (
+        dns_points_at_tunnel(&resolv_conf, &resolvectl),
+        uses_virtual,
+    )
 }
 
 /// Run every check. `bridge` is the local proxy address when a session is up.
@@ -334,27 +357,29 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
     // DNS leak test + helper / capability state
     #[cfg(target_os = "linux")]
     {
-        if std::path::Path::new(&format!("/sys/class/net/{}", crate::TUN_NAME)).exists() {
-            let answers = tokio::task::spawn_blocking(virtual_resolver_answers)
-                .await
-                .unwrap_or(false);
-            r.add(
-                "virtual resolver (198.18.0.2)",
-                answers,
-                if answers {
-                    "answers inside the tunnel"
-                } else {
-                    "no answer — DNS would be dead system-wide; reconnect"
-                },
-            );
-            let points = system_dns_points_at_tunnel();
+        if let Some(tun_if) = active_tun_iface() {
+            let (points, uses_virtual) = system_dns_points_at_tunnel(tun_if);
+            if uses_virtual || tun_if == crate::TUN_NAME {
+                let answers = tokio::task::spawn_blocking(virtual_resolver_answers)
+                    .await
+                    .unwrap_or(false);
+                r.add(
+                    "virtual resolver (198.18.0.2)",
+                    answers,
+                    if answers {
+                        "answers inside the tunnel"
+                    } else {
+                        "no answer — DNS would be dead system-wide; reconnect"
+                    },
+                );
+            }
             r.add(
                 "DNS leak (TUN)",
                 points,
                 if points {
-                    "system resolver is the tunnel's resolver: queries cannot leave outside"
+                    format!("system resolver is routed through tunnel ({tun_if}): queries cannot leave outside")
                 } else {
-                    "the system resolver is NOT the tunnel's: DNS may leak"
+                    format!("system resolver on {tun_if} is NOT pointed at the tunnel: DNS may leak")
                 },
             );
         } else if bridge.is_some() {
@@ -463,5 +488,23 @@ mod tests {
         let mut r = Report::default();
         r.add("x", true, "exit 203.0.113.77");
         assert!(!r.checks[0].detail.contains("113.77"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dns_points_at_tunnel_accepts_virtual_and_internal_resolvers() {
+        assert!(dns_points_at_tunnel("nameserver 198.18.0.2\n", ""));
+        assert!(dns_points_at_tunnel(
+            "nameserver 127.0.0.53\n",
+            "Link 12 (sepehrwg0): 198.18.0.2"
+        ));
+        assert!(dns_points_at_tunnel(
+            "nameserver 127.0.0.53\n",
+            "Link 12 (sepehrwg0): 10.255.255.1"
+        ));
+        assert!(!dns_points_at_tunnel(
+            "nameserver 1.1.1.1\n",
+            "Link 3 (wlp3s0): 1.1.1.1"
+        ));
     }
 }

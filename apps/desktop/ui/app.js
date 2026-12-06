@@ -215,12 +215,13 @@
   }
 
   function flagEl(code) {
-    if (!code) {
+    const normCode = String(code || "").trim().toUpperCase();
+    if (!normCode || normCode === "AUTO") {
       const d = el("span", { class: "flag auto" });
       d.append(icon("globe"));
       return d;
     }
-    const img = el("img", { class: "flag", alt: code, src: "flags/" + code.toLowerCase() + ".svg", loading: "lazy" });
+    const img = el("img", { class: "flag", alt: normCode, src: "flags/" + normCode.toLowerCase() + ".svg", loading: "lazy" });
     img.addEventListener("error", () => (img.style.visibility = "hidden"));
     return img;
   }
@@ -236,17 +237,32 @@
   }
 
   async function copyText(text) {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch (_) {
-      const ta = el("textarea", { style: "position:fixed;opacity:0" });
+    let ok = false;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      } catch (_) {}
+    }
+    if (!ok) {
+      const prev = document.activeElement;
+      const ta = el("textarea", { style: "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none" });
       ta.value = text;
       document.body.append(ta);
-      ta.select();
-      document.execCommand("copy");
+      try {
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        ok = !!document.execCommand("copy");
+      } catch (_) {
+        ok = false;
+      }
       ta.remove();
+      if (prev && typeof prev.focus === "function") {
+        try { prev.focus({ preventScroll: true }); } catch (_) {}
+      }
     }
-    toast(t("copied"));
+    toast(ok ? t("copied") : t("err_generic"), !ok);
   }
 
   const fmtRate = (b) => {
@@ -398,7 +414,7 @@
   function closeDnsMenu() {
     const dd = $("dns-dd"), menu = $("dns-dd-menu"), btn = $("dns-dd-btn");
     if (!dd || !menu || !btn) return;
-    dd.classList.remove("open");
+    dd.classList.remove("open", "up");
     menu.hidden = true;
     btn.setAttribute("aria-expanded", "false");
   }
@@ -731,7 +747,7 @@
     if (ikeState === "installing") msg = t("ike_msg_installing").replace("{pm}", ike.manager || "apt/dnf/pacman");
     else if (ikeState === "ready") msg = t(ikeVia === "helper" ? "ike_msg_ready_helper" : ikeVia === "pkexec" ? "ike_msg_ready_pkexec" : "ike_msg_ready");
     else if (ikeState === "error") msg = t("ike_failed") + ": " + msgFa(ikeErr);
-    else if (!ike.can_install) msg = t("ike_msg_manual") + " " + wsInfo.install_hint;
+    else if (!ike.can_install) msg = wsInfo.install_hint ? t("ike_msg_manual") + " " + wsInfo.install_hint : t("ike_msg_manual_nohint");
     else msg = t("ike_msg_missing").replace("{m}", (ike.missing || []).join(", "));
     setT("ike-msg", msg);
     btn.hidden = ikeState === "ready" || (!ike.can_install && ikeState !== "installing");
@@ -1266,7 +1282,7 @@
     setSeg("ws-proto", S.windscribe_protocol || "auto");
     const canInstall = !!(wsInfo.ike && wsInfo.ike.can_install);
     setT("ws-proto-hint", (S.windscribe_protocol === "ikev2" || S.windscribe_protocol === "auto") && !wsInfo.strongswan
-      ? (canInstall ? t("wsp_ike_missing_btn") : t("wsp_ike_missing") + " " + wsInfo.install_hint) : t("wsp_hint"));
+      ? (canInstall ? t("wsp_ike_missing_btn") : (wsInfo.install_hint ? t("wsp_ike_missing") + " " + wsInfo.install_hint : t("wsp_ike_missing_nohint"))) : t("wsp_hint"));
     renderIkeBox();
     const list = $("ws-list"), favBox = $("ws-fav-list");
     if (!isWs(S.mode)) return;
@@ -1444,6 +1460,9 @@
     $("btn-connect").setAttribute("aria-label", on ? t("btn_disconnect") : t("btn_connect"));
     $("btn-connect").title = on ? t("btn_disconnect") : t("btn_connect");
     $("seg-routing").classList.toggle("disabled", !!(st && st.attached));
+    const memLocked = on || !!(st && st.attached);
+    $("btn-mem").disabled = memLocked;
+    $("btn-mem-warp").disabled = memLocked;
 
     // Topology capsule bar
     const mode = st && st.mode ? st.mode : (S && S.mode) || "aether";
@@ -1707,7 +1726,15 @@
     document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("on", x.dataset.tab === name));
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
     if (name === "diag") refreshLogs();
-    if (name === "regions" && S && isWs(S.mode) && ws.logged_in && !wsInv) loadWsLocations(false);
+    if (name === "regions" && S) {
+      syncRegionTexts();
+      if (isWs(S.mode)) {
+        if (ws.logged_in && !wsInv) loadWsLocations(false);
+        else renderWsLocations();
+      } else {
+        renderRegions();
+      }
+    }
     if (name === "settings" && ws.logged_in && Date.now() - wsStatusAt > 60000) {
       wsStatusAt = Date.now();
       invoke("ws_status", { refresh: true }).then((v) => { wsSet(v); renderWsAccount(); }).catch(() => {});
@@ -1771,6 +1798,14 @@
       const open = menu.hidden;
       menu.hidden = !open;
       dd.classList.toggle("open", open);
+      if (open) {
+        const rect = dd.getBoundingClientRect();
+        const menuH = menu.offsetHeight || 220;
+        const flipUp = rect.bottom + menuH + 12 > window.innerHeight && rect.top > menuH + 12;
+        dd.classList.toggle("up", flipUp);
+      } else {
+        dd.classList.remove("up");
+      }
       $("dns-dd-btn").setAttribute("aria-expanded", open ? "true" : "false");
     });
     $("dns-dd-menu").addEventListener("click", (e) => {
@@ -1795,7 +1830,10 @@
       renderChip();
       syncRegionTexts();
       renderWsAccount();
-      if (isWs(S.mode) && ws.logged_in && !wsInv) loadWsLocations(false);
+      if (isWs(S.mode)) {
+        if (ws.logged_in && !wsInv) loadWsLocations(false);
+        else renderWsLocations();
+      }
       if (connected) {
         applyLiveMode(S.mode);
         invoke("set_mode_live", { mode: S.mode }).catch((err) => toast(String(err), true)).finally(poll);

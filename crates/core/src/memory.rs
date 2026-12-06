@@ -133,11 +133,8 @@ pub fn network_key() -> String {
             return k;
         }
         let route = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
-        for line in route.lines().skip(1) {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() > 2 && f[1] == "00000000" && f[0] != crate::TUN_NAME {
-                return format!("{}@{}", f[0], f[2]);
-            }
+        if let Some((iface, gw)) = crate::default_gateway_entries(&route).into_iter().next() {
+            return format!("{iface}@{gw}");
         }
         "unknown".into()
     }

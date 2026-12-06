@@ -269,7 +269,7 @@
             <div class="card topo-card" id="chain-topo">
               <div class="topo-head">
                 <h4 data-i18n="topo_title">مسیر زندهٔ بسته‌ها</h4>
-                <span class="topo-hint" id="topo-summary" dir="ltr">—</span>
+                <span class="topo-hint" id="topo-summary">—</span>
               </div>
               <div class="topo-track" id="topo-track">
                 <div class="topo-node" id="n-you">
@@ -477,15 +477,11 @@
                 </div>
                 <p class="hint" data-i18n="smart_hint">...</p>
                 <div class="priority-strip" id="priority-strip">
-                  <span class="prio-pill block" data-i18n="prio_block">مسدود / تبلیغات</span>
-                  <span class="prio-sep">›</span>
-                  <span class="prio-pill custom" data-i18n="prio_custom">قواعد شما</span>
-                  <span class="prio-sep">›</span>
-                  <span class="prio-pill clean" data-i18n="prio_ai">هوش مصنوعی</span>
-                  <span class="prio-sep">›</span>
-                  <span class="prio-pill direct" data-i18n="prio_cats">ایران و روزمره</span>
-                  <span class="prio-sep">›</span>
-                  <span class="prio-pill aether" data-i18n="prio_default">مسیر حالت</span>
+                  <span class="prio-step"><span class="prio-pill block" data-i18n="prio_block">مسدود / تبلیغات</span><span class="prio-sep">›</span></span>
+                  <span class="prio-step"><span class="prio-pill custom" data-i18n="prio_custom">قواعد شما</span><span class="prio-sep">›</span></span>
+                  <span class="prio-step"><span class="prio-pill clean" data-i18n="prio_ai">هوش مصنوعی</span><span class="prio-sep">›</span></span>
+                  <span class="prio-step"><span class="prio-pill direct" data-i18n="prio_cats">ایران و روزمره</span><span class="prio-sep">›</span></span>
+                  <span class="prio-step"><span class="prio-pill aether" data-i18n="prio_default">مسیر حالت</span></span>
                 </div>
                 <p class="hint smart-note" id="smart-note" hidden></p>
 
@@ -728,10 +724,10 @@
                     </button>
                     <div class="dd-menu" id="dns-dd-menu" role="listbox" hidden>
                       <button type="button" class="dd-opt" role="option" data-v="" data-i18n="dns_default">پیش‌فرض (Cloudflare + Google + Quad9)</button>
-                      <button type="button" class="dd-opt" role="option" data-v="1.1.1.1,1.0.0.1" dir="ltr">Cloudflare (1.1.1.1)</button>
-                      <button type="button" class="dd-opt" role="option" data-v="8.8.8.8,8.8.4.4" dir="ltr">Google (8.8.8.8)</button>
-                      <button type="button" class="dd-opt" role="option" data-v="9.9.9.9,149.112.112.112" dir="ltr">Quad9 (9.9.9.9)</button>
-                      <button type="button" class="dd-opt" role="option" data-v="94.140.14.14,94.140.15.15" dir="ltr">AdGuard (94.140.14.14)</button>
+                      <button type="button" class="dd-opt" role="option" data-v="1.1.1.1,1.0.0.1"><bdi dir="ltr">Cloudflare (1.1.1.1)</bdi></button>
+                      <button type="button" class="dd-opt" role="option" data-v="8.8.8.8,8.8.4.4"><bdi dir="ltr">Google (8.8.8.8)</bdi></button>
+                      <button type="button" class="dd-opt" role="option" data-v="9.9.9.9,149.112.112.112"><bdi dir="ltr">Quad9 (9.9.9.9)</bdi></button>
+                      <button type="button" class="dd-opt" role="option" data-v="94.140.14.14,94.140.15.15"><bdi dir="ltr">AdGuard (94.140.14.14)</bdi></button>
                       <button type="button" class="dd-opt" role="option" data-v="custom" data-i18n="dns_custom">سفارشی…</button>
                     </div>
                   </div>
