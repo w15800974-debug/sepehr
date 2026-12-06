@@ -4,13 +4,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
-import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import org.sepehr.app.InstalledApps
 import org.sepehr.app.MainActivity
@@ -24,6 +22,8 @@ class AppBridge(
     private val webView: WebView
 ) {
     private val pool: ExecutorService = Executors.newCachedThreadPool()
+    @Volatile
+    private var destroyed: Boolean = false
 
     @JavascriptInterface
     fun postMessage(callId: String, cmd: String, argsJson: String) {
@@ -90,14 +90,7 @@ class AppBridge(
                         return@execute
                     }
                     "notif_status" -> {
-                        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            ContextCompat.checkSelfPermission(
-                                activity,
-                                android.Manifest.permission.POST_NOTIFICATIONS
-                            ) == PackageManager.PERMISSION_GRANTED
-                        } else {
-                            true
-                        }
+                        val granted = MainActivity.isNotificationAllowed(activity)
                         val vpnReady = VpnService.prepare(activity) == null
                         reply(
                             callId,
@@ -187,6 +180,7 @@ class AppBridge(
     }
 
     private fun reply(callId: String, ok: Boolean, data: Any?, err: String?) {
+        if (destroyed) return
         val payload = JSONObject()
             .put("id", callId)
             .put("ok", ok)
@@ -198,7 +192,9 @@ class AppBridge(
         val quotedId = JSONObject.quote(callId)
         val script = "window.__onNativeReply && window.__onNativeReply($quotedId, $payload);"
         activity.runOnUiThread {
-            webView.evaluateJavascript(script, null)
+            if (!destroyed && !activity.isDestroyed && !activity.isFinishing) {
+                webView.evaluateJavascript(script, null)
+            }
         }
     }
 
@@ -206,6 +202,7 @@ class AppBridge(
         if (isNull(key)) "" else optString(key, "")
 
     fun shutdown() {
+        destroyed = true
         pool.shutdownNow()
     }
 }

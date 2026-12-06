@@ -77,6 +77,7 @@ impl TunCoordinator {
     }
 
     pub fn clear_events(&self) {
+        self.alive.store(false, Ordering::SeqCst);
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.up_result.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.down_done.lock().unwrap_or_else(|e| e.into_inner()) = false;
@@ -174,7 +175,21 @@ impl TunCoordinator {
     pub fn signal_exit(&self) {
         self.alive.store(false, Ordering::SeqCst);
         self.hev.lock().unwrap_or_else(|e| e.into_inner()).stop();
-        self.push_event(TunEvent::Exit);
+        {
+            let mut up = self.up_result.lock().unwrap_or_else(|e| e.into_inner());
+            if up.is_none() {
+                *up = Some(Err("TUN session stopped".to_string()));
+            }
+            self.up_cv.notify_all();
+        }
+        *self.down_done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.down_cv.notify_all();
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.clear();
+            q.push_back(TunEvent::Exit);
+            self.queue_cv.notify_all();
+        }
     }
 
     pub fn mark_revoked(&self) {
@@ -183,6 +198,8 @@ impl TunCoordinator {
         *self.up_result.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Err("VPN permission was revoked".to_string()));
         self.up_cv.notify_all();
+        *self.down_done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.down_cv.notify_all();
     }
 
     pub fn is_alive(&self) -> bool {
@@ -243,5 +260,22 @@ mod tests {
         coord.request_down();
         h2.join().unwrap();
         assert!(!coord.is_alive());
+    }
+
+    #[test]
+    fn signal_exit_unblocks_pending_up_and_clears_stale_events() {
+        let coord = Arc::new(TunCoordinator::new());
+        let c2 = coord.clone();
+        let waiter = std::thread::spawn(move || c2.request_up(1280));
+        assert_eq!(
+            coord.await_event(Duration::from_secs(2)),
+            Some(TunEvent::Up(1280))
+        );
+        coord.signal_exit();
+        assert!(waiter.join().unwrap().is_err());
+        assert_eq!(
+            coord.await_event(Duration::from_secs(1)),
+            Some(TunEvent::Exit)
+        );
     }
 }

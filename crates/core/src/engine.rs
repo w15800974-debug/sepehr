@@ -143,6 +143,8 @@ impl Engine {
         let args = spec.args();
         log::info(TAG, &format!("spawn {} {}", EXE_NAME, args.join(" ")));
         let mut cmd = Command::new(&spec.bin);
+        #[cfg(target_os = "android")]
+        paths::apply_android_lib_path(&mut cmd, &spec.bin);
         cmd.args(&args)
             .current_dir(&dir)
             .env("TMPDIR", dir.join("tmp"))

@@ -385,6 +385,8 @@ impl Psiphon {
         let (cfg_path, list) = self.write_support_files(&cfg)?;
         self.shared = Arc::new(Shared::default());
         let mut cmd = Command::new(&self.spec.bin);
+        #[cfg(target_os = "android")]
+        paths::apply_android_lib_path(&mut cmd, &self.spec.bin);
         cmd.args(child_args(&cfg_path, &list, &data))
             .current_dir(paths::data_dir())
             .stdin(std::process::Stdio::null())

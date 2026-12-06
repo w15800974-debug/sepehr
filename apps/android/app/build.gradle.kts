@@ -13,8 +13,8 @@ android {
         applicationId = "org.sepehr.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 100
-        versionName = "0.10.0"
+        versionCode = 101
+        versionName = "0.10.1"
     }
 
     val ksPath = System.getenv("SEPEHR_KEYSTORE_PATH")

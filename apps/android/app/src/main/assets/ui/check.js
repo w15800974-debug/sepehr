@@ -79,7 +79,7 @@ const tCallRe = /\bt\("([a-z0-9_]+)"\)/g;
 while ((im = tCallRe.exec(js)) !== null) {
   if (!faKeys.has(im[1])) fail('app.js references missing i18n key t("' + im[1] + '")');
 }
-for (const req of ["__SEPEHR_ANDROID_NATIVE__", "__onNativeReply", "__onAndroidBack"]) {
+for (const req of ["__SEPEHR_ANDROID_NATIVE__", "__onNativeReply", "__onAndroidBack", "__onAndroidResume"]) {
   if (!js.includes(req)) fail("app.js missing Android WebView contract hook: " + req);
 }
 

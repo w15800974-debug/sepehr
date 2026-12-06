@@ -3,12 +3,16 @@ package org.sepehr.app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.provider.Settings
 import android.view.ViewGroup
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -19,6 +23,8 @@ import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -36,6 +42,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingSettingsJson: String? = null
     private var pendingVpnCallback: ((Boolean, String?) -> Unit)? = null
     private var pendingNotifCallback: ((Boolean) -> Unit)? = null
+    private var notifLaunchAtMs: Long = 0L
 
     private val vpnConsentLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -43,19 +50,31 @@ class MainActivity : AppCompatActivity() {
             val settings = pendingSettingsJson
             pendingVpnCallback = null
             pendingSettingsJson = null
-            if (result.resultCode == Activity.RESULT_OK) {
-                SepehrVpnService.start(this, settings)
-                cb?.invoke(true, null)
+            val granted = result.resultCode == Activity.RESULT_OK || VpnService.prepare(this) == null
+            if (granted) {
+                val started = runCatching { SepehrVpnService.start(this, settings) }
+                if (started.isSuccess) {
+                    cb?.invoke(true, null)
+                } else {
+                    cb?.invoke(false, started.exceptionOrNull()?.message ?: "Failed to start VPN service")
+                }
             } else {
                 cb?.invoke(false, "VPN permission was refused by user")
             }
+            notifyWebViewResume()
         }
 
     private val notifPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val elapsedMs = SystemClock.elapsedRealtime() - notifLaunchAtMs
             val cb = pendingNotifCallback
             pendingNotifCallback = null
-            cb?.invoke(granted)
+            val allowed = granted && isNotificationAllowed(this)
+            if (!allowed && elapsedMs < 350L) {
+                openAppNotificationSettings()
+            }
+            cb?.invoke(allowed)
+            notifyWebViewResume()
         }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -148,7 +167,23 @@ class MainActivity : AppCompatActivity() {
         })
 
         webView.loadUrl("https://appassets.androidplatform.net/assets/ui/index.html")
-        requestInitialNotificationsIfNeeded()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        notifyWebViewResume()
+    }
+
+    private fun notifyWebViewResume() {
+        if (isDestroyed || isFinishing || !::webView.isInitialized) return
+        webView.post {
+            if (!isDestroyed && !isFinishing) {
+                webView.evaluateJavascript(
+                    "window.__onAndroidResume && window.__onAndroidResume();",
+                    null
+                )
+            }
+        }
     }
 
     fun applySystemBarsTheme(light: Boolean) {
@@ -164,48 +199,117 @@ class MainActivity : AppCompatActivity() {
     fun ensureVpnAndStart(settingsJson: String, callback: (Boolean, String?) -> Unit) {
         val intent = VpnService.prepare(this)
         if (intent == null) {
-            SepehrVpnService.start(this, settingsJson)
-            callback(true, null)
+            val started = runCatching { SepehrVpnService.start(this, settingsJson) }
+            if (started.isSuccess) {
+                callback(true, null)
+            } else {
+                callback(false, started.exceptionOrNull()?.message ?: "Failed to start VPN service")
+            }
+            notifyWebViewResume()
         } else {
+            if (pendingVpnCallback != null) {
+                callback(false, "VPN permission dialog is already open")
+                return
+            }
             pendingSettingsJson = settingsJson
             pendingVpnCallback = callback
-            vpnConsentLauncher.launch(intent)
-        }
-    }
-
-    fun requestNotificationPermissionIfNeeded(callback: (Boolean) -> Unit) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            callback(true)
-            return
-        }
-        val granted = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.POST_NOTIFICATIONS
-        ) == PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            callback(true)
-        } else {
-            pendingNotifCallback = callback
-            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
-    }
-
-    private fun requestInitialNotificationsIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            val launched = runCatching { vpnConsentLauncher.launch(intent) }
+            if (launched.isFailure) {
+                pendingSettingsJson = null
+                pendingVpnCallback = null
+                callback(
+                    false,
+                    launched.exceptionOrNull()?.message ?: "Unable to open VPN permission dialog"
+                )
             }
         }
     }
 
+    fun requestNotificationPermissionIfNeeded(callback: (Boolean) -> Unit) {
+        if (pendingNotifCallback != null) {
+            callback(isNotificationAllowed(this))
+            return
+        }
+        if (isNotificationAllowed(this)) {
+            callback(true)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val permGranted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (permGranted) {
+                openAppNotificationSettings()
+                callback(false)
+                return
+            }
+            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val asked = prefs.getBoolean(KEY_ASKED_NOTIF_PERM, false)
+            val shouldRationale = ActivityCompat.shouldShowRequestPermissionRationale(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            )
+            if (!asked || shouldRationale) {
+                prefs.edit().putBoolean(KEY_ASKED_NOTIF_PERM, true).apply()
+                notifLaunchAtMs = SystemClock.elapsedRealtime()
+                pendingNotifCallback = callback
+                val launched = runCatching {
+                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+                if (launched.isFailure) {
+                    pendingNotifCallback = null
+                    openAppNotificationSettings()
+                    callback(isNotificationAllowed(this))
+                }
+            } else {
+                openAppNotificationSettings()
+                callback(false)
+            }
+        } else {
+            openAppNotificationSettings()
+            callback(false)
+        }
+    }
+
+    private fun openAppNotificationSettings() {
+        val appNotifIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        }
+        if (runCatching { startActivity(appNotifIntent) }.isFailure) {
+            val detailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", packageName, null)
+            }
+            runCatching { startActivity(detailsIntent) }
+        }
+    }
+
     override fun onDestroy() {
+        pendingVpnCallback = null
+        pendingSettingsJson = null
+        pendingNotifCallback = null
         bridge.shutdown()
         webView.removeJavascriptInterface("__SEPEHR_ANDROID_NATIVE__")
         webView.destroy()
         super.onDestroy()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "sepehr_prefs"
+        private const val KEY_ASKED_NOTIF_PERM = "asked_notif_perm"
+
+        fun isNotificationAllowed(context: Context): Boolean {
+            if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+                return false
+            }
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
+        }
     }
 }

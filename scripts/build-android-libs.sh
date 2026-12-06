@@ -26,10 +26,13 @@ export ANDROID_NDK="$NDK"
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
 STRIP="$TOOLCHAIN/bin/llvm-strip"
 NM="$TOOLCHAIN/bin/llvm-nm"
-if [ ! -x "$STRIP" ]; then
-  echo "llvm-strip not found at $STRIP" >&2
-  exit 1
-fi
+READELF="$TOOLCHAIN/bin/llvm-readelf"
+for tool in "$STRIP" "$NM" "$READELF"; do
+  if [ ! -x "$tool" ]; then
+    echo "NDK tool not found: $tool" >&2
+    exit 1
+  fi
+done
 
 mkdir -p "$OUT_META"
 for abi in arm64-v8a armeabi-v7a x86_64; do
@@ -39,10 +42,10 @@ done
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-# Enforce 16 KB ELF alignment for Android 15/16 compatibility on all Rust targets.
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
-export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
-export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+# Enforce 16 KB ELF alignment for Android 15/16 and $ORIGIN rpath for bundled libc++_shared.so.
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-rpath,$ORIGIN'
+export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-rpath,$ORIGIN'
+export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-rpath,$ORIGIN'
 
 echo "::group::1/4 Building libaether.so ($AETHER_TAG)"
 git clone --quiet --depth 1 --branch "$AETHER_TAG" https://github.com/CluvexStudio/Aether.git "$WORK/aether-repo"
@@ -97,19 +100,42 @@ for abi in arm64-v8a armeabi-v7a x86_64; do
 done
 echo "::endgroup::"
 
-echo "::group::4/4 Building libsepehr_android.so (sepehr-android)"
+echo "::group::4/4 Building libsepehr_android.so (sepehr-android) & copying libc++_shared.so"
 (
   cd "$ROOT_DIR"
   cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 26 -o "$JNI_DIR" build --release --locked -p sepehr-android
 )
+copy_cxx_runtime() {
+  local abi="$1" triple="$2"
+  local src="$TOOLCHAIN/sysroot/usr/lib/$triple/libc++_shared.so"
+  test -s "$src" || { echo "Missing libc++_shared.so at $src" >&2; exit 1; }
+  install -m755 "$src" "$JNI_DIR/$abi/libc++_shared.so"
+}
+copy_cxx_runtime "arm64-v8a"   "aarch64-linux-android"
+copy_cxx_runtime "armeabi-v7a" "arm-linux-androideabi"
+copy_cxx_runtime "x86_64"      "x86_64-linux-android"
 echo "::endgroup::"
 
 echo "::group::Verifying and stripping Android native binaries"
 for abi in arm64-v8a armeabi-v7a x86_64; do
+  test -s "$JNI_DIR/$abi/libc++_shared.so"
   for f in libaether.so libpsiphon.so libhev_socks5_tunnel.so libsepehr_android.so; do
     p="$JNI_DIR/$abi/$f"
     test -s "$p"
     "$STRIP" --strip-unneeded "$p"
+    needed="$("$READELF" -d "$p" | sed -n 's/.*(NEEDED).*\[ *\([^] ]*\) *\].*/\1/p')"
+    for dep in $needed; do
+      case "$dep" in
+        libc.so|libm.so|libdl.so|liblog.so|libandroid.so|libz.so) ;;
+        *)
+          if [ ! -s "$JNI_DIR/$abi/$dep" ]; then
+            echo "Missing non-system NEEDED library '$dep' for $abi/$f (not in $JNI_DIR/$abi/)" >&2
+            "$READELF" -d "$p" >&2
+            exit 1
+          fi
+          ;;
+      esac
+    done
   done
   hev_syms="$("$NM" -D "$JNI_DIR/$abi/libhev_socks5_tunnel.so")"
   grep -q "hev_socks5_tunnel_main_from_str" <<<"$hev_syms" || { echo "Missing hev_socks5_tunnel_main_from_str in $abi" >&2; echo "$hev_syms" >&2; exit 1; }

@@ -17,6 +17,7 @@ use sepehr_core::{
 use serde_json::{json, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -37,8 +38,10 @@ struct PendingSignup {
 }
 
 struct AppState {
-    session: Mutex<Option<Session>>,
-    last_status: Mutex<Option<Status>>,
+    session: Arc<Mutex<Option<Session>>>,
+    session_op: Mutex<()>,
+    session_gen: Arc<AtomicU64>,
+    last_status: Arc<Mutex<Option<Status>>>,
     settings: Mutex<Option<Settings>>,
     ws_pending: Mutex<Option<PendingLogin>>,
     ws_signup: Mutex<Option<PendingSignup>>,
@@ -48,8 +51,10 @@ struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
-            session: Mutex::new(None),
-            last_status: Mutex::new(None),
+            session: Arc::new(Mutex::new(None)),
+            session_op: Mutex::new(()),
+            session_gen: Arc::new(AtomicU64::new(0)),
+            last_status: Arc::new(Mutex::new(None)),
             settings: Mutex::new(None),
             ws_pending: Mutex::new(None),
             ws_signup: Mutex::new(None),
@@ -263,7 +268,38 @@ pub(crate) fn save_settings_json(st: &AppState, raw: &str) -> Result<Settings, S
     Ok(s)
 }
 
+async fn watch_session_loop(
+    mut rx: tokio::sync::watch::Receiver<Status>,
+    coord: Arc<TunCoordinator>,
+    session_slot: Arc<Mutex<Option<Session>>>,
+    last_status: Arc<Mutex<Option<Status>>>,
+    session_gen: Arc<AtomicU64>,
+    my_gen: u64,
+) {
+    loop {
+        match rx.changed().await {
+            Ok(()) => {
+                if session_gen.load(Ordering::SeqCst) != my_gen {
+                    break;
+                }
+                let st_now = rx.borrow().clone();
+                *last_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(st_now);
+            }
+            Err(_) => {
+                if session_gen.load(Ordering::SeqCst) == my_gen {
+                    let final_status = rx.borrow().clone();
+                    *last_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(final_status);
+                    *session_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    coord.signal_exit();
+                }
+                break;
+            }
+        }
+    }
+}
+
 pub(crate) fn start_session_impl(st: &AppState, raw_settings: &str) -> Result<Value, String> {
+    let _op = st.session_op.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = if raw_settings.trim().is_empty() {
         cached_settings(st)
     } else {
@@ -275,6 +311,7 @@ pub(crate) fn start_session_impl(st: &AppState, raw_settings: &str) -> Result<Va
     s.save().map_err(|e| e.to_string())?;
     store_settings(st, &s);
 
+    let my_gen = st.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let old = st.session.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(prev) = old {
         rt().block_on(prev.stop());
@@ -296,34 +333,32 @@ pub(crate) fn start_session_impl(st: &AppState, raw_settings: &str) -> Result<Va
         rt().block_on(async move { Session::start(s2) })
     };
 
-    let mut rx = sess.subscribe();
+    let rx = sess.subscribe();
     let coord = st.tun_coord.clone();
-    rt().spawn(async move {
-        loop {
-            if rx.changed().await.is_err() {
-                break;
-            }
-            let phase = rx.borrow().phase;
-            if matches!(phase, Phase::Idle | Phase::Error) {
-                let st = state();
-                *st.last_status.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(rx.borrow().clone());
-                coord.signal_exit();
-                break;
-            }
-        }
-    });
+    let session_slot = st.session.clone();
+    let last_status = st.last_status.clone();
+    let session_gen = st.session_gen.clone();
+    rt().spawn(watch_session_loop(
+        rx,
+        coord,
+        session_slot,
+        last_status,
+        session_gen,
+        my_gen,
+    ));
 
     *st.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(sess);
     Ok(json!({ "started": true }))
 }
 
 pub(crate) fn stop_session_impl(st: &AppState) {
+    let _op = st.session_op.lock().unwrap_or_else(|e| e.into_inner());
+    st.session_gen.fetch_add(1, Ordering::SeqCst);
     let old = st.session.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(sess) = old {
         rt().block_on(sess.stop());
-        *st.last_status.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
+    *st.last_status.lock().unwrap_or_else(|e| e.into_inner()) = None;
     st.tun_coord.signal_exit();
 }
 
@@ -1067,5 +1102,81 @@ mod tests {
         assert!(parse_trail("").is_empty());
         assert!(parse_trail("not json").is_empty());
         assert_eq!(parse_trail("[1.5, 2.25]"), vec![1.5, 2.25]);
+    }
+
+    #[tokio::test]
+    async fn transient_error_updates_last_status_without_exiting_vpn_service() {
+        use crate::tun_bridge::TunEvent;
+
+        let (tx, rx) = tokio::sync::watch::channel(Status {
+            phase: Phase::Connecting,
+            ..Default::default()
+        });
+        let coord = Arc::new(TunCoordinator::new());
+        let session_slot = Arc::new(Mutex::new(None));
+        let last_status = Arc::new(Mutex::new(None));
+        let session_gen = Arc::new(AtomicU64::new(1));
+
+        let handle = tokio::spawn(watch_session_loop(
+            rx,
+            coord.clone(),
+            session_slot.clone(),
+            last_status.clone(),
+            session_gen.clone(),
+            1,
+        ));
+
+        tx.send_modify(|s| {
+            s.phase = Phase::Error;
+            s.message = "temporary failure".into();
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert_eq!(
+            last_status.lock().unwrap().as_ref().map(|s| s.phase),
+            Some(Phase::Error)
+        );
+        assert!(
+            coord.await_event(Duration::from_millis(50)).is_none(),
+            "transient Phase::Error must not signal TunEvent::Exit"
+        );
+
+        tx.send_modify(|s| {
+            s.phase = Phase::Connected;
+            s.message = "connected".into();
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            last_status.lock().unwrap().as_ref().map(|s| s.phase),
+            Some(Phase::Connected)
+        );
+
+        drop(tx);
+        handle.await.unwrap();
+        assert_eq!(
+            coord.await_event(Duration::from_millis(200)),
+            Some(TunEvent::Exit)
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_watcher_generation_does_not_signal_exit() {
+        let (tx, rx) = tokio::sync::watch::channel(Status::default());
+        let coord = Arc::new(TunCoordinator::new());
+        let session_slot = Arc::new(Mutex::new(None));
+        let last_status = Arc::new(Mutex::new(None));
+        let session_gen = Arc::new(AtomicU64::new(2));
+
+        let handle = tokio::spawn(watch_session_loop(
+            rx,
+            coord.clone(),
+            session_slot,
+            last_status,
+            session_gen,
+            1,
+        ));
+        drop(tx);
+        handle.await.unwrap();
+        assert!(coord.await_event(Duration::from_millis(50)).is_none());
     }
 }

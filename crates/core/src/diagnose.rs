@@ -32,6 +32,7 @@ impl Report {
 }
 
 /// A STUN binding request, as a browser's WebRTC would send.
+#[cfg(any(test, not(target_os = "android")))]
 fn stun_binding() -> [u8; 20] {
     let mut m = [0u8; 20];
     m[0] = 0x00;
@@ -43,6 +44,7 @@ fn stun_binding() -> [u8; 20] {
     m
 }
 
+#[cfg(not(target_os = "android"))]
 fn stun_reachable_directly() -> bool {
     use std::net::{ToSocketAddrs, UdpSocket};
     let Some(addr) = "stun.l.google.com:19302"
@@ -202,6 +204,7 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
         (engine::EXE_NAME, true),
         (crate::psiphon::EXE_NAME, true),
         ("libhev_socks5_tunnel.so", true),
+        ("libc++_shared.so", true),
     ];
     #[cfg(not(target_os = "android"))]
     let bins = [
@@ -391,14 +394,27 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
     }
 
     // WebRTC / STUN
-    let leaks = tokio::task::spawn_blocking(stun_reachable_directly)
-        .await
-        .unwrap_or(false);
+    #[cfg(target_os = "android")]
     r.add(
         "WebRTC / STUN exposure",
-        !leaks || bridge.is_none(),
-        if leaks { "UDP to a STUN server leaves directly — a browser's WebRTC can reveal your real IP. Enable the anti-WebRTC option (blocks STUN/TURN for your user) or use TUN mode." } else { "no direct UDP STUN reply (WebRTC cannot learn your real address)" },
+        true,
+        if bridge.is_some() {
+            "Android VpnService routes non-bypassed app UDP into the tunnel (Aether relays UDP; Psiphon/Windscribe modes drop non-DNS UDP in tunshim)"
+        } else {
+            "connect to route app UDP/STUN traffic through Android VpnService TUN"
+        },
     );
+    #[cfg(not(target_os = "android"))]
+    {
+        let leaks = tokio::task::spawn_blocking(stun_reachable_directly)
+            .await
+            .unwrap_or(false);
+        r.add(
+            "WebRTC / STUN exposure",
+            !leaks || bridge.is_none(),
+            if leaks { "UDP to a STUN server leaves directly — a browser's WebRTC can reveal your real IP. Enable the anti-WebRTC option (blocks STUN/TURN for your user) or use TUN mode." } else { "no direct UDP STUN reply (WebRTC cannot learn your real address)" },
+        );
+    }
     #[cfg(target_os = "linux")]
     r.add(
         "system proxy backup",

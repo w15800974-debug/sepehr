@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.10.1 — Android Real-Device Linker, Notification Permission & VPN Lifecycle Fixes
+
+### Fixed — Android Native Runtime & Child Process Linking
+* **Bundled `libc++_shared.so` & `$ORIGIN` RPATH (`scripts/build-android-libs.sh`, `apps/android/app/src/main/java/org/sepehr/app/NativeCore.kt`)**: Copied NDK `libc++_shared.so` into `jniLibs/<abi>/` for `arm64-v8a`, `armeabi-v7a`, and `x86_64`, added `-Wl,-rpath,$ORIGIN` to Rust Android link flags, preloaded `c++_shared` before `sepehr_android`, and verified all `NEEDED` entries with `llvm-readelf -d`. This resolves the `CANNOT LINK EXECUTABLE ".../libaether.so": cannot locate symbol "_ZNSt6__ndk122__libcpp_verbose_abortEPKcz"` failure on real Android devices.
+* **Child `LD_LIBRARY_PATH` propagation (`crates/core/src/paths.rs`, `engine.rs`, `psiphon.rs`)**: Prepended each engine binary's `nativeLibraryDir` parent directory to `LD_LIBRARY_PATH` when spawning `libaether.so` and `libpsiphon.so` on Android.
+
+### Fixed — Android Notification Permission (`POST_NOTIFICATIONS`) & Resume Sync
+* **Eliminated startup prompt race & silent denial lock (`MainActivity.kt`, `AppBridge.kt`, `apps/android/app/src/main/assets/ui/app.js`, `check.js`)**: Removed the automatic `requestInitialNotificationsIfNeeded()` call from `onCreate()`, unified permission checking via `isNotificationAllowed()` (`NotificationManagerCompat.areNotificationsEnabled()` + Android 13+ `POST_NOTIFICATIONS`), tracked `asked_notif_perm` + rationale + `<350 ms` silent-suppression detection to open `Settings.ACTION_APP_NOTIFICATION_SETTINGS` (with `ACTION_APPLICATION_DETAILS_SETTINGS` fallback) reliably, added `MainActivity.onResume()` -> `window.__onAndroidResume`, and debounced notification permission buttons.
+
+### Fixed — Android VPN Service, `hev-socks5-tunnel` FD Lifecycle & Diagnostics
+* **Preserved `SepehrVpnService` across transient `Phase::Error` (`crates/sepehr-android/src/lib.rs`)**: Fixed the session watcher so `coord.signal_exit()` is only sent when the session task actually ends (`rx.changed().await.is_err()` or `stopSession`), keeping auto-reconnect alive across temporary failures and guarding transitions with `session_op` + `session_gen`.
+* **Fixed `dup_fd` leak & startup/stop race in `hev-socks5-tunnel` (`crates/sepehr-android/src/hev.rs`, `tun_bridge.rs`)**: Closed duplicated `tun_fd` after `hev_socks5_tunnel_main_from_str` returns (upstream does not close externally supplied `tun_fd`), prevented early `stop()` from racing thread startup, cached `dlopen`/`dlsym` symbols, and unblocked pending `up_cv`/`down_cv` waiters on exit/revocation.
+* **Hardened `SepehrVpnService`, `SepehrTileService`, `MainActivity` & WebView UI (`SepehrVpnService.kt`, `SepehrTileService.kt`, `MainActivity.kt`, `AppBridge.kt`, `style.css`)**: Synchronized `SepehrVpnService` start/stop generations (preventing Reconnect races and ensuring `ackTunDown` runs immediately), called `enterForeground` promptly for Always-On VPN / `START_STICKY` restarts, localized foreground notification & Quick Settings tile subtitles, guarded `vpnConsentLauncher` against concurrent calls and `AppBridge.reply` against destroyed activities, added WebRTC/STUN `VpnService`-accurate diagnostic wording plus `libc++_shared.so` check in `crates/core/src/diagnose.rs`, and improved mobile WebView scrolling (`min-height: 0`, `overscroll-behavior`).
+
 ## 0.10.0 — Official Android Release (Rootless VpnService, 3-Lane Routing & Mobile UI)
 
 ### Added — Native Android Client (`crates/sepehr-android/`, `apps/android/`)

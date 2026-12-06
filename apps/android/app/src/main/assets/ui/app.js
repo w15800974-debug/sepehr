@@ -224,6 +224,8 @@
   let lastNoticeSeq = 0;
   let pingMetaManual = "";
   let busy = false;
+  let busySince = 0;
+  let notifBusy = false;
   let tab = "home";
   let flagCode = "";
   const hist = { down: [], up: [], ping: [] };
@@ -961,25 +963,49 @@
       if (last.phase === "connected" && applied === null) applied = snapshot();
       if (last.phase === "idle") applied = null;
       renderStatus(last);
-      if (busy && ["connecting", "connected", "error"].includes(last.phase)) busy = false;
+      if (busy && (last.phase !== "idle" || (busySince && Date.now() - busySince > 4000))) busy = false;
       $("btn-connect").disabled = busy && last.phase === "idle";
     } catch (_) {}
   }
 
   async function doConnect() {
+    if (busy) return;
     if (isWs(S.mode) && !ws.logged_in) { showTab("settings"); return toast(t("ws_need_login"), true); }
-    busy = true; $("btn-connect").disabled = true; applied = snapshot();
+    busy = true; busySince = Date.now(); $("btn-connect").disabled = true; applied = snapshot();
     clearTimeout(saveTimer); saveTimer = 0;
     try { await invoke("connect", { settings: S }); }
-    catch (e) { busy = false; applied = null; toast(String(e), true); }
+    catch (e) { busy = false; busySince = 0; applied = null; toast(String(e), true); }
     $("btn-connect").disabled = false;
     await poll();
   }
 
   async function doDisconnect() {
+    if (busy) return;
+    busy = true; busySince = Date.now(); $("btn-connect").disabled = true;
     try { await invoke("disconnect"); } catch (e) { toast(String(e), true); }
+    finally { busy = false; busySince = 0; $("btn-connect").disabled = false; }
     applied = null; await poll();
   }
+
+  async function requestNotifPerm() {
+    if (notifBusy) return;
+    notifBusy = true;
+    $("btn-grant-notif").disabled = true;
+    $("btn-req-notif-2").disabled = true;
+    try { await invoke("request_notif_perm"); }
+    catch (_) {}
+    finally {
+      notifBusy = false;
+      $("btn-grant-notif").disabled = false;
+      $("btn-req-notif-2").disabled = false;
+      await syncPerms();
+    }
+  }
+
+  window.__onAndroidResume = () => {
+    syncPerms();
+    poll();
+  };
 
   window.__onAndroidBack = () => {
     if (wsCaptcha) { wsHideCaptcha(); invoke(wsFlow === "signup" ? "ws_signup_cancel" : "ws_login_cancel").catch(() => {}); return true; }
@@ -993,19 +1019,26 @@
       const on = last && last.phase !== "idle" && last.phase !== "error";
       on ? doDisconnect() : doConnect();
     });
-    $("banner-btn").addEventListener("click", async () => { await doDisconnect(); doConnect(); });
+    $("banner-btn").addEventListener("click", async () => { await doDisconnect(); await doConnect(); });
     $("btn-quick-theme").addEventListener("click", () => {
       S.theme = S.theme === "light" ? "dark" : "light";
       applyTheme(S.theme); persist();
     });
     $("btn-quick-lang").addEventListener("click", () => { lang = lang === "fa" ? "en" : "fa"; applyLang(); persist(); });
-    $("btn-grant-notif").addEventListener("click", async () => { await invoke("request_notif_perm"); syncPerms(); });
-    $("btn-req-notif-2").addEventListener("click", async () => { await invoke("request_notif_perm"); syncPerms(); });
+    $("btn-grant-notif").addEventListener("click", requestNotifPerm);
+    $("btn-req-notif-2").addEventListener("click", requestNotifPerm);
     $("btn-open-vpn-settings").addEventListener("click", () => invoke("open_vpn_settings"));
     $("btn-copy-ip").addEventListener("click", () => copyText($("s-ip").textContent));
     $("btn-quick-ping").addEventListener("click", runQuickPing);
     $("chip-region").addEventListener("click", () => showTab("regions"));
-    $("btn-rotate").addEventListener("click", async () => { try { await invoke("rotate_server"); } catch (e) { toast(String(e), true); } });
+    $("btn-rotate").addEventListener("click", async () => {
+      const b = $("btn-rotate");
+      if (b.disabled) return;
+      b.disabled = true;
+      try { await invoke("rotate_server"); }
+      catch (e) { toast(String(e), true); }
+      finally { await poll(); }
+    });
 
     $("seg-mode").addEventListener("click", async (ev) => {
       const b = ev.target.closest("button[data-v]"); if (!b || !S) return;
@@ -1197,8 +1230,15 @@
     } catch (e) { toast(String(e), true); }
     syncPerms();
     poll();
-    setInterval(poll, 1000);
-    setInterval(() => { if (tab === "diag") refreshLogs(); }, 2500);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        syncPerms();
+        poll();
+        if (tab === "diag") refreshLogs();
+      }
+    });
+    setInterval(() => { if (!document.hidden) poll(); }, 1000);
+    setInterval(() => { if (!document.hidden && tab === "diag") refreshLogs(); }, 2500);
   }
 
   init();

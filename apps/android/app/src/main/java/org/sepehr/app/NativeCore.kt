@@ -2,6 +2,7 @@ package org.sepehr.app
 
 object NativeCore {
     init {
+        runCatching { System.loadLibrary("c++_shared") }
         System.loadLibrary("sepehr_android")
     }
 

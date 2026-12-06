@@ -28,8 +28,12 @@ class SepehrTileService : TileService() {
 
         val prepare = VpnService.prepare(this)
         if (prepare == null) {
-            SepehrVpnService.start(this, null)
-            syncTile(Tile.STATE_ACTIVE, "…")
+            val started = runCatching { SepehrVpnService.start(this, null) }
+            if (started.isSuccess) {
+                syncTile(Tile.STATE_ACTIVE, "…")
+            } else {
+                openMainActivity()
+            }
         } else {
             openMainActivity()
         }
@@ -58,20 +62,30 @@ class SepehrTileService : TileService() {
         }.getOrDefault("idle")
     }
 
+    private fun readLanguage(): String {
+        return runCatching {
+            val res = JSONObject(NativeCore.bootstrapJson())
+            res.optJSONObject("data")?.optJSONObject("settings")?.optString("lang", "fa") ?: "fa"
+        }.getOrDefault("fa")
+    }
+
     private fun syncTile(forcedState: Int? = null, forcedSubtitle: String? = null) {
         val tile = qsTile ?: return
         val status = runCatching {
             val res = JSONObject(NativeCore.getStatusJson())
             res.optJSONObject("data")
         }.getOrNull()
+        val fa = readLanguage() == "fa"
         val phase = status?.optString("phase", "idle") ?: "idle"
         val active = phase == "connected" || phase == "connecting" || phase == "reconnecting"
         tile.state = forcedState ?: if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = forcedSubtitle ?: when (phase) {
-                "connected" -> status?.optString("exit_country").orEmpty().ifBlank { "Connected" }
-                "connecting" -> "Connecting…"
-                "reconnecting" -> "Reconnecting…"
+                "connected" -> status?.optString("exit_country").orEmpty().ifBlank {
+                    if (fa) "متصل" else "Connected"
+                }
+                "connecting" -> if (fa) "در حال اتصال…" else "Connecting…"
+                "reconnecting" -> if (fa) "اتصال مجدد…" else "Reconnecting…"
                 else -> ""
             }
         }

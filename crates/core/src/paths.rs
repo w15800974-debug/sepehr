@@ -2,6 +2,7 @@
 //! on Linux or `<filesDir>/sepehr` on Android — never `/tmp`, because a lost
 //! WARP identity means a new device registration on every boot and Cloudflare
 //! rate-limits that.
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -181,6 +182,44 @@ pub fn libexec_dirs() -> Vec<PathBuf> {
     v
 }
 
+/// Build an updated `LD_LIBRARY_PATH` value with `dir` prepended (deduplicated).
+pub fn ld_library_path_with(dir: &Path, existing: Option<&OsStr>) -> Option<OsString> {
+    if dir.as_os_str().is_empty() {
+        return existing.map(OsStr::to_os_string);
+    }
+    let mut dirs = vec![dir.to_path_buf()];
+    if let Some(prev) = existing {
+        for p in std::env::split_paths(prev) {
+            if !p.as_os_str().is_empty() && p != dir {
+                dirs.push(p);
+            }
+        }
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+/// Prepend `bin`'s parent directory (`nativeLibraryDir`) to `LD_LIBRARY_PATH` so Android
+/// child processes resolve bundled shared libraries such as `libc++_shared.so`.
+#[cfg(target_os = "android")]
+pub fn apply_android_lib_path(cmd: &mut tokio::process::Command, bin: &Path) {
+    let dir = bin
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            libexec_dirs()
+                .into_iter()
+                .find(|d| !d.as_os_str().is_empty())
+        });
+    if let Some(dir) = dir {
+        if let Some(val) =
+            ld_library_path_with(&dir, std::env::var_os("LD_LIBRARY_PATH").as_deref())
+        {
+            cmd.env("LD_LIBRARY_PATH", val);
+        }
+    }
+}
+
 /// Find a bundled helper binary by name.
 pub fn find_binary(name: &str) -> Option<PathBuf> {
     for d in libexec_dirs() {
@@ -234,5 +273,27 @@ mod tests {
         if let Some(p) = prev {
             std::env::set_var("SEPEHR_DATA_DIR", p);
         }
+    }
+
+    #[test]
+    fn ld_library_path_prepends_without_duplicating() {
+        let dir = Path::new("/data/app/org.sepehr.app/lib/arm64");
+        assert_eq!(
+            ld_library_path_with(dir, None),
+            Some(OsString::from("/data/app/org.sepehr.app/lib/arm64"))
+        );
+        let prev =
+            std::env::join_paths([Path::new("/vendor/lib64"), dir, Path::new("/system/lib64")])
+                .unwrap();
+        let joined = ld_library_path_with(dir, Some(&prev)).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(
+            parts,
+            vec![
+                dir.to_path_buf(),
+                PathBuf::from("/vendor/lib64"),
+                PathBuf::from("/system/lib64"),
+            ]
+        );
     }
 }

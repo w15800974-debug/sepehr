@@ -163,8 +163,10 @@ html, body {
 /* Main Scrollable Body */
 .scroller {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior-y: contain;
   padding: 12px 14px 20px;
   display: flex;
   flex-direction: column;
@@ -429,7 +431,7 @@ input.bad { border-color: var(--bad); }
 
 /* Region & App Lists */
 .region-list, .apps-list, .acct-list { display: flex; flex-direction: column; gap: 6px; }
-.apps-list { max-height: 380px; overflow-y: auto; margin-top: 8px; }
+.apps-list { max-height: 380px; overflow-y: auto; overscroll-behavior: contain; margin-top: 8px; }
 .region, .app-row {
   display: flex; align-items: center; gap: 10px;
   padding: 10px 11px; border-radius: 12px;
@@ -590,7 +592,7 @@ input.bad { border-color: var(--bad); }
 .chk .tx small { display: block; font-size: 11.5px; color: var(--text-2); word-break: break-word; }
 
 .log-box {
-  margin-top: 8px; height: 320px; overflow-y: auto;
+  margin-top: 8px; height: 320px; overflow-y: auto; overscroll-behavior: contain;
   background: var(--code); border: 1px solid var(--border); border-radius: 12px;
   padding: 8px; font-family: var(--mono); font-size: 11px; line-height: 1.5;
 }
