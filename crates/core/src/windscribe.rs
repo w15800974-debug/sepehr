@@ -170,6 +170,8 @@ pub struct SessionInfo {
     pub last_reset: String,
     pub premium_expiry: String,
     pub loc_hash: String,
+    /// `1` = active, `2` = expired / out of data, `3` = banned (`0` = legacy cached file).
+    pub status: i64,
 }
 
 impl SessionInfo {
@@ -183,9 +185,27 @@ impl SessionInfo {
             "free"
         }
     }
+    /// Server reported this account disabled, expired or banned (`status = 2` or `3`).
+    pub fn suspended(&self) -> bool {
+        self.status > 1
+    }
     /// Free accounts without data left cannot connect.
     pub fn exhausted(&self) -> bool {
         !self.unlimited() && self.traffic_max > 0 && self.traffic_used >= self.traffic_max
+    }
+    /// Account cannot establish new tunnels (quota exhausted or `status = 2` / `3`).
+    pub fn unusable(&self) -> bool {
+        self.exhausted() || self.suspended()
+    }
+    /// Typed error when this stored session is already known to be unusable.
+    pub fn check_usable(&self) -> std::result::Result<(), WsError> {
+        if self.suspended() {
+            return Err(WsError::Disabled(format!("account status {}", self.status)));
+        }
+        if self.exhausted() {
+            return Err(WsError::QuotaExceeded);
+        }
+        Ok(())
     }
     pub fn quota(&self) -> i64 {
         if self.unlimited() {
@@ -434,7 +454,7 @@ pub fn api_error(v: &Value) -> Option<WsError> {
     Some(match code {
         701 => WsError::SessionInvalid,
         702 => WsError::BadCredentials,
-        703 | 706 => WsError::Disabled(msg),
+        703 | 706 | 1700 => WsError::Disabled(msg),
         707 => WsError::RateLimited,
         1313 => WsError::KeyLimit,
         1340 => WsError::Need2fa,
@@ -481,6 +501,7 @@ pub fn parse_session(v: &Value) -> std::result::Result<(String, SessionInfo), Ws
         last_reset: s("last_reset"),
         premium_expiry: s("premium_expiry_date"),
         loc_hash: s("loc_hash"),
+        status: d.get("status").map(int).unwrap_or(1),
     };
     Ok((s("session_auth_hash"), info))
 }
@@ -1409,6 +1430,11 @@ impl Api {
                 Stored::clear_files();
                 Err(WsError::SessionInvalid)
             }
+            Err(WsError::Disabled(m)) => {
+                // Keep windscribe.json for single-account error context while flagging vault entry.
+                crate::wsaccounts::mark_invalid_active();
+                Err(WsError::Disabled(m))
+            }
             Err(e) => Err(e),
         }
     }
@@ -1449,9 +1475,7 @@ impl Api {
     /// Register our public key (once) and fetch the parameters for `dc_id`.
     pub async fn wg_config(&self, dc_id: i64) -> Result<WgConfig> {
         let mut st = Stored::load().ok_or(WsError::NotLoggedIn)?;
-        if st.info.exhausted() {
-            return Err(WsError::QuotaExceeded.into());
-        }
+        st.info.check_usable()?;
         let inv = self.inventory(false).await?;
         let dc_id = inv
             .pick_dc(dc_id, st.info.is_premium)
@@ -1514,7 +1538,9 @@ impl Api {
             .await;
         let connect = match v.and_then(|v| parse_wg_connect(&v)) {
             Ok(c) => c,
-            Err(WsError::SessionInvalid) => return Err(WsError::SessionInvalid.into()),
+            Err(e @ (WsError::SessionInvalid | WsError::Disabled(_) | WsError::QuotaExceeded)) => {
+                return Err(e.into());
+            }
             // a refused connect still leaves enough to build from the inventory
             Err(e) => {
                 log::warn(TAG, &format!("WgConfigs/connect: {e}; using the inventory"));
@@ -1979,9 +2005,7 @@ impl Api {
     /// IKEv2 parameters for `dc_id` (same account / quota rules as [`Api::wg_config`]).
     pub async fn ike_config(&self, dc_id: i64) -> Result<IkeConfig> {
         let st = Stored::load().ok_or(WsError::NotLoggedIn)?;
-        if st.info.exhausted() {
-            return Err(WsError::QuotaExceeded.into());
-        }
+        st.info.check_usable()?;
         let inv = self.inventory(false).await?;
         let dc_id = inv
             .pick_dc(dc_id, st.info.is_premium)
@@ -2034,6 +2058,8 @@ pub fn public_view() -> Value {
             "email_confirmed": s.info.email_status != 0,
             "usage": usage_line(&s.info),
             "exhausted": s.info.exhausted(),
+            "disabled": s.info.suspended(),
+            "status": s.info.status,
         }),
     }
 }
@@ -2122,6 +2148,7 @@ mod tests {
         assert_eq!(e(701), WsError::SessionInvalid);
         assert_eq!(e(1313), WsError::KeyLimit);
         assert_eq!(e(706), WsError::Disabled("m".into()));
+        assert_eq!(e(1700), WsError::Disabled("m".into()));
         assert!(matches!(e(9999), WsError::Api(9999, _)));
         assert_eq!(
             api_error(&json!({"errorCode": 1337, "errorMessage": "Captcha required"})),
@@ -2679,6 +2706,16 @@ mod tests {
         assert_eq!(parse_session(&bad), Err(WsError::BadCredentials));
         let tfa = serde_json::json!({"errorCode": 1340});
         assert_eq!(parse_session(&tfa), Err(WsError::Need2fa));
+        let mut suspended = v.clone();
+        suspended["data"]["status"] = serde_json::json!(2);
+        let (_, susp_info) = parse_session(&suspended).unwrap();
+        assert_eq!(susp_info.status, 2);
+        assert!(susp_info.suspended());
+        assert!(susp_info.unusable());
+        assert!(matches!(
+            susp_info.check_usable(),
+            Err(WsError::Disabled(_))
+        ));
     }
 
     #[test]

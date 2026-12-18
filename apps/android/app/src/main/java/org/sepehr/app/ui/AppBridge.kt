@@ -111,6 +111,18 @@ class AppBridge(
                         }
                         return@execute
                     }
+                    "request_vpn_perm" -> {
+                        activity.runOnUiThread {
+                            activity.requestVpnPermissionOnly { ok, err ->
+                                if (ok) {
+                                    reply(callId, true, JSONObject().put("vpn_ready", true), null)
+                                } else {
+                                    reply(callId, false, null, err ?: "VPN consent cancelled")
+                                }
+                            }
+                        }
+                        return@execute
+                    }
                 }
 
                 val rawResp = when (cmd) {

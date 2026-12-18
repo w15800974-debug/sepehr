@@ -52,11 +52,15 @@ class MainActivity : AppCompatActivity() {
             pendingSettingsJson = null
             val granted = result.resultCode == Activity.RESULT_OK || VpnService.prepare(this) == null
             if (granted) {
-                val started = runCatching { SepehrVpnService.start(this, settings) }
-                if (started.isSuccess) {
+                if (settings == PREPARE_ONLY_SENTINEL) {
                     cb?.invoke(true, null)
                 } else {
-                    cb?.invoke(false, started.exceptionOrNull()?.message ?: "Failed to start VPN service")
+                    val started = runCatching { SepehrVpnService.start(this, settings) }
+                    if (started.isSuccess) {
+                        cb?.invoke(true, null)
+                    } else {
+                        cb?.invoke(false, started.exceptionOrNull()?.message ?: "Failed to start VPN service")
+                    }
                 }
             } else {
                 cb?.invoke(false, "VPN permission was refused by user")
@@ -92,7 +96,9 @@ class MainActivity : AppCompatActivity() {
 
         ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { v, insets ->
             val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
             )
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
@@ -225,6 +231,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    fun requestVpnPermissionOnly(callback: (Boolean, String?) -> Unit) {
+        val intent = VpnService.prepare(this)
+        if (intent == null) {
+            callback(true, null)
+            notifyWebViewResume()
+            return
+        }
+        if (pendingVpnCallback != null) {
+            callback(false, "VPN permission dialog is already open")
+            return
+        }
+        pendingSettingsJson = PREPARE_ONLY_SENTINEL
+        pendingVpnCallback = callback
+        val launched = runCatching { vpnConsentLauncher.launch(intent) }
+        if (launched.isFailure) {
+            pendingSettingsJson = null
+            pendingVpnCallback = null
+            callback(
+                false,
+                launched.exceptionOrNull()?.message ?: "Unable to open VPN permission dialog"
+            )
+        }
+    }
+
     fun requestNotificationPermissionIfNeeded(callback: (Boolean) -> Unit) {
         if (pendingNotifCallback != null) {
             callback(isNotificationAllowed(this))
@@ -297,6 +327,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val PREFS_NAME = "sepehr_prefs"
         private const val KEY_ASKED_NOTIF_PERM = "asked_notif_perm"
+        private const val PREPARE_ONLY_SENTINEL = "__SEPEHR_PREPARE_ONLY__"
 
         fun isNotificationAllowed(context: Context): Boolean {
             if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {

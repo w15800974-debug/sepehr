@@ -21,6 +21,10 @@ inputs:
     description: Key password (defaults to keystore-pass)
     required: false
     default: ""
+  require-signing:
+    description: Fail instead of falling back to an ephemeral keystore if signing inputs are unset
+    required: false
+    default: "false"
 runs:
   using: composite
   steps:
@@ -98,12 +102,13 @@ runs:
       with:
         gradle-version: "8.10.2"
 
-    - name: Check Android mobile UI & sepehr-android unit tests
+    - name: Check Android mobile UI & core unit tests
       shell: bash
       run: |
         node --check apps/android/app/src/main/assets/ui/app.js
         node --check apps/android/app/src/main/assets/ui/i18n.js
         node apps/android/app/src/main/assets/ui/check.js
+        cargo test --locked -p sepehr-core -- ikecrypto ikestack wsproto wsmode
         cargo test --locked -p sepehr-android
 
     - name: Build native Android libraries (Aether, Psiphon, hev-socks5-tunnel, sepehr-android)
@@ -119,6 +124,7 @@ runs:
         SEPEHR_KEYSTORE_PASS: ${{ inputs.keystore-pass }}
         SEPEHR_KEY_ALIAS: ${{ inputs.key-alias }}
         SEPEHR_KEY_PASS: ${{ inputs.key-pass }}
+        REQUIRE_SIGNING: ${{ inputs.require-signing }}
       run: |
         KS_FILE="$RUNNER_TEMP/sepehr-release.jks"
         if [ -n "$SEPEHR_KEYSTORE_B64" ] && [ -n "$SEPEHR_KEYSTORE_PASS" ] && [ -n "$SEPEHR_KEY_ALIAS" ]; then
@@ -126,8 +132,11 @@ runs:
           PASS="$SEPEHR_KEYSTORE_PASS"
           ALIAS="$SEPEHR_KEY_ALIAS"
           KPASS="${SEPEHR_KEY_PASS:-$SEPEHR_KEYSTORE_PASS}"
+        elif [ "$REQUIRE_SIGNING" = "true" ]; then
+          echo "ERROR: SEPEHR_KEYSTORE_* secrets are required for signed release builds." >&2
+          exit 1
         else
-          echo "SEPEHR_KEYSTORE_* secrets not set; generating ephemeral release keystore so APK is installable on real devices."
+          echo "SEPEHR_KEYSTORE_* secrets not set; generating ephemeral release keystore so PR APK is installable for testing."
           PASS="sepehr-ci-release"
           ALIAS="sepehr"
           KPASS="$PASS"
@@ -161,6 +170,10 @@ runs:
           test -s "$src"
           cp "$src" "$dst"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$dst"
+          if unzip -l "$dst" | grep -q "libboringtun.so"; then
+            echo "ERROR: unexpected libboringtun.so inside $dst" >&2
+            exit 1
+          fi
         done
         rm -f "${SEPEHR_KEYSTORE_PATH:-}"
         ( cd "$OUT" && sha256sum *.apk > SHA256SUMS-android.txt )

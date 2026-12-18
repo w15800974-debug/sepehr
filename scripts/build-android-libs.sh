@@ -114,10 +114,23 @@ copy_cxx_runtime() {
 copy_cxx_runtime "arm64-v8a"   "aarch64-linux-android"
 copy_cxx_runtime "armeabi-v7a" "arm-linux-androideabi"
 copy_cxx_runtime "x86_64"      "x86_64-linux-android"
+
+# Drop any stray .so artifacts (such as broken cdylib remnants like libboringtun.so)
+for abi in arm64-v8a armeabi-v7a x86_64; do
+  find "$JNI_DIR/$abi" -maxdepth 1 -name '*.so' \
+    ! \( -name 'libaether.so' -o -name 'libpsiphon.so' -o -name 'libhev_socks5_tunnel.so' -o -name 'libsepehr_android.so' -o -name 'libc++_shared.so' \) \
+    -print -delete
+done
 echo "::endgroup::"
 
 echo "::group::Verifying and stripping Android native binaries"
 for abi in arm64-v8a armeabi-v7a x86_64; do
+  extra_so="$(find "$JNI_DIR/$abi" -maxdepth 1 -name '*.so' \
+    ! \( -name 'libaether.so' -o -name 'libpsiphon.so' -o -name 'libhev_socks5_tunnel.so' -o -name 'libsepehr_android.so' -o -name 'libc++_shared.so' \))"
+  if [ -n "$extra_so" ]; then
+    echo "Unexpected extra .so in $abi: $extra_so" >&2
+    exit 1
+  fi
   test -s "$JNI_DIR/$abi/libc++_shared.so"
   for f in libaether.so libpsiphon.so libhev_socks5_tunnel.so libsepehr_android.so; do
     p="$JNI_DIR/$abi/$f"

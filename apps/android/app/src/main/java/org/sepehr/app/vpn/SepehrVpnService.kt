@@ -26,13 +26,22 @@ import org.sepehr.app.SepehrApp
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class SepehrVpnService : VpnService() {
     private val lifecycleLock = Any()
+    private val controlExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "sepehr-vpn-ctrl")
+    }
     private val running = AtomicBoolean(false)
     private val generation = AtomicLong(0L)
+    @Volatile
+    private var wantRunning: Boolean = false
+    @Volatile
+    private var activeStartGen: Long = 0L
     private var workerThread: Thread? = null
     private var notifThread: Thread? = null
     private var tunInterface: ParcelFileDescriptor? = null
@@ -48,52 +57,62 @@ class SepehrVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopVpn()
+            val stopGen = synchronized(lifecycleLock) {
+                wantRunning = false
+                generation.incrementAndGet()
+            }
+            stopVpn(stopGen)
             return START_NOT_STICKY
         }
 
         val settingsJson = intent?.getStringExtra(EXTRA_SETTINGS_JSON).orEmpty()
+        currentLanguage = readLanguage(settingsJson)
         enterForeground(initialConnectingTitle(), "")
 
         if (VpnService.prepare(this) != null) {
             synchronized(lifecycleLock) {
+                wantRunning = false
                 val gen = generation.incrementAndGet()
                 stopSelfSafeLocked(gen)
             }
             return START_NOT_STICKY
         }
 
-        synchronized(lifecycleLock) {
+        val startGen = synchronized(lifecycleLock) {
+            wantRunning = true
             val gen = generation.incrementAndGet()
-            if (running.compareAndSet(false, true)) {
+            running.set(true)
+            if (netCallback == null) {
                 registerNetworkCallback()
-                startWorker(settingsJson, gen)
-                startNotificationUpdater(gen)
-            } else {
-                Thread({
-                    currentLanguage = readLanguage(settingsJson)
-                    NativeCore.startSession(settingsJson)
-                }, "sepehr-vpn-restart").start()
+            }
+            startWorkerIfNeededLocked()
+            startNotificationUpdaterIfNeededLocked()
+            gen
+        }
+        controlExecutor.execute {
+            synchronized(lifecycleLock) {
+                if (!wantRunning || generation.get() != startGen) return@execute
+            }
+            currentLanguage = readLanguage(settingsJson)
+            val startRes = NativeCore.startSession(settingsJson)
+            val ok = runCatching { JSONObject(startRes).optBoolean("ok", false) }.getOrDefault(false)
+            synchronized(lifecycleLock) {
+                if (!ok) {
+                    if (!wantRunning || generation.get() == startGen) {
+                        wantRunning = false
+                        stopSelfSafeLocked(generation.get())
+                    }
+                } else if (wantRunning && generation.get() == startGen) {
+                    activeStartGen = startGen
+                }
             }
         }
         return START_STICKY
     }
 
-    private fun startWorker(initialSettingsJson: String, initialGen: Long) {
+    private fun startWorkerIfNeededLocked() {
+        if (workerThread?.isAlive == true) return
         workerThread = Thread({
-            var myGen = initialGen
-            currentLanguage = readLanguage(initialSettingsJson)
-            val startRes = NativeCore.startSession(initialSettingsJson)
-            val ok = runCatching { JSONObject(startRes).optBoolean("ok", false) }.getOrDefault(false)
-            if (!ok) {
-                synchronized(lifecycleLock) {
-                    if (generation.get() == myGen) {
-                        stopSelfSafeLocked(myGen)
-                    }
-                }
-                return@Thread
-            }
-
             while (running.get()) {
                 val ev = NativeCore.awaitTunEvent(2500)
                 when {
@@ -109,11 +128,13 @@ class SepehrVpnService : VpnService() {
                     ev == "exit" -> {
                         closeTunInterface()
                         val shouldExit = synchronized(lifecycleLock) {
-                            if (generation.get() == myGen) {
-                                stopSelfSafeLocked(myGen)
+                            val cur = generation.get()
+                            val unexpectedExit = wantRunning && activeStartGen == cur
+                            if (!wantRunning || unexpectedExit) {
+                                wantRunning = false
+                                stopSelfSafeLocked(cur)
                                 true
                             } else {
-                                myGen = generation.get()
                                 false
                             }
                         }
@@ -122,14 +143,16 @@ class SepehrVpnService : VpnService() {
                 }
             }
             synchronized(lifecycleLock) {
-                if (generation.get() == myGen && running.get()) {
-                    stopSelfSafeLocked(myGen)
+                workerThread = null
+                if (!wantRunning && running.get()) {
+                    stopSelfSafeLocked(generation.get())
                 }
             }
         }, "sepehr-vpn-loop").apply { start() }
     }
 
-    private fun startNotificationUpdater(expectedGen: Long) {
+    private fun startNotificationUpdaterIfNeededLocked() {
+        if (notifThread?.isAlive == true) return
         notifThread = Thread({
             var lastPhase = ""
             while (running.get()) {
@@ -146,7 +169,7 @@ class SepehrVpnService : VpnService() {
                         }
                     }
                 }
-                if (generation.get() != expectedGen && !running.get()) {
+                if (!running.get()) {
                     break
                 }
                 try {
@@ -430,16 +453,15 @@ class SepehrVpnService : VpnService() {
         return readBootstrapSettings().optString("lang", "fa")
     }
 
-    private fun stopVpn() {
-        val targetGen = synchronized(lifecycleLock) { generation.get() }
-        Thread({
+    private fun stopVpn(targetGen: Long) {
+        controlExecutor.execute {
             NativeCore.stopSession()
             synchronized(lifecycleLock) {
-                if (generation.get() == targetGen) {
+                if (!wantRunning && generation.get() == targetGen) {
                     stopSelfSafeLocked(targetGen)
                 }
             }
-        }, "sepehr-vpn-stop").start()
+        }
     }
 
     private fun stopSelfSafeLocked(expectedGen: Long) {
@@ -457,26 +479,39 @@ class SepehrVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        val targetGen = synchronized(lifecycleLock) { generation.get() }
-        Thread({
+        val targetGen = synchronized(lifecycleLock) {
+            wantRunning = false
+            generation.incrementAndGet()
+        }
+        controlExecutor.execute {
             NativeCore.onVpnRevoked()
             synchronized(lifecycleLock) {
-                if (generation.get() == targetGen) {
+                if (!wantRunning && generation.get() == targetGen) {
                     stopSelfSafeLocked(targetGen)
                 }
             }
-        }, "sepehr-vpn-revoke").start()
+        }
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        synchronized(lifecycleLock) {
+        val needStop = synchronized(lifecycleLock) {
+            val prevWant = wantRunning
+            wantRunning = false
+            generation.incrementAndGet()
             running.set(false)
             notifThread?.interrupt()
             notifThread = null
+            workerThread?.interrupt()
+            workerThread = null
             unregisterNetworkCallback()
             closeTunInterface()
+            prevWant
         }
+        if (needStop) {
+            runCatching { controlExecutor.execute { NativeCore.stopSession() } }
+        }
+        controlExecutor.shutdown()
         super.onDestroy()
     }
 

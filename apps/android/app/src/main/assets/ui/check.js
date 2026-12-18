@@ -66,6 +66,10 @@ if (/drop-shadow\(/i.test(cssClean)) fail("No drop-shadow() in WebView CSS");
 if (/background-attachment\s*:\s*fixed/i.test(cssClean)) fail("No background-attachment: fixed");
 if (/stroke-dashoffset/i.test(cssClean)) fail("No stroke-dashoffset animation");
 if (/<select[\s>]/i.test(html)) fail("No native <select> in mobile UI");
+if (!/\[hidden\]\s*\{[^}]*display:\s*none\s*!important/.test(cssClean)) {
+  fail("style.css must define [hidden] { display: none !important; } so flex banners hide properly");
+}
+if (!htmlIds.has("ws-proto")) fail("index.html missing #ws-proto selector");
 
 // 5. Required bundled offline assets (fonts & flags)
 for (const f of ["OFL.txt", "Vazirmatn-Regular.woff2", "Vazirmatn-Medium.woff2", "Vazirmatn-Bold.woff2"]) {

@@ -507,7 +507,25 @@ fn notice(tx: &watch::Sender<Status>, msg: String) {
     });
 }
 
-/// Is the active Windscribe account out of data while another saved account still has some?
+/// Pure verdict for mid-session account failover (`quota`, `status = 2`, `1700`, `701`).
+pub(crate) fn session_check_needs_switch(
+    res: &std::result::Result<crate::windscribe::Stored, crate::windscribe::WsError>,
+    vault: &crate::wsaccounts::Vault,
+) -> bool {
+    use crate::windscribe::WsError;
+    match res {
+        Ok(st) => {
+            let id = crate::wsaccounts::id_for(&st.auth_hash);
+            st.info.unusable() && vault.next_usable(&id).is_some()
+        }
+        Err(WsError::SessionInvalid | WsError::Disabled(_)) => {
+            vault.next_usable(&vault.active).is_some()
+        }
+        Err(_) => false,
+    }
+}
+
+/// Is the active Windscribe account out of data or disabled while another saved account is usable?
 /// One API request; any failure answers `false` (never reconnect on a guess).
 async fn wsaccounts_need_switch(bridge_or_stage1: SocketAddr) -> bool {
     let api = crate::windscribe::Api::for_bridge(false, Some(bridge_or_stage1));
@@ -516,11 +534,11 @@ async fn wsaccounts_need_switch(bridge_or_stage1: SocketAddr) -> bool {
         return false;
     }
     match tokio::time::timeout(Duration::from_secs(15), api.status()).await {
-        Ok(Ok(st)) => {
-            let id = crate::wsaccounts::id_for(&st.auth_hash);
-            st.info.exhausted() && crate::wsaccounts::Vault::load().next_usable(&id).is_some()
+        Ok(res) => {
+            let v = crate::wsaccounts::Vault::load();
+            session_check_needs_switch(&res, &v)
         }
-        _ => false,
+        Err(_) => false,
     }
 }
 
@@ -990,7 +1008,7 @@ async fn hot_add_windscribe(
         cfg: cfg.with_port(port),
         kernel: false,
         relay,
-        user: Some(user),
+        user: Some(user.into_inner()),
         port,
         location: cfg.host.clone(),
         ike: false,
@@ -1221,12 +1239,15 @@ async fn monitor(
                         return Exit::Reconnect("Aether stopped unexpectedly".into());
                     }
                 }
-                if let Some(u) = live.ws.as_ref().and_then(|w| w.user.as_ref()) {
-                    if !u.is_alive() {
-                        return Exit::Reconnect("the WireGuard engine stopped unexpectedly".into());
-                    }
-                    if u.handshake_age().map(|a| a.as_secs() > wsmode::STALE_SECS).unwrap_or(false) {
-                        return Exit::Reconnect("Windscribe stopped answering (stale WireGuard handshake)".into());
+                if let Some(ws) = live.ws.as_ref() {
+                    if let Some(u) = ws.user.as_ref() {
+                        let eng = if ws.ike { "IKEv2" } else { "WireGuard" };
+                        if !u.is_alive() {
+                            return Exit::Reconnect(format!("the {eng} engine stopped unexpectedly"));
+                        }
+                        if u.handshake_age().map(|a| a.as_secs() > wsmode::STALE_SECS).unwrap_or(false) {
+                            return Exit::Reconnect(format!("Windscribe stopped answering (stale {eng} handshake)"));
+                        }
                     }
                 }
                 if let Some(p) = live.psiphon.as_mut() {
@@ -1247,7 +1268,10 @@ async fn monitor(
                     && n % 300 == 150
                     && wsaccounts_need_switch(ws_proxy).await
                 {
-                    return Exit::Reconnect("the Windscribe account ran out of data: switching account".into());
+                    return Exit::Reconnect(
+                        "the Windscribe account is out of data or disabled: switching account"
+                            .into(),
+                    );
                 }
                 // TUN: hev-socks5-tunnel or the helper lease died -> do not claim "connected"
                 // IKEv2 is asked more often: a server that drops the SA quietly carries nothing
@@ -2746,5 +2770,59 @@ mod tests {
         assert!(keep_direct_for_ws(ip, true, true).is_empty());
         assert!(keep_direct_for_ws(ip, false, false).is_empty());
         assert!(keep_direct_for_ws(ip, false, true).is_empty());
+    }
+
+    #[test]
+    fn session_switch_triggers_on_quota_status2_and_error_1700() {
+        use crate::windscribe::{SessionInfo, Stored, WsError};
+        use crate::wsaccounts::{id_for, Account, Kind, Vault};
+
+        let make_acc = |hash: &str, status: i64, used: i64, max: i64| Account {
+            id: id_for(hash),
+            kind: Kind::Hashed,
+            stored: Stored {
+                auth_hash: hash.into(),
+                username: "u".into(),
+                info: SessionInfo {
+                    status,
+                    traffic_used: used,
+                    traffic_max: max,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            invalid: false,
+            exhausted_at: 0,
+        };
+
+        let active = make_acc("aaaaaaaaaaaaaaaaaaaa", 1, 0, 10 << 30);
+        let backup = make_acc("bbbbbbbbbbbbbbbbbbbb", 1, 0, 10 << 30);
+        let vault = Vault {
+            active: active.id.clone(),
+            accounts: vec![active.clone(), backup],
+        };
+
+        // status = 2 (expired/banned) triggers switch
+        let mut st2 = active.stored.clone();
+        st2.info.status = 2;
+        assert!(session_check_needs_switch(&Ok(st2), &vault));
+
+        // errorCode 1700 / Disabled triggers switch
+        assert!(session_check_needs_switch(
+            &Err(WsError::Disabled("1700".into())),
+            &vault
+        ));
+
+        // network hiccup must never trigger switch
+        assert!(!session_check_needs_switch(
+            &Err(WsError::Network("timeout".into())),
+            &vault
+        ));
+
+        // active status=1 with quota remaining does not switch
+        assert!(!session_check_needs_switch(
+            &Ok(active.stored.clone()),
+            &vault
+        ));
     }
 }

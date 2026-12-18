@@ -132,9 +132,9 @@ impl Vault {
         id
     }
 
-    /// Does the account still have data (or is it unlimited)? Unknown usage counts as usable.
+    /// Does the account still have data and active status (not invalid/banned/expired)?
     pub fn usable(a: &Account) -> bool {
-        !a.invalid && !a.stored.info.exhausted()
+        !a.invalid && !a.stored.info.unusable()
     }
 
     /// The next account to use after `current`: the first usable one in list order after it,
@@ -298,6 +298,8 @@ pub fn public_list() -> Value {
                 "traffic_used": i.traffic_used,
                 "traffic_max": i.quota(),
                 "exhausted": i.exhausted(),
+                "disabled": i.suspended(),
+                "status": i.status,
                 "invalid": a.invalid,
                 "active": a.id == v.active,
                 "email": i.email,
@@ -335,7 +337,10 @@ pub async fn refresh_all(api: &crate::windscribe::Api) -> usize {
                     0
                 };
             }
-            Err(crate::windscribe::WsError::SessionInvalid) => {
+            Err(
+                crate::windscribe::WsError::SessionInvalid
+                | crate::windscribe::WsError::Disabled(_),
+            ) => {
                 a.invalid = true;
                 failed += 1;
             }
@@ -412,10 +417,13 @@ mod tests {
         v.accounts.push(dead);
         v.accounts
             .push(acct("dddddddddddddddddddd", 5 * gb, 10 * gb, false));
+        let mut susp = acct("eeeeeeeeeeeeeeeeeeee", 0, 10 * gb, false);
+        susp.stored.info.status = 2;
+        v.accounts.push(susp);
         let cur = id_for("aaaaaaaaaaaaaaaaaaaa");
-        // b has 9 GB left, d has 5 GB left: b wins
+        // b has 9 GB left, d has 5 GB left, e has status=2 (suspended): b wins
         assert_eq!(v.next_usable(&cur), Some(id_for("bbbbbbbbbbbbbbbbbbbb")));
-        // from b: a (exhausted) and c (invalid) are skipped, d is the only other one
+        // from b: a (exhausted), c (invalid), and e (status=2) are skipped, d wins
         assert_eq!(
             v.next_usable(&id_for("bbbbbbbbbbbbbbbbbbbb")),
             Some(id_for("dddddddddddddddddddd"))
@@ -499,6 +507,7 @@ mod tests {
         use crate::windscribe::WsError;
         assert!(is_account_limit(&WsError::QuotaExceeded.into()));
         assert!(is_account_limit(&WsError::SessionInvalid.into()));
+        assert!(is_account_limit(&WsError::Disabled("1700".into()).into()));
         assert!(!is_account_limit(&WsError::Network("x".into()).into()));
         assert!(!is_account_limit(&anyhow::anyhow!("no server")));
     }

@@ -102,6 +102,7 @@ html, body {
 .ic.acc { color: var(--accent); }
 .ic.down { color: var(--accent); }
 .ic.up { color: var(--accent2); }
+[hidden] { display: none !important; }
 
 .app-shell {
   display: flex;
@@ -197,11 +198,12 @@ html, body {
 
 /* Banner */
 .banner {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
   padding: 10px 12px; border-radius: var(--radius-md);
   background: var(--warn-soft); border: 1px solid rgba(245, 158, 11, 0.35);
   color: var(--text); font-size: 12.5px; font-weight: 500;
 }
+.banner span { flex: 1; min-width: 140px; }
 .banner.info {
   background: var(--accent2-soft); border-color: rgba(56, 189, 248, 0.3);
 }
@@ -393,8 +395,10 @@ html, body {
 .badge.free { background: var(--field); color: var(--text-2); }
 .pill-mini {
   padding: 3px 9px; border-radius: 999px; background: var(--field);
-  border: 1px solid var(--border); font-size: 11px; color: var(--text-2);
+  border: 1px solid var(--border); font-size: 11px; font-weight: 600; color: var(--text-2);
 }
+.pill-mini.ok { background: var(--ok-soft); border-color: rgba(16, 217, 129, 0.3); color: var(--ok); }
+.pill-mini.warn { background: var(--warn-soft); border-color: rgba(245, 158, 11, 0.35); color: var(--warn); }
 
 .btn {
   min-height: 40px; padding: 0 14px; border-radius: 12px; border: 1px solid transparent;
@@ -463,18 +467,19 @@ input.bad { border-color: var(--bad); }
 .sw-item b { display: block; font-size: 13px; }
 .sw-item small { display: block; font-size: 11.5px; color: var(--text-2); }
 
-.seg2, .seg4, .seg-wrap {
+.seg2, .seg3, .seg4, .seg-wrap {
   display: grid; gap: 6px; margin-top: 6px;
 }
 .seg2 { grid-template-columns: 1fr 1fr; }
+.seg3 { grid-template-columns: repeat(3, 1fr); }
 .seg4 { grid-template-columns: repeat(4, 1fr); }
 .seg-wrap { grid-template-columns: repeat(auto-fit, minmax(72px, 1fr)); }
-.seg2 button, .seg4 button, .seg-wrap button {
+.seg2 button, .seg3 button, .seg4 button, .seg-wrap button {
   min-height: 38px; padding: 6px 8px; border-radius: 10px;
   border: 1px solid var(--border); background: var(--field); color: var(--text-2);
   font: inherit; font-size: 12px; font-weight: 700; cursor: pointer;
 }
-.seg2 button.on, .seg4 button.on, .seg-wrap button.on {
+.seg2 button.on, .seg3 button.on, .seg4 button.on, .seg-wrap button.on {
   background: var(--accent-soft); border-color: var(--accent); color: var(--accent);
 }
 
@@ -535,7 +540,9 @@ input.bad { border-color: var(--bad); }
   padding: 9px 10px; border-radius: 12px; background: var(--surf-2); border: 1px solid var(--border);
 }
 .acct-row.sel { border-color: var(--accent); }
-.acct-btns { display: flex; gap: 5px; flex-wrap: wrap; }
+.acct-row .nm { min-width: 0; }
+.acct-row .nm b, .acct-row .nm small { display: block; overflow: hidden; text-overflow: ellipsis; }
+.acct-btns { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
 
 .cap-box, .created-box {
   margin-top: 10px; padding: 12px; border-radius: 14px;

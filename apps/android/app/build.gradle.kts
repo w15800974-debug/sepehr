@@ -13,8 +13,8 @@ android {
         applicationId = "org.sepehr.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 101
-        versionName = "0.10.1"
+        versionCode = 1020
+        versionName = "0.10.2"
     }
 
     val ksPath = System.getenv("SEPEHR_KEYSTORE_PATH")
@@ -86,6 +86,22 @@ android {
     lint {
         abortOnError = false
         checkReleaseBuilds = false
+    }
+}
+
+val abiVersionOffsets = mapOf(
+    "armeabi-v7a" to 1,
+    "arm64-v8a" to 2,
+    "x86_64" to 3
+)
+androidComponents {
+    onVariants { variant ->
+        variant.outputs.forEach { output ->
+            val abi = output.filters.find {
+                it.filterType == com.android.build.api.variant.FilterConfiguration.FilterType.ABI
+            }?.identifier
+            output.versionCode.set(1020 + (abiVersionOffsets[abi] ?: 0))
+        }
     }
 }
 

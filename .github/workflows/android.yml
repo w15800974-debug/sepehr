@@ -39,6 +39,7 @@ jobs:
           keystore-pass: ${{ secrets.SEPEHR_KEYSTORE_PASS }}
           key-alias: ${{ secrets.SEPEHR_KEY_ALIAS }}
           key-pass: ${{ secrets.SEPEHR_KEY_PASS }}
+          require-signing: ${{ github.event_name != 'pull_request' }}
       - uses: actions/upload-artifact@v4
         with:
           name: sepehr-android-apks

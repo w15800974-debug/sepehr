@@ -101,7 +101,7 @@
           <span class="brand-mark"><svg class="ic" viewBox="0 0 24 24"><use href="#i-logo" /></svg></span>
           <div class="brand-tx">
             <strong data-i18n="app_name">سپهر</strong>
-            <small id="ver" dir="ltr">0.10.1 · Android</small>
+            <small id="ver" dir="ltr">0.10.2 · Android</small>
           </div>
         </div>
         <div class="top-acts">
@@ -595,6 +595,13 @@
                   <button type="button" role="radio" data-v="direct" data-i18n="ws_clean_direct">مستقیم (سریع‌تر)</button>
                   <button type="button" role="radio" data-v="aether" data-i18n="ws_clean_aether">از داخل اتر</button>
                 </div>
+                <div class="field-label mt8" data-i18n="ws_proto">پروتکل ویندسکرایب</div>
+                <div id="ws-proto" class="seg3" role="radiogroup">
+                  <button type="button" role="radio" data-v="auto" data-i18n="ws_proto_auto">خودکار (Auto)</button>
+                  <button type="button" role="radio" data-v="wireguard">WireGuard</button>
+                  <button type="button" role="radio" data-v="ikev2">IKEv2</button>
+                </div>
+                <p id="ws-proto-hint" class="sub mt4" data-i18n="ws_proto_hint">در حالت خودکار هر دو پروتکل تست می‌شوند؛ در صورت بسته بودن WireGuard از IKEv2 داخلی استفاده می‌شود.</p>
                 <div class="field-label mt8" data-i18n="ws_port">پورت WireGuard</div>
                 <div id="ws-port" class="seg-wrap" role="radiogroup"></div>
                 <div class="field-label mt8" data-i18n="ws_dns">DNS اختصاصی ویندسکرایب</div>
@@ -618,6 +625,7 @@
             </div>
             <div class="btn-pair mt8">
               <button id="btn-open-vpn-settings" type="button" class="btn ghost grow" data-i18n="open_always_on">تنظیمات Always-On VPN</button>
+              <button id="btn-req-vpn-2" type="button" class="btn ghost" hidden data-i18n="vpn_perm_allow">تأیید مجوز VPN</button>
               <button id="btn-req-notif-2" type="button" class="btn ghost" hidden data-i18n="notif_allow">مجوز اعلان</button>
             </div>
 

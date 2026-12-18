@@ -41,6 +41,19 @@ impl Protocol {
     }
 }
 
+/// Whether an IKEv2 engine is available on this platform (native userspace engine
+/// on Android; strongSwan's `swanctl` on Linux).
+pub fn ike_engine_available() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        strongswan_installed()
+    }
+}
+
 /// Is strongSwan's `swanctl` installed? (`sbin` is often missing from a user's `PATH`.)
 pub fn strongswan_installed() -> bool {
     #[cfg(target_os = "android")]
@@ -218,10 +231,10 @@ pub fn is_probe_answer(reply: &[u8], spi: &[u8; 8]) -> bool {
     reply.len() >= 28 && &reply[..8] == spi && reply[18] == 34 && reply[19] & 0x20 != 0
 }
 
-/// Round trip of an `IKE_SA_INIT` to `ip:500` in ms; `None` if nothing answers within `wait`.
+/// Round trip of an `IKE_SA_INIT` to `ip:500` (with UDP/4500 Non-ESP fallback when
+/// port 500 is blocked) in ms; `None` if nothing answers within `wait`.
 pub async fn probe_ike(ip: Ipv4Addr, wait: Duration) -> Option<u64> {
     let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
-    sock.connect(SocketAddr::from((ip, IKE_PORT))).await.ok()?;
     let mut rnd = vec![0u8; 8 + 256 + 32];
     {
         use std::io::Read;
@@ -231,12 +244,18 @@ pub async fn probe_ike(ip: Ipv4Addr, wait: Duration) -> Option<u64> {
             .ok()?;
     }
     let (pkt, spi) = ike_sa_init_probe(&rnd);
+    let mut natt_pkt = Vec::with_capacity(4 + pkt.len());
+    natt_pkt.extend_from_slice(&[0u8; 4]);
+    natt_pkt.extend_from_slice(&pkt);
     let t0 = Instant::now();
     let mut buf = vec![0u8; 2048];
     let deadline = t0 + wait;
-    // one retransmission after a third of the time (UDP loses packets)
+    // Try UDP/500 first; on retry also probe UDP/4500 (carriers often block 500).
     for step in 0..2 {
-        sock.send(&pkt).await.ok()?;
+        let _ = sock.send_to(&pkt, SocketAddr::from((ip, IKE_PORT))).await;
+        if step > 0 {
+            let _ = sock.send_to(&natt_pkt, SocketAddr::from((ip, 4500))).await;
+        }
         let slice = if step == 0 {
             wait / 3
         } else {
@@ -245,9 +264,16 @@ pub async fn probe_ike(ip: Ipv4Addr, wait: Duration) -> Option<u64> {
         let until = Instant::now() + slice;
         while Instant::now() < until {
             let left = until.saturating_duration_since(Instant::now());
-            match tokio::time::timeout(left, sock.recv(&mut buf)).await {
-                Ok(Ok(n)) if is_probe_answer(&buf[..n], &spi) => {
-                    return Some(t0.elapsed().as_millis() as u64);
+            match tokio::time::timeout(left, sock.recv_from(&mut buf)).await {
+                Ok(Ok((n, from))) if from.ip() == ip => {
+                    let body = if from.port() == 4500 && n >= 4 && buf[..4] == [0, 0, 0, 0] {
+                        &buf[4..n]
+                    } else {
+                        &buf[..n]
+                    };
+                    if is_probe_answer(body, &spi) {
+                        return Some(t0.elapsed().as_millis() as u64);
+                    }
                 }
                 Ok(Ok(_)) => continue,
                 _ => break,

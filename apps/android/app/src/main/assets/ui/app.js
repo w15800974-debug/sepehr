@@ -72,7 +72,8 @@
     [/the account hash is not valid/i, "هَش حساب معتبر نیست (حداقل ۳۲ حرف و عدد انگلیسی)."],
     [/Windscribe account switched automatically to (.+)/i, (m) => "حساب ویندسکرایب به «" + m[1] + "» تغییر کرد."],
     [/the Windscribe account ran out of data/i, "حجم حساب ویندسکرایب تمام شد؛ رفتن به حساب بعدی…"],
-    [/no other Windscribe account has data left/i, "حساب دیگری با حجم باقی‌مانده وجود ندارد."],
+    [/the Windscribe account is out of data or disabled/i, "حساب ویندسکرایب مسدود، منقضی یا کم‌حجم شد؛ رفتن به حساب بعدی…"],
+    [/no other Windscribe account has data left/i, "حساب سالم دیگری با حجم باقی‌مانده وجود ندارد."],
     [/^starting$/, "در حال شروع…"],
     [/^connecting…$/, "در حال اتصال…"],
     [/^reconnecting…$/, "در حال اتصال مجدد…"],
@@ -89,7 +90,10 @@
     [/^connecting to Windscribe/i, "در حال اتصال به ویندسکرایب…"],
     [/Windscribe did not answer on any WireGuard port/, "ویندسکرایب روی پورت‌های WireGuard پاسخ نداد؛ محدودیت شبکه."],
     [/Windscribe did not pass the connection gate/, "ویندسکرایب آزمایش اتصال را پاس نکرد."],
-    [/Windscribe stopped answering/, "ویندسکرایب پاسخ نمی‌دهد؛ اتصال مجدد…"],
+    [/Windscribe stopped answering/i, "ویندسکرایب پاسخ نمی‌دهد؛ اتصال مجدد…"],
+    [/the IKEv2 engine stopped unexpectedly/i, "موتور IKEv2 متوقف شد؛ اتصال مجدد…"],
+    [/IKEv2 handshake timed out/i, "پاسخی از سرور IKEv2 دریافت نشد (تایم‌اوت)."],
+    [/IKEv2 authentication failed/i, "احراز هویت IKEv2 ناموفق بود؛ حساب ویندسکرایب را بررسی کنید."],
     [/WireGuard engine stopped unexpectedly/, "موتور WireGuard متوقف شد؛ اتصال مجدد…"],
     [/Aether stopped unexpectedly/, "موتور اتر متوقف شد؛ اتصال مجدد…"],
     [/Psiphon stopped unexpectedly/, "سایفون متوقف شد؛ اتصال مجدد…"],
@@ -102,6 +106,7 @@
     [/Windscribe: a 2FA code is required/i, "ویندسکرایب: کد تأیید دو مرحله‌ای لازم است."],
     [/Windscribe: the 2FA code is wrong/i, "ویندسکرایب: کد دو مرحله‌ای اشتباه یا منقضی است."],
     [/Windscribe: rate limited/i, "ویندسکرایب: تعداد تلاش‌ها زیاد بود؛ کمی بعد امتحان کنید."],
+    [/Windscribe: account disabled/i, "ویندسکرایب: این حساب غیرفعال یا مسدود شده است."],
     [/Windscribe: session expired/i, "ویندسکرایب: نشست منقضی شد؛ دوباره وارد شوید."],
     [/Windscribe: the CAPTCHA answer was wrong/i, "پاسخ کپچا اشتباه بود."],
     [/Windscribe: enter the CAPTCHA answer/i, "پاسخ کپچا را وارد کنید."],
@@ -198,7 +203,7 @@
   const isWs = (m) => m === "windscribe" || m === "aether_windscribe";
   const wsCountry = (loc) => (lang === "fa" && window.FA_COUNTRIES[(loc.cc || "").toUpperCase()]) || loc.name;
   const wsCity = (dc) => (dc.city === dc.nick || !dc.nick ? dc.city : dc.city + " — " + dc.nick);
-  const wsEngineLabel = () => t("ws_engine_user");
+  const wsEngineLabel = (st) => (st && (st.ws_engine === "ikev2" || st.ws_proto === "ikev2") ? t("ws_engine_ikev2") : t("ws_engine_user"));
 
   const SPARK_N = 32;
   const WS_PORTS = [443, 80, 53, 123, 1194, 65142];
@@ -260,7 +265,7 @@
   const SNAP_KEYS = [
     "mode", "region", "bypass_iran", "block_ads", "lan_share", "fragment",
     "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains",
-    "windscribe_location", "windscribe_port", "windscribe_dns", "dns_servers",
+    "windscribe_location", "windscribe_protocol", "windscribe_port", "windscribe_dns", "dns_servers",
     "ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains",
     "windscribe_direct_clean", "split_bypass_packages",
   ];
@@ -322,10 +327,16 @@
   async function syncPerms() {
     try {
       const p = await invoke("notif_status");
-      $("notif-banner").hidden = !!p.notifications;
-      $("btn-req-notif-2").hidden = !!p.notifications;
-      setT("st-vpn-perm", p.vpn_ready ? t("perm_ok") : t("perm_need"));
-      setT("st-notif-perm", p.notifications ? t("perm_ok") : t("perm_need"));
+      const hasNotif = !!p.notifications;
+      const hasVpn = !!p.vpn_ready;
+      $("notif-banner").hidden = hasNotif;
+      $("btn-req-notif-2").hidden = hasNotif;
+      $("btn-req-vpn-2").hidden = hasVpn;
+      const vpnEl = $("st-vpn-perm"), notifEl = $("st-notif-perm");
+      vpnEl.textContent = hasVpn ? t("perm_ok") : t("perm_need");
+      vpnEl.className = "pill-mini " + (hasVpn ? "ok" : "warn");
+      notifEl.textContent = hasNotif ? t("perm_ok") : t("perm_need");
+      notifEl.className = "pill-mini " + (hasNotif ? "ok" : "warn");
     } catch (_) {}
   }
 
@@ -571,7 +582,7 @@
 
     $("ws-accounts").replaceChildren(...wsAccts.map((a) => {
       const unl = !!a.unlimited, used = a.traffic_used || 0, max = a.traffic_max || 0;
-      const usage = a.invalid ? t("wsa_expired") : (unl ? fmtGB(used) + " / " + t("ws_unlimited") : fmtGB(used) + " / " + fmtGB(max));
+      const usage = (a.disabled || a.status === 2) ? t("wsa_disabled") : a.invalid ? t("wsa_expired") : (unl ? fmtGB(used) + " / " + t("ws_unlimited") : fmtGB(used) + " / " + fmtGB(max));
       return el("div", { class: "acct-row" + (a.active ? " sel" : "") },
         el("div", { class: "nm" }, el("b", { dir: "ltr", text: a.username || "—" }), el("small", { dir: "ltr", text: usage })),
         el("div", { class: "acct-btns" },
@@ -590,10 +601,14 @@
       badge.className = "badge " + (pro ? "pro" : "free");
       const unl = !!ws.unlimited, used = ws.traffic_used || 0, max = ws.traffic_max || 0;
       $("ws-bar").style.width = unl ? "100%" : max > 0 ? Math.min(100, (used / max) * 100).toFixed(1) + "%" : "0%";
-      $("ws-barwrap").classList.toggle("full", !unl && max > 0 && used >= max);
+      $("ws-barwrap").classList.toggle("full", !!ws.disabled || (!unl && max > 0 && used >= max));
       setT("ws-usage", unl ? fmtGB(used) + " / " + t("ws_unlimited") : fmtGB(used) + " / " + fmtGB(max));
-      setT("ws-reset", ws.last_reset ? t("ws_reset") + ": " + ws.last_reset : ws.exhausted ? t("ws_exhausted") : "");
+      setT("ws-reset", ws.disabled ? t("ws_disabled") : ws.last_reset ? t("ws_reset") + ": " + ws.last_reset : ws.exhausted ? t("ws_exhausted") : "");
     }
+    const wsProto = S.windscribe_protocol || "auto";
+    setSeg("ws-proto", wsProto);
+    setT("ws-proto-hint", t(wsProto === "ikev2" ? "ws_proto_ikev2_port_note" : "ws_proto_hint"));
+    $("ws-port").style.opacity = wsProto === "ikev2" ? "0.5" : "";
     setSeg("ws-clean-path", S.windscribe_direct_clean !== false ? "direct" : "aether");
     renderWsPorts((wsInv && wsInv.ports) || WS_PORTS);
     $("ws-dns").value = S.windscribe_dns || "";
@@ -776,8 +791,13 @@
     const cleanActive = connected && (hasClean ? (st.stage2 || !!st.ws_engine || activeMode === "windscribe") : true);
     $("tl-clean").className = "lane-tile clean " + (cleanActive ? "active" : "off");
     let cleanText = t("lane_single_shared");
-    if (isWs(activeMode)) cleanText = connected ? ("WG :" + (st.ws_port || 443) + " · " + wsEngineLabel()) : "WireGuard · " + wsEngineLabel();
-    else if (activeMode === "chain") cleanText = connected && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : t("mode_chain");
+    if (isWs(activeMode)) {
+      const isIke = st && (st.ws_engine === "ikev2" || st.ws_proto === "ikev2");
+      const pre = isIke ? "IKEv2" : "WG";
+      cleanText = connected
+        ? (pre + " :" + (st.ws_port || (isIke ? 4500 : 443)) + " · " + wsEngineLabel(st))
+        : ((S && S.windscribe_protocol === "ikev2" ? "IKEv2" : S && S.windscribe_protocol === "wireguard" ? "WireGuard" : "Auto") + " · " + wsEngineLabel(st));
+    } else if (activeMode === "chain") cleanText = connected && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : t("mode_chain");
     setT("tl-clean-st", cleanText);
     setT("tl-clean-cnt", connected ? String(st.lane_clean || 0) : "0");
   }
@@ -815,7 +835,8 @@
     setT("t-net", lang === "fa" ? "وب" : "Web");
     setT("c-you", "TUN");
     setT("c-s1", st && st.tactic ? st.tactic : direct ? "—" : "Aether");
-    setT("c-s2", isWs(mode) ? "WG " + ((st && st.ws_port) || (S && S.windscribe_port) || 443) : chain ? ((st && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : "Psiphon")) : "—");
+    const isIke = st && (st.ws_engine === "ikev2" || st.ws_proto === "ikev2");
+    setT("c-s2", isWs(mode) ? ((isIke ? "IKEv2 " : "WG ") + ((st && st.ws_port) || (S && S.windscribe_protocol === "ikev2" ? 4500 : (S && S.windscribe_port) || 443))) : chain ? ((st && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : "Psiphon")) : "—");
     setT("c-net", connected && st.exit_country ? st.exit_country : "—");
     setT("topo-summary", t("mode_" + mode) + " · TUN");
 
@@ -828,7 +849,7 @@
     if (code !== flagCode) { flagCode = code; $("s-flag").replaceChildren(...(code.length === 2 ? [flagEl(code)] : [])); }
     setT("s-cc-t", code ? (lang === "fa" ? faName(code) : code) : dash);
     setT("s-up-t", connected ? fmtTime(st.uptime_s) : dash);
-    setT("s-tactic", connected && st.tactic ? st.tactic : connected && st.ws_engine ? "WireGuard" : dash);
+    setT("s-tactic", connected && st.tactic ? st.tactic : connected && st.ws_engine ? (isIke ? "IKEv2" : "WireGuard") : dash);
     setT("s-down", connected ? fmtRate(st.down_bps) : dash);
     setT("s-upl", connected ? fmtRate(st.up_bps) : dash);
     setT("s-rx", connected ? "Σ " + fmtBytes(st.rx_total) : "");
@@ -1027,6 +1048,11 @@
     $("btn-quick-lang").addEventListener("click", () => { lang = lang === "fa" ? "en" : "fa"; applyLang(); persist(); });
     $("btn-grant-notif").addEventListener("click", requestNotifPerm);
     $("btn-req-notif-2").addEventListener("click", requestNotifPerm);
+    $("btn-req-vpn-2").addEventListener("click", async () => {
+      const b = $("btn-req-vpn-2"); b.disabled = true;
+      try { await invoke("request_vpn_perm"); } catch (_) {}
+      finally { b.disabled = false; await syncPerms(); }
+    });
     $("btn-open-vpn-settings").addEventListener("click", () => invoke("open_vpn_settings"));
     $("btn-copy-ip").addEventListener("click", () => copyText($("s-ip").textContent));
     $("btn-quick-ping").addEventListener("click", runQuickPing);
@@ -1142,6 +1168,10 @@
     $("ws-clean-path").addEventListener("click", (ev) => {
       const b = ev.target.closest("button[data-v]"); if (!b) return;
       S.windscribe_direct_clean = b.dataset.v === "direct"; renderWsAccount(); persist();
+    });
+    $("ws-proto").addEventListener("click", (ev) => {
+      const b = ev.target.closest("button[data-v]"); if (!b) return;
+      S.windscribe_protocol = b.dataset.v; renderWsAccount(); persist();
     });
     $("ws-port").addEventListener("click", (ev) => {
       const b = ev.target.closest("button[data-v]"); if (!b) return;

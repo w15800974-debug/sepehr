@@ -15,6 +15,7 @@ use crate::config::{Mode, Settings};
 #[cfg(target_os = "linux")]
 use crate::ipc::{self, Request, UpParams, WgParams};
 use crate::log;
+use crate::netstack::TunnelUser;
 use crate::routes::RouteIndex;
 use crate::wgstack::WgUser;
 use crate::wgudp::{Relay, Upstream};
@@ -55,8 +56,8 @@ pub struct WsLive {
     pub kernel: bool,
     /// The local UDP relay in front of Aether (`aether_windscribe` only).
     pub relay: Option<Relay>,
-    /// Userspace engine (proxy mode / fallback).
-    pub user: Option<WgUser>,
+    /// Userspace engine (WireGuard or IKEv2).
+    pub user: Option<TunnelUser>,
     pub port: u16,
     pub location: String,
     /// `true`: IKEv2 (strongSwan, `sepehrike0`) carries the traffic; `kernel` is `true` too (the
@@ -361,13 +362,25 @@ where
     use crate::windscribe::WsError;
     let api = api_for(aether);
     let multi = crate::wsaccounts::Vault::load().accounts.len() > 1;
-    if settings.windscribe_auto_switch && multi {
-        // fresh usage numbers for the active account (a stale cache would hide an empty quota)
-        let _ = api.status().await;
-    }
     let mut switched = 0usize;
+    let mut initial_limit: Option<anyhow::Error> = if settings.windscribe_auto_switch && multi {
+        // Fresh status check before touching server endpoints (catches status=2, 1700, 701 early)
+        match api.status().await {
+            Ok(st) => st.info.check_usable().err().map(Into::into),
+            Err(e @ (WsError::SessionInvalid | WsError::Disabled(_) | WsError::QuotaExceeded)) => {
+                Some(e.into())
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     loop {
-        match f(api.clone()).await {
+        let res = match initial_limit.take() {
+            Some(e) => Err(e),
+            None => f(api.clone()).await,
+        };
+        match res {
             Ok(v) => return Ok(v),
             Err(e) => {
                 let gone =
@@ -377,6 +390,12 @@ where
                     && switched < crate::wsaccounts::MAX_ACCOUNTS)
                 {
                     return Err(e);
+                }
+                if matches!(
+                    e.downcast_ref::<WsError>(),
+                    Some(WsError::SessionInvalid | WsError::Disabled(_))
+                ) {
+                    crate::wsaccounts::mark_invalid_active();
                 }
                 switched += 1;
                 log::warn(
@@ -805,7 +824,7 @@ async fn connect_wg(
         cfg: cfg.with_port(port),
         kernel: false,
         relay,
-        user: Some(user),
+        user: Some(user.into_inner()),
         port,
         location,
         ike: false,
@@ -827,22 +846,26 @@ pub async fn start_ike(
         .map_err(|e| anyhow!("{e}"))
 }
 
+fn ike_wg_stub(cfg: &IkeConfig, dns: String, port: u16) -> WgConfig {
+    WgConfig {
+        private_key: String::new(),
+        preshared_key: String::new(),
+        peer_public_key: String::new(),
+        address: String::new(),
+        dns,
+        endpoint_ip: cfg.server,
+        port,
+        allowed_ips: "0.0.0.0/0".into(),
+        host: cfg.remote_id.clone(),
+    }
+}
+
 /// Everything the IKEv2 stage has to offer to the session: no WireGuard keys, so `cfg` only
 /// carries the node (for the status line and the tunnel DNS).
 #[cfg(target_os = "linux")]
 fn ike_live(cfg: &IkeConfig) -> WsLive {
     WsLive {
-        cfg: WgConfig {
-            private_key: String::new(),
-            preshared_key: String::new(),
-            peer_public_key: String::new(),
-            address: String::new(),
-            dns: cfg.dns.clone(),
-            endpoint_ip: cfg.server,
-            port: wsproto::IKE_PORT,
-            allowed_ips: "0.0.0.0/0".into(),
-            host: cfg.remote_id.clone(),
-        },
+        cfg: ike_wg_stub(cfg, cfg.dns.clone(), wsproto::IKE_PORT),
         kernel: true,
         relay: None,
         user: None,
@@ -851,6 +874,23 @@ fn ike_live(cfg: &IkeConfig) -> WsLive {
         ike: true,
         notice: None,
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn start_userspace_ike(settings: &Settings, cfg: &IkeConfig) -> Result<WsLive> {
+    let dns_s = dns_for(settings, &cfg.dns);
+    let dns: Ipv4Addr = dns_s.parse().unwrap_or(Ipv4Addr::new(10, 255, 255, 1));
+    let u = crate::ikestack::IkeUser::start(cfg, dns, MTU_IKE as usize).await?;
+    Ok(WsLive {
+        cfg: ike_wg_stub(cfg, dns_s, 4500),
+        kernel: false,
+        relay: None,
+        user: Some(u.into_inner()),
+        port: 4500,
+        location: cfg.remote_id.clone(),
+        ike: true,
+        notice: None,
+    })
 }
 
 /// The protocols to try, in order, from the user's choice and (Auto) the probes.
@@ -875,9 +915,13 @@ pub async fn connect(
     let pref = Protocol::parse(&settings.windscribe_protocol);
     let kernel_ok = kernel_allowed(settings, aether.is_some());
     let ctx = wsproto::Context {
-        tun: tun && helper.is_some() && cfg!(target_os = "linux"),
-        use_aether: aether.is_some() || !kernel_ok,
-        strongswan: wsproto::strongswan_installed(),
+        tun: if cfg!(target_os = "linux") {
+            tun && helper.is_some()
+        } else {
+            tun
+        },
+        use_aether: aether.is_some() || (cfg!(target_os = "linux") && !kernel_ok),
+        strongswan: wsproto::ike_engine_available(),
     };
     let resolved = wsproto::resolve(pref, &ctx);
     let mut notice = resolved.notice.clone();
@@ -980,8 +1024,10 @@ pub async fn connect(
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    let _ = &ike_cfg;
-                    continue;
+                    let Some(ike) = ike_cfg.as_ref() else {
+                        continue;
+                    };
+                    start_userspace_ike(settings, ike).await
                 }
             }
             _ => {

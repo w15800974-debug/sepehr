@@ -17,8 +17,10 @@ pub mod control;
 pub mod diagnose;
 pub mod dns;
 pub mod engine;
+pub mod ikecrypto;
 #[cfg(target_os = "linux")]
 pub mod ikesetup;
+pub mod ikestack;
 #[cfg(target_os = "linux")]
 pub mod ipc;
 pub mod lan;
@@ -26,6 +28,7 @@ pub mod lan;
 pub mod localdns;
 pub mod log;
 pub mod memory;
+pub mod netstack;
 pub mod netwatch;
 pub mod paths;
 pub mod plan;
