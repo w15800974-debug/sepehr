@@ -19,14 +19,15 @@
 use crate::dns;
 use crate::routes::{RouteIndex, Verdict};
 use crate::socks::{self, Target};
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 
 /// The address given to the system resolver while the TUN is up. It lives in
 /// the TUN subnet, so resolver traffic is routed into the tunnel.
@@ -190,7 +191,7 @@ impl Shim {
         *self.egress.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Answer one DNS query (never blocks longer than ~8 s).
+    /// Answer one DNS query (bounded to ~10 s total; returns SERVFAIL when all upstreams fail).
     pub async fn answer_dns(&self, query: &[u8]) -> Option<Vec<u8>> {
         let q = dns::parse_question(query)?;
         let verdict = self.routes.judge_host(&q.name);
@@ -205,47 +206,54 @@ impl Shim {
             self.stats.aaaa_suppressed.fetch_add(1, Ordering::Relaxed);
             return dns::nodata(query);
         }
-        if let Some(hit) = self.cache.get(&q.name, q.qtype, [query[0], query[1]]) {
+        if let Some(hit) = self
+            .cache
+            .get_q(&q.name, q.qtype, q.qclass, [query[0], query[1]])
+        {
             self.learn_lanes(&q.name, q.qtype, &hit);
             self.note_direct(&q.name, q.qtype, &hit).await;
             return Some(hit);
         }
         let hops = self.dns_hops();
-        for r in &self.resolvers {
-            let attempt = async {
+        let lookup = tokio::time::timeout(Duration::from_secs(10), async {
+            for r in &self.resolvers {
                 for hop in &hops {
                     let ans = async {
                         let mut s =
-                            socks::connect_via(*hop, &Target::Ip(*r), Duration::from_secs(4))
+                            socks::connect_via(*hop, &Target::Ip(*r), Duration::from_millis(2500))
                                 .await
                                 .ok()?;
-                        tokio::time::timeout(
-                            Duration::from_secs(4),
+                        let a = tokio::time::timeout(
+                            Duration::from_millis(2500),
                             dns::tcp_exchange(&mut s, query),
                         )
                         .await
                         .ok()?
-                        .ok()
+                        .ok()?;
+                        dns::reply_matches(query, &a).then_some(a)
                     };
                     if let Some(a) = ans.await {
                         return Some(a);
                     }
                 }
-                None
-            };
-            if let Some(ans) = attempt.await {
-                if self.routes.blocked_alias(&dns::answer_cnames(&ans)) {
-                    self.stats.ads_blocked.fetch_add(1, Ordering::Relaxed);
-                    return dns::nxdomain(query);
-                }
-                self.cache.put(&q.name, q.qtype, &ans);
-                self.learn_lanes(&q.name, q.qtype, &ans);
-                self.note_direct(&q.name, q.qtype, &ans).await;
-                self.stats.dns_answered.fetch_add(1, Ordering::Relaxed);
-                return Some(ans);
             }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(ans) = lookup {
+            if self.routes.blocked_alias(&dns::answer_cnames(&ans)) {
+                self.stats.ads_blocked.fetch_add(1, Ordering::Relaxed);
+                return dns::nxdomain(query);
+            }
+            self.cache.put_q(&q.name, q.qtype, q.qclass, &ans);
+            self.learn_lanes(&q.name, q.qtype, &ans);
+            self.note_direct(&q.name, q.qtype, &ans).await;
+            self.stats.dns_answered.fetch_add(1, Ordering::Relaxed);
+            return Some(ans);
         }
-        None
+        dns::servfail(query)
     }
 }
 
@@ -258,9 +266,22 @@ fn udp_reply_header(src: &Target) -> Vec<u8> {
 /// A UDP ASSOCIATE we hold open at Aether (Aether-only mode).
 struct Upstream {
     /// The TCP control connection: the association dies with it.
-    _ctl: TcpStream,
+    ctl: TcpStream,
     sock: Arc<UdpSocket>,
+    server: SocketAddr,
 }
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+const UPSTREAM_RETRY_BACKOFF: Duration = Duration::from_secs(3);
+const MAX_DNS_CONCURRENCY: usize = 64;
+const MAX_PENDING_UDP: usize = 16;
 
 async fn open_upstream(server: SocketAddr) -> Option<Upstream> {
     let fut = async {
@@ -291,8 +312,9 @@ async fn open_upstream(server: SocketAddr) -> Option<Upstream> {
         let sock = UdpSocket::bind("127.0.0.1:0").await.ok()?;
         sock.connect(relay).await.ok()?;
         Some(Upstream {
-            _ctl: c,
+            ctl: c,
             sock: Arc::new(sock),
+            server,
         })
     };
     tokio::time::timeout(Duration::from_secs(5), fut)
@@ -324,14 +346,89 @@ pub async fn serve_udp_associate(mut ctl: TcpStream, shim: Arc<Shim>) {
     let mut buf = vec![0u8; 65_535];
     let mut ubuf = vec![0u8; 65_535];
     let mut ctl_buf = [0u8; 64];
+    let mut up_ctl_buf = [0u8; 64];
     let mut upstream: Option<Upstream> = None;
-    let mut upstream_tried = false;
+    let mut opening: Option<(SocketAddr, AbortOnDrop<Option<Upstream>>)> = None;
+    let mut pending_udp: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut next_upstream_try: Option<Instant> = None;
     let mut client: Option<SocketAddr> = None;
+    let dns_gate = Arc::new(Semaphore::new(MAX_DNS_CONCURRENCY));
     loop {
+        // Immediately release any upstream relay if switched to chain mode or a new server.
+        let wanted = shim.udp_upstream();
+        if let Some(u) = &upstream {
+            if wanted != Some(u.server) {
+                upstream = None;
+                next_upstream_try = None;
+            }
+        }
+        if let Some((srv, _)) = &opening {
+            if wanted != Some(*srv) {
+                opening = None;
+                let dropped = pending_udp.len() as u64;
+                pending_udp.clear();
+                if dropped > 0 {
+                    shim.stats.udp_dropped.fetch_add(dropped, Ordering::Relaxed);
+                }
+            }
+        }
+
         let up_sock = upstream.as_ref().map(|u| u.sock.clone());
+        let watch_mode = upstream.is_some() || opening.is_some();
         tokio::select! {
             r = ctl.read(&mut ctl_buf) => {
                 match r { Ok(0) | Err(_) => return, Ok(_) => {} }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(1)), if watch_mode => {}
+            r = async {
+                match &mut upstream {
+                    Some(u) => u.ctl.read(&mut up_ctl_buf).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if matches!(r, Ok(0) | Err(_)) {
+                    upstream = None;
+                    next_upstream_try = Some(Instant::now() + UPSTREAM_RETRY_BACKOFF);
+                }
+            }
+            res = async {
+                match &mut opening {
+                    Some((_, task)) => (&mut task.0).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                opening = None;
+                match res {
+                    Ok(Some(u)) if shim.udp_upstream() == Some(u.server) => {
+                        let mut failed = false;
+                        while let Some(pkt) = pending_udp.pop_front() {
+                            if u.sock.send(&pkt).await.is_err() {
+                                failed = true;
+                                shim.stats.udp_dropped.fetch_add(1 + pending_udp.len() as u64, Ordering::Relaxed);
+                                pending_udp.clear();
+                                break;
+                            }
+                        }
+                        if failed {
+                            next_upstream_try = Some(Instant::now() + UPSTREAM_RETRY_BACKOFF);
+                        } else {
+                            upstream = Some(u);
+                            next_upstream_try = None;
+                        }
+                    }
+                    _ => {
+                        let dropped = pending_udp.len() as u64;
+                        pending_udp.clear();
+                        if dropped > 0 {
+                            shim.stats.udp_dropped.fetch_add(dropped, Ordering::Relaxed);
+                        }
+                        if shim.udp_upstream().is_some() {
+                            next_upstream_try = Some(Instant::now() + UPSTREAM_RETRY_BACKOFF);
+                        } else {
+                            next_upstream_try = None;
+                        }
+                    }
+                }
             }
             r = async {
                 match &up_sock {
@@ -340,39 +437,95 @@ pub async fn serve_udp_associate(mut ctl: TcpStream, shim: Arc<Shim>) {
                 }
             } => {
                 // a datagram coming back from Aether is already SOCKS5-framed
-                if let (Ok(n), Some(to)) = (r, client) {
-                    let _ = sock.send_to(&ubuf[..n], to).await;
+                if shim.udp_upstream().is_none() {
+                    upstream = None;
+                    continue;
+                }
+                match r {
+                    Ok(n) => {
+                        if let Some(to) = client {
+                            let _ = sock.send_to(&ubuf[..n], to).await;
+                        }
+                    }
+                    Err(_) => {
+                        upstream = None;
+                        next_upstream_try = Some(Instant::now() + UPSTREAM_RETRY_BACKOFF);
+                    }
                 }
             }
             r = sock.recv_from(&mut buf) => {
                 let Ok((n, from)) = r else { return };
+                if !from.ip().is_loopback() {
+                    continue;
+                }
                 client = Some(from);
                 if n < 10 || buf[2] != 0 { continue; } // fragments are not supported
                 let Some((dst, used)) = socks::parse_target(&buf[3..n]) else { continue };
                 if dst.port() == 53 {
+                    let Ok(permit) = dns_gate.clone().try_acquire_owned() else {
+                        continue;
+                    };
                     let payload = buf[3 + used..n].to_vec();
                     let shim = shim.clone();
                     let sock = sock.clone();
                     tokio::spawn(async move {
-                        if let Some(ans) = shim.answer_dns(&payload).await {
+                        let ans = shim
+                            .answer_dns(&payload)
+                            .await
+                            .or_else(|| dns::servfail(&payload));
+                        if let Some(ans) = ans {
+                            let safe = dns::shrink_for_udp(&ans);
                             let mut pkt = udp_reply_header(&dst);
-                            pkt.extend_from_slice(&ans);
+                            pkt.extend_from_slice(&safe);
                             let _ = sock.send_to(&pkt, from).await;
                         }
+                        drop(permit);
                     });
                 } else if let Some(server) = shim.udp_upstream() {
-                    if upstream.is_none() && !upstream_tried {
-                        upstream_tried = true;
-                        upstream = open_upstream(server).await;
+                    if let Some(u) = &upstream {
+                        if u.server == server {
+                            if u.sock.send(&buf[..n]).await.is_err() {
+                                upstream = None;
+                                next_upstream_try = Some(Instant::now() + UPSTREAM_RETRY_BACKOFF);
+                                shim.stats.udp_dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                        upstream = None;
                     }
-                    match &upstream {
-                        Some(u) => { let _ = u.sock.send(&buf[..n]).await; }
-                        None => { shim.stats.udp_dropped.fetch_add(1, Ordering::Relaxed); }
+                    if let Some((srv, _)) = &opening {
+                        if *srv == server {
+                            if pending_udp.len() < MAX_PENDING_UDP {
+                                pending_udp.push_back(buf[..n].to_vec());
+                            } else {
+                                shim.stats.udp_dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                        opening = None;
                     }
-                } else if dst.port() == 443 {
-                    shim.stats.quic_rejected.fetch_add(1, Ordering::Relaxed);
+                    let ready_to_try = next_upstream_try
+                        .map(|t| Instant::now() >= t)
+                        .unwrap_or(true);
+                    if ready_to_try {
+                        if pending_udp.len() < MAX_PENDING_UDP {
+                            pending_udp.push_back(buf[..n].to_vec());
+                        }
+                        let handle = tokio::spawn(open_upstream(server));
+                        opening = Some((server, AbortOnDrop(handle)));
+                    } else {
+                        shim.stats.udp_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
                 } else {
-                    shim.stats.udp_dropped.fetch_add(1, Ordering::Relaxed);
+                    upstream = None;
+                    opening = None;
+                    pending_udp.clear();
+                    next_upstream_try = None;
+                    if dst.port() == 443 {
+                        shim.stats.quic_rejected.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        shim.stats.udp_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
         }

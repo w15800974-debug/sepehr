@@ -1,9 +1,12 @@
+import org.gradle.api.GradleException
 import java.io.File
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val baseVersionCode = 1100
 
 android {
     namespace = "org.sepehr.app"
@@ -13,14 +16,15 @@ android {
         applicationId = "org.sepehr.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1020
-        versionName = "0.10.2"
+        versionCode = baseVersionCode
+        versionName = "0.11.0"
     }
 
     val ksPath = System.getenv("SEPEHR_KEYSTORE_PATH")
     val ksPass = System.getenv("SEPEHR_KEYSTORE_PASS")
     val ksAlias = System.getenv("SEPEHR_KEY_ALIAS")
     val ksKeyPass = System.getenv("SEPEHR_KEY_PASS") ?: ksPass
+    val requireSigning = System.getenv("SEPEHR_REQUIRE_SIGNING").equals("true", ignoreCase = true)
 
     signingConfigs {
         create("release") {
@@ -29,7 +33,6 @@ android {
                 storePassword = ksPass
                 keyAlias = ksAlias
                 keyPassword = ksKeyPass
-                enableV1Signing = true
                 enableV2Signing = true
                 enableV3Signing = true
             }
@@ -47,6 +50,12 @@ android {
             val relSigning = signingConfigs.getByName("release")
             if (relSigning.storeFile != null) {
                 signingConfig = relSigning
+            } else if (requireSigning) {
+                throw GradleException(
+                    "SEPEHR_REQUIRE_SIGNING=true but release keystore env vars are missing or invalid"
+                )
+            } else {
+                logger.warn("Sepehr release build is unsigned (set SEPEHR_KEYSTORE_* to sign).")
             }
         }
         debug {
@@ -100,7 +109,7 @@ androidComponents {
             val abi = output.filters.find {
                 it.filterType == com.android.build.api.variant.FilterConfiguration.FilterType.ABI
             }?.identifier
-            output.versionCode.set(1020 + (abiVersionOffsets[abi] ?: 0))
+            output.versionCode.set(baseVersionCode + (abiVersionOffsets[abi] ?: 0))
         }
     }
 }

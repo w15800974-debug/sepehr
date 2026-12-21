@@ -11,4 +11,7 @@
     <string name="notif_disconnecting">Disconnecting…</string>
     <string name="notif_error">Connection error</string>
     <string name="notif_idle">Disconnected</string>
+    <string name="tile_error">Error</string>
+    <string name="tile_retrying">Error · Retrying…</string>
+    <string name="share_chooser_title">Share with…</string>
 </resources>

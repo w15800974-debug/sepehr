@@ -50,6 +50,41 @@ impl Hardness {
             Hardness::Aggressive => "aggressive",
         }
     }
+
+    pub fn from_flag(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(Hardness::Off),
+            "light" => Some(Hardness::Light),
+            "firewall" => Some(Hardness::Firewall),
+            "balanced" => Some(Hardness::Balanced),
+            "gfw" => Some(Hardness::Gfw),
+            "aggressive" => Some(Hardness::Aggressive),
+            _ => None,
+        }
+    }
+}
+
+/// Stable memory key encoding the tactic id together with its effective disguise
+/// attributes (`noize` hardness and ClientHello fragmentation), so boosted runs
+/// are tracked separately from unboosted ones.
+pub fn memory_key(t: &Tactic) -> String {
+    let frag = if t.fragment { ":frag" } else { "" };
+    format!("{}:{}{frag}", t.id, t.noize.flag())
+}
+
+fn parse_memory_key(stored: &str) -> (&str, Option<Hardness>, bool) {
+    let mut parts = stored.split(':');
+    let id = parts.next().unwrap_or(stored);
+    let mut noize = None;
+    let mut frag = false;
+    for p in parts {
+        if p == "frag" {
+            frag = true;
+        } else if noize.is_none() {
+            noize = Hardness::from_flag(p);
+        }
+    }
+    (id, noize, frag)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,10 +293,8 @@ pub fn tactics(family: Family, ctx: Context) -> Vec<Tactic> {
             );
             frag.h2 = true;
             frag.fragment = true;
-            let mut out = if matches!(dpi, Dpi::SniFiltering | Dpi::Hostile) {
+            let mut out = if lead_h2 || matches!(dpi, Dpi::SniFiltering | Dpi::Hostile) {
                 vec![h2, frag, h3]
-            } else if lead_h2 {
-                vec![h2, h3, frag]
             } else {
                 vec![h3, h2, frag]
             };
@@ -300,13 +333,21 @@ fn order_by_evidence(
     memory: Option<&Entry>,
     now: i64,
 ) -> Vec<Tactic> {
-    let failed = |t: &Tactic| memory.map(|m| m.failed(t.id, now)).unwrap_or(false);
+    let failed = |t: &Tactic| {
+        memory
+            .map(|m| m.failed(&memory_key(t), now) || m.failed(t.id, now))
+            .unwrap_or(false)
+    };
     let (mut first, mut rest, mut last) = (vec![], vec![], vec![]);
     for t in list {
-        if failed(&t) {
+        if let Some(r) = remembered.filter(|r| same(r, &t)) {
+            if failed(r) {
+                last.push(t);
+            } else {
+                first.push(r.clone());
+            }
+        } else if failed(&t) {
             last.push(t);
-        } else if remembered.map(|r| same(r, &t)).unwrap_or(false) {
-            first.push(t);
         } else {
             rest.push(t);
         }
@@ -321,15 +362,38 @@ fn order_by_evidence(
 pub fn plan(ctx: Context, memory: Option<&Entry>, now: i64) -> Vec<Lane> {
     let warp = tactics(Family::Warp, ctx);
     let masque = tactics(Family::Masque, ctx);
-    let remembered = memory.filter(|m| m.proven(now)).and_then(|m| {
-        warp.iter()
-            .chain(masque.iter())
-            .find(|t| Some(t.id) == m.tactic_id.as_deref())
-            .cloned()
+    let remembered = memory
+        .filter(|m| m.proven(now))
+        .and_then(|m| m.tactic_id.as_deref())
+        .and_then(|stored| {
+            let (base_id, noize, frag) = parse_memory_key(stored);
+            let mut found = warp
+                .iter()
+                .chain(masque.iter())
+                .find(|t| t.id == base_id)
+                .cloned()?;
+            let mut boosted = false;
+            if let Some(n) = noize {
+                if n != found.noize {
+                    found.noize = n;
+                    boosted = true;
+                }
+            }
+            if frag && !found.fragment {
+                found.fragment = true;
+                boosted = true;
+            }
+            if boosted {
+                found.budget_ms = found.budget_ms.max(HARDENED_MS);
+                found.overhead_milli = found.overhead_milli.saturating_add(30);
+            }
+            Some(found)
+        });
+    let remembered_ok = remembered.as_ref().filter(|r| {
+        !memory
+            .map(|m| m.failed(&memory_key(r), now) || m.failed(r.id, now))
+            .unwrap_or(false)
     });
-    let remembered_ok = remembered
-        .as_ref()
-        .filter(|r| !memory.map(|m| m.failed(r.id, now)).unwrap_or(false));
     let masque_leads = match remembered_ok {
         Some(r) => r.family == Family::Masque,
         None => h2_first(ctx.dpi, ctx.quic, ctx.prefer_tcp),
@@ -354,13 +418,15 @@ pub fn plan(ctx: Context, memory: Option<&Entry>, now: i64) -> Vec<Lane> {
 }
 
 /// Lower is better. Latency dominates; speed breaks ties; heavier disguises
-/// pay their overhead.
+/// pay their overhead. A zero-byte download is heavily penalized so any slow
+/// working lane beats a lane that served no payload.
 pub fn score(q: &Quality, overhead: f64) -> f64 {
     let rtt = q.rtt_ms.max(1) as f64;
+    // `measure_quality` fetches 400_000 bytes = 3_200_000 bits.
     let down_ms = if q.down_kbps > 0 {
-        8_000_000.0 / q.down_kbps as f64
+        3_200_000.0 / q.down_kbps as f64
     } else {
-        4_000.0
+        500_000.0
     };
     let up_ms = if q.up_kbps > 0 {
         2_000_000.0 / q.up_kbps as f64
@@ -422,7 +488,7 @@ pub fn diagnose(
         Verdict::EngineFault
     } else if has(S_TLS_RESET) && !rides_udp {
         Verdict::TlsInterference
-    } else if rides_udp && (has(S_UDP_SILENT) || has(S_SCAN_EMPTY) || !died) {
+    } else if rides_udp && (has(S_UDP_SILENT) || has(S_SCAN_EMPTY)) {
         Verdict::UdpBlocked
     } else if has(S_SCAN_EMPTY) || has(S_TCP_BLOCKED) {
         Verdict::GatewaysFiltered
@@ -576,12 +642,77 @@ mod tests {
 
     #[test]
     fn silent_udp_and_reset_tls_are_told_apart() {
-        assert_eq!(diagnose(0, false, 20_000, true, false), Verdict::UdpBlocked);
+        let silent = signals_of("wireguard handshake timed out");
+        assert_eq!(
+            diagnose(silent, false, 20_000, true, false),
+            Verdict::UdpBlocked
+        );
+        // Slow timeout/provisioning without explicit UDP silence must not strike UDP.
+        assert_eq!(diagnose(0, false, 20_000, true, false), Verdict::TooSlow);
         let reset = signals_of("[h2] tls handshake failure: connection reset by peer");
         assert_eq!(
             diagnose(reset, false, 20_000, false, false),
             Verdict::TlsInterference
         );
+    }
+
+    #[test]
+    fn zero_download_loses_to_slow_working_lane() {
+        let slow_ok = Quality {
+            rtt_ms: 400,
+            down_kbps: 100,
+            up_kbps: 0,
+        };
+        let zero_dl = Quality {
+            rtt_ms: 50,
+            down_kbps: 0,
+            up_kbps: 0,
+        };
+        assert!(score(&slow_ok, 1.15) < score(&zero_dl, 1.0));
+        // 400 KB = 3_200_000 bits -> 160 ms at 20 Mbps.
+        let fast = Quality {
+            rtt_ms: 100,
+            down_kbps: 20_000,
+            up_kbps: 0,
+        };
+        let expected = (4.0 * 100.0 + 0.5 * (3_200_000.0 / 20_000.0) + 0.5 * 2_000.0) * 1.0;
+        assert!((score(&fast, 1.0) - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn h2_frag_precedes_h3_when_udp_throttled() {
+        let ids: Vec<&str> = tactics(Family::Masque, Context::new(Dpi::UdpThrottled))
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        let frag_pos = ids.iter().position(|id| *id == "masque.h2.frag").unwrap();
+        let h3_pos = ids.iter().position(|id| *id == "masque.h3").unwrap();
+        assert!(frag_pos < h3_pos, "{ids:?}");
+    }
+
+    #[test]
+    fn memory_key_encodes_and_restores_boosted_tactic() {
+        let base = tactics(Family::Masque, Context::new(Dpi::Open))
+            .into_iter()
+            .find(|t| t.id == "masque.h2")
+            .unwrap();
+        let k = Knowledge {
+            tls_strikes: 1,
+            ..Default::default()
+        };
+        let boosted = boost(&base, &k);
+        let key = memory_key(&boosted);
+        assert_eq!(key, "masque.h2:firewall:frag");
+        let entry = Entry {
+            tactic_id: Some(key),
+            proven_at: 100,
+            failures: Default::default(),
+        };
+        let lanes = plan(Context::new(Dpi::Open), Some(&entry), 101);
+        let lead = &lanes[0].tactics[0];
+        assert_eq!(lead.id, "masque.h2");
+        assert!(lead.fragment);
+        assert_eq!(lead.noize, Hardness::Firewall);
     }
 
     #[test]

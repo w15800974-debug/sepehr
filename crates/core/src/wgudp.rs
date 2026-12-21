@@ -14,7 +14,7 @@
 //! carrier) is re-associated transparently.
 use crate::socks::{self, Target};
 use anyhow::{anyhow, bail, Context, Result};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -224,8 +224,8 @@ impl Up {
             Up::Socks { sock, .. } => loop {
                 match sock.try_recv(buf) {
                     Ok(n) => {
-                        if let Some((src, start)) = unwrap(&buf[..n]) {
-                            if src.map(|a| *a.ip() == ip).unwrap_or(true) {
+                        if let Some((src, start)) = unwrap_src(&buf[..n]) {
+                            if src.map(|a| a == IpAddr::V4(ip)).unwrap_or(true) {
                                 return Some(Event::Data(start, n));
                             }
                         }
@@ -253,8 +253,8 @@ impl Up {
                     tokio::select! {
                         r = sock.recv(buf) => match r {
                             Ok(n) => {
-                                if let Some((src, start)) = unwrap(&buf[..n]) {
-                                    if src.map(|a| *a.ip() == ip).unwrap_or(true) {
+                                if let Some((src, start)) = unwrap_src(&buf[..n]) {
+                                    if src.map(|a| a == IpAddr::V4(ip)).unwrap_or(true) {
                                         return Event::Data(start, n);
                                     }
                                 }
@@ -345,8 +345,13 @@ async fn run(
                 Event::Closed => {
                     // Aether restarted its carrier: build a new association
                     loop {
-                        if *stop.borrow() { return; }
-                        tokio::time::sleep(backoff).await;
+                        if *stop.borrow() {
+                            return;
+                        }
+                        tokio::select! {
+                            _ = stop.changed() => return,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
                         match Up::open(upstream).await {
                             Ok(n) => {
                                 up = n;
@@ -429,6 +434,48 @@ pub fn wrap(ip: Ipv4Addr, port: u16, payload: &[u8]) -> Vec<u8> {
     let mut v = vec![0u8; 10 + payload.len()];
     let _ = write_socks_udp(&mut v, ip, port, payload);
     v
+}
+
+fn normalize_src_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// Strip the SOCKS5 UDP header and extract the source IP when numeric (`ATYP=0x01`, `0x04`, or
+/// numeric IP literals inside `0x03`).
+fn unwrap_src(b: &[u8]) -> Option<(Option<IpAddr>, usize)> {
+    if b.len() < 10 || b[2] != 0 {
+        return None; // fragments are not used by WireGuard
+    }
+    match b[3] {
+        0x01 => {
+            let ip = Ipv4Addr::new(b[4], b[5], b[6], b[7]);
+            Some((Some(IpAddr::V4(ip)), 10))
+        }
+        0x04 if b.len() >= 22 => {
+            let oct: [u8; 16] = b[4..20].try_into().ok()?;
+            let ip = normalize_src_ip(IpAddr::V6(Ipv6Addr::from(oct)));
+            Some((Some(ip), 22))
+        }
+        0x03 => {
+            let len = *b.get(4)? as usize;
+            let end = 5 + len + 2;
+            if b.len() < end {
+                return None;
+            }
+            let parsed = std::str::from_utf8(&b[5..5 + len])
+                .ok()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+                .map(normalize_src_ip);
+            Some((parsed, end))
+        }
+        _ => None,
+    }
 }
 
 /// Strip the header: the source address (when IPv4) and the offset of the payload.
@@ -573,5 +620,38 @@ mod tests {
         });
         let e = associate(a).await.unwrap_err().to_string();
         assert!(e.contains("refused"), "{e}");
+    }
+
+    #[test]
+    fn unwrap_src_checks_numeric_atyp_03_and_04() {
+        let mut v6_mapped = vec![0, 0, 0, 0x04];
+        v6_mapped.extend_from_slice(&Ipv4Addr::new(1, 2, 3, 4).to_ipv6_mapped().octets());
+        v6_mapped.extend_from_slice(&443u16.to_be_bytes());
+        v6_mapped.extend_from_slice(b"ok");
+        assert_eq!(
+            unwrap_src(&v6_mapped),
+            Some((Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))), 22))
+        );
+
+        let mut v6_other = vec![0, 0, 0, 0x04];
+        v6_other.extend_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        v6_other.extend_from_slice(&443u16.to_be_bytes());
+        assert_eq!(
+            unwrap_src(&v6_other),
+            Some((Some("2001:db8::1".parse::<IpAddr>().unwrap()), 22))
+        );
+
+        let mut dom_ip = vec![0, 0, 0, 0x03, 7];
+        dom_ip.extend_from_slice(b"9.8.7.6");
+        dom_ip.extend_from_slice(&443u16.to_be_bytes());
+        assert_eq!(
+            unwrap_src(&dom_ip),
+            Some((Some(IpAddr::V4(Ipv4Addr::new(9, 8, 7, 6))), 14))
+        );
+
+        let mut dom_name = vec![0, 0, 0, 0x03, 11];
+        dom_name.extend_from_slice(b"example.com");
+        dom_name.extend_from_slice(&443u16.to_be_bytes());
+        assert_eq!(unwrap_src(&dom_name), Some((None, 18)));
     }
 }

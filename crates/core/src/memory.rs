@@ -6,6 +6,10 @@ use std::collections::BTreeMap;
 pub const PROVEN_SECS: i64 = 7 * 86_400;
 /// A failed tactic is demoted for fifteen minutes.
 pub const FAILED_SECS: i64 = 15 * 60;
+/// Upper bound on remembered networks in `smart-memory.json`.
+pub const MAX_NETWORKS: usize = 64;
+
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Entry {
@@ -16,13 +20,27 @@ pub struct Entry {
 
 impl Entry {
     pub fn proven(&self, now: i64) -> bool {
-        self.tactic_id.is_some() && now - self.proven_at < PROVEN_SECS
+        self.tactic_id.is_some() && (0..PROVEN_SECS).contains(&now.saturating_sub(self.proven_at))
     }
     pub fn failed(&self, id: &str, now: i64) -> bool {
         self.failures
             .get(id)
-            .map(|t| now - *t < FAILED_SECS)
+            .map(|t| (0..FAILED_SECS).contains(&now.saturating_sub(*t)))
             .unwrap_or(false)
+    }
+
+    fn prune_failures(&mut self, now: i64) {
+        self.failures
+            .retain(|_, ts| (0..FAILED_SECS).contains(&now.saturating_sub(*ts)));
+    }
+
+    fn last_activity(&self) -> i64 {
+        let fail_max = self.failures.values().copied().max().unwrap_or(i64::MIN);
+        if self.tactic_id.is_some() {
+            self.proven_at.max(fail_max)
+        } else {
+            fail_max
+        }
     }
 }
 
@@ -62,24 +80,81 @@ pub fn reset(warp_identity: bool) -> std::io::Result<Vec<String>> {
     Ok(done)
 }
 
+fn write_private_unique(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(d) = path.parent() {
+        crate::paths::ensure_dir(d)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("memory");
+    let tmp = path.with_file_name(format!(".{name}.{pid}.{seq}.tmp"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    let write_res = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 impl Memory {
     pub fn load() -> Self {
-        std::fs::read(crate::paths::memory_file())
+        let mut m: Self = std::fs::read(crate::paths::memory_file())
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        m.prune(now_secs());
+        m
+    }
+
+    pub fn prune(&mut self, now: i64) {
+        for e in self.networks.values_mut() {
+            e.prune_failures(now);
+        }
+        self.networks
+            .retain(|_, e| e.proven(now) || !e.failures.is_empty());
+        if self.networks.len() > MAX_NETWORKS {
+            let mut order: Vec<(String, i64)> = self
+                .networks
+                .iter()
+                .map(|(k, e)| (k.clone(), e.last_activity()))
+                .collect();
+            order.sort_by_key(|(_, ts)| *ts);
+            let drop_n = self.networks.len().saturating_sub(MAX_NETWORKS);
+            for (k, _) in order.into_iter().take(drop_n) {
+                self.networks.remove(&k);
+            }
+        }
     }
 
     pub fn save(&self) {
         let p = crate::paths::memory_file();
-        if let Some(d) = p.parent() {
-            let _ = crate::paths::ensure_dir(d);
-        }
         if let Ok(b) = serde_json::to_vec_pretty(self) {
-            let tmp = p.with_extension("tmp");
-            if std::fs::write(&tmp, b).is_ok() {
-                let _ = std::fs::rename(tmp, p);
-            }
+            let _ = write_private_unique(&p, &b);
         }
     }
 
@@ -88,18 +163,22 @@ impl Memory {
     }
 
     pub fn record_success(&mut self, net: &str, id: &str) {
+        let now = now_secs();
         let e = self.networks.entry(net.to_string()).or_default();
         e.tactic_id = Some(id.to_string());
-        e.proven_at = now_secs();
+        e.proven_at = now;
         e.failures.remove(id);
+        self.prune(now);
     }
 
     pub fn record_failure(&mut self, net: &str, id: &str) {
+        let now = now_secs();
         let e = self.networks.entry(net.to_string()).or_default();
-        e.failures.insert(id.to_string(), now_secs());
+        e.failures.insert(id.to_string(), now);
         if e.tactic_id.as_deref() == Some(id) {
             e.tactic_id = None;
         }
+        self.prune(now);
     }
 }
 
@@ -155,5 +234,41 @@ mod tests {
         assert!(!e.proven(now));
         assert!(e.failed("masque.h2", now));
         assert!(!e.failed("masque.h2", now + FAILED_SECS + 1));
+    }
+
+    #[test]
+    fn clock_rollback_invalidates_proven_and_failed() {
+        let mut e = Entry {
+            tactic_id: Some("masque.h2".into()),
+            proven_at: 1_000,
+            failures: BTreeMap::new(),
+        };
+        e.failures.insert("wg".into(), 1_000);
+        assert!(e.proven(1_000));
+        assert!(e.failed("wg", 1_000));
+        assert!(!e.proven(999));
+        assert!(!e.failed("wg", 999));
+    }
+
+    #[test]
+    fn prune_expires_failures_and_caps_networks() {
+        let mut m = Memory::default();
+        let now = 100_000;
+        for i in 0..(MAX_NETWORKS + 10) {
+            let mut e = Entry {
+                tactic_id: Some("wg".into()),
+                proven_at: now - i as i64,
+                failures: BTreeMap::new(),
+            };
+            e.failures.insert("old".into(), now - FAILED_SECS - 1);
+            m.networks.insert(format!("net-{i}"), e);
+        }
+        m.prune(now);
+        assert_eq!(m.networks.len(), MAX_NETWORKS);
+        assert!(m.networks.contains_key("net-0"));
+        assert!(!m
+            .networks
+            .contains_key(&format!("net-{}", MAX_NETWORKS + 9)));
+        assert!(m.networks["net-0"].failures.is_empty());
     }
 }

@@ -7,11 +7,34 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 pub const HELPER_SOCKET: &str = "/run/sepehr/helper.sock";
 pub const HELPER_BIN: &str = "sepehr-helper";
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STDERR_TAIL: usize = 4096;
+
+/// Warn if the running `sepehr-helper` version differs from `crate::VERSION` (or is missing).
+pub fn check_version(ping_data: Option<&serde_json::Value>) -> Option<String> {
+    let Some(ver) = ping_data
+        .and_then(|d| d.get("version"))
+        .and_then(|v| v.as_str())
+    else {
+        return Some(format!(
+            "sepehr-helper did not report a version (app is {}) — restart or reinstall it",
+            crate::VERSION
+        ));
+    };
+    if ver.trim_start_matches('v') == crate::VERSION.trim_start_matches('v') {
+        None
+    } else {
+        Some(format!(
+            "sepehr-helper version mismatch (helper {ver}, app {}) — restart sepehr-helper or reinstall",
+            crate::VERSION
+        ))
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UpParams {
@@ -187,6 +210,61 @@ impl Response {
 pub struct Client {
     r: BufReader<tokio::net::unix::OwnedReadHalf>,
     w: tokio::net::unix::OwnedWriteHalf,
+    poisoned: bool,
+}
+
+async fn read_line_limited<R: AsyncBufReadExt + Unpin>(
+    r: &mut R,
+    max: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let buf = r.fill_buf().await?;
+        if buf.is_empty() {
+            return Ok(out);
+        }
+        if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            let take = pos + 1;
+            if out.len() + take > max {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "helper response exceeded size limit",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            r.consume(take);
+            return Ok(out);
+        }
+        let len = buf.len();
+        if out.len() + len > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "helper response exceeded size limit",
+            ));
+        }
+        out.extend_from_slice(buf);
+        r.consume(len);
+    }
+}
+
+async fn drain_stderr_tail(mut err: tokio::process::ChildStderr) -> String {
+    let mut tail = Vec::new();
+    let mut buf = [0u8; 512];
+    let mut total = 0usize;
+    while total < 64 * 1024 {
+        match err.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                total += n;
+                tail.extend_from_slice(&buf[..n]);
+                if tail.len() > MAX_STDERR_TAIL {
+                    let drop_n = tail.len() - MAX_STDERR_TAIL;
+                    tail.drain(..drop_n);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&tail).trim().to_string()
 }
 
 impl Client {
@@ -196,6 +274,7 @@ impl Client {
         Ok(Client {
             r: BufReader::new(r),
             w,
+            poisoned: false,
         })
     }
 
@@ -231,22 +310,52 @@ impl Client {
             .arg(uid.to_string());
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
         let mut child = cmd
             .spawn()
             .map_err(|e| anyhow!("pkexec is not available: {e}"))?;
+        let stderr_task = child
+            .stderr
+            .take()
+            .map(|e| tokio::spawn(drain_stderr_tail(e)));
         for _ in 0..240 {
             if let Ok(c) = Self::connect_to(sock).await {
+                if let Some(t) = stderr_task {
+                    t.abort();
+                }
                 return Ok(c);
             }
             if let Ok(Some(st)) = child.try_wait() {
-                if !st.success() {
+                // One final check in case the helper created the socket right before exiting.
+                if let Ok(c) = Self::connect_to(sock).await {
+                    if let Some(t) = stderr_task {
+                        t.abort();
+                    }
+                    return Ok(c);
+                }
+                let detail = match stderr_task {
+                    Some(t) => tokio::time::timeout(std::time::Duration::from_millis(250), t)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default(),
+                    None => String::new(),
+                };
+                let detail = crate::log::redact(&detail);
+                if detail.is_empty() {
                     return Err(anyhow!(
-                        "authorization was refused or the helper failed ({st})"
+                        "authorization was refused or the helper exited before creating its socket ({st})"
                     ));
                 }
+                return Err(anyhow!(
+                    "authorization was refused or the helper failed ({st}): {detail}"
+                ));
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        if let Some(t) = stderr_task {
+            t.abort();
         }
         Err(anyhow!("timed out waiting for sepehr-helper"))
     }
@@ -262,17 +371,49 @@ impl Client {
         req: &Request,
         wait: std::time::Duration,
     ) -> Result<Response> {
+        if self.poisoned {
+            return Err(anyhow!(
+                "helper connection is closed or desynchronized; reconnect required"
+            ));
+        }
         let mut line = serde_json::to_vec(req)?;
         line.push(b'\n');
-        self.w.write_all(&line).await?;
-        let mut resp = String::new();
-        let n = tokio::time::timeout(wait, self.r.read_line(&mut resp))
-            .await
-            .map_err(|_| anyhow!("helper did not answer"))??;
-        if n == 0 {
+        match tokio::time::timeout(wait, self.w.write_all(&line)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.poisoned = true;
+                return Err(e.into());
+            }
+            Err(_) => {
+                self.poisoned = true;
+                return Err(anyhow!("timed out sending request to helper"));
+            }
+        }
+        let resp =
+            match tokio::time::timeout(wait, read_line_limited(&mut self.r, MAX_RESPONSE_BYTES))
+                .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(e)) => {
+                    self.poisoned = true;
+                    return Err(e.into());
+                }
+                Err(_) => {
+                    self.poisoned = true;
+                    return Err(anyhow!("helper did not answer"));
+                }
+            };
+        if resp.is_empty() {
+            self.poisoned = true;
             return Err(anyhow!("helper closed the connection"));
         }
-        Ok(serde_json::from_str(&resp)?)
+        match serde_json::from_slice(&resp) {
+            Ok(parsed) => Ok(parsed),
+            Err(e) => {
+                self.poisoned = true;
+                Err(e.into())
+            }
+        }
     }
 
     pub async fn call(&mut self, req: &Request) -> Result<Option<serde_json::Value>> {
@@ -314,6 +455,55 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(u, Request::InstallUpdate { proxy: None, .. }));
+    }
+
+    #[test]
+    fn check_version_warns_on_mismatch_or_missing() {
+        let ok = serde_json::json!({"version": crate::VERSION, "uid": 1000});
+        assert!(check_version(Some(&ok)).is_none());
+        let ok_v = serde_json::json!({"version": format!("v{}", crate::VERSION)});
+        assert!(check_version(Some(&ok_v)).is_none());
+        let old = serde_json::json!({"version": "0.1.0"});
+        let warn = check_version(Some(&old)).unwrap();
+        assert!(warn.contains("0.1.0") && warn.contains(crate::VERSION));
+        assert!(check_version(None).is_some());
+        assert!(check_version(Some(&serde_json::json!({"uid": 1000}))).is_some());
+    }
+
+    #[tokio::test]
+    async fn client_poisons_on_timeout_and_rejects_oversized_response() {
+        let dir = std::env::temp_dir().join(format!("sepehr-ipc-lim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("h.sock");
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r);
+            let mut line = String::new();
+            r.read_line(&mut line).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let _ = w.write_all(b"{\"ok\":true}\n").await;
+        });
+        let mut c = Client::connect_to(&sock).await.unwrap();
+        assert!(c
+            .request_timeout(&Request::Ping, std::time::Duration::from_millis(30))
+            .await
+            .is_err());
+        assert!(c.poisoned);
+        assert!(c.request(&Request::Ping).await.is_err());
+
+        let (a, b) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            let mut b = b;
+            let big = vec![b'x'; 200];
+            let _ = b.write_all(&big).await;
+        });
+        let mut br = BufReader::new(a);
+        assert!(read_line_limited(&mut br, 100).await.is_err());
+        drop(br);
+        let _ = writer.await;
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]

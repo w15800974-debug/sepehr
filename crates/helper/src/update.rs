@@ -29,6 +29,8 @@ static BUSY: Mutex<()> = Mutex::new(());
 const STAGE_ROOT: &str = "/var/lib/sepehr";
 const UNIT: &str = "sepehr-pkg-install";
 const PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+const SUMS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn reject(e: impl std::fmt::Display) -> anyhow::Error {
     let msg = format!("{REJECT_PREFIX}{e}");
@@ -46,21 +48,65 @@ impl Drop for Staged {
 
 /// `/var/lib/sepehr/updates`: root-owned, not a symlink, not writable by others.
 fn stage_dir() -> Result<PathBuf> {
-    let dir = Path::new(STAGE_ROOT).join("updates");
-    std::fs::create_dir_all(&dir).context("cannot create the staging directory")?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
-    let m = std::fs::symlink_metadata(&dir)?;
+    let root = Path::new(STAGE_ROOT);
+    if !root.exists() {
+        std::fs::create_dir_all(root).context("cannot create the staging root directory")?;
+    }
+    let rm = std::fs::symlink_metadata(root).context("cannot inspect the staging root")?;
+    if !rm.file_type().is_dir() || rm.uid() != 0 || rm.mode() & 0o022 != 0 {
+        bail!("the staging root directory is not safe");
+    }
+    let dir = root.join("updates");
+    if !dir.exists() {
+        std::fs::create_dir(&dir).context("cannot create the staging directory")?;
+    }
+    let m = std::fs::symlink_metadata(&dir).context("cannot inspect the staging directory")?;
     if !m.file_type().is_dir() || m.uid() != 0 || m.mode() & 0o022 != 0 {
         bail!("the staging directory is not safe");
     }
+    if m.mode() & 0o777 != 0o755 {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+    }
     Ok(dir)
+}
+
+/// Remove stale staged files from `/var/lib/sepehr/updates/` when no install is active.
+pub fn cleanup_stale_updates() {
+    let Ok(_g) = BUSY.try_lock() else {
+        return;
+    };
+    let root = Path::new(STAGE_ROOT);
+    let Ok(rm) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if !rm.file_type().is_dir() || rm.uid() != 0 || rm.mode() & 0o022 != 0 {
+        return;
+    }
+    let dir = root.join("updates");
+    let Ok(dm) = std::fs::symlink_metadata(&dir) else {
+        return;
+    };
+    if !dm.file_type().is_dir() || dm.uid() != 0 || dm.mode() & 0o022 != 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(m) = std::fs::symlink_metadata(&p) {
+            if m.file_type().is_file() || m.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
 }
 
 /// The script that installs the staged package; the path is `$1`, never part of the text.
 fn package_script(kind: PkgKind) -> &'static str {
     match kind {
-        PkgKind::Deb => "export DEBIAN_FRONTEND=noninteractive\napt-get install -y -o DPkg::Lock::Timeout=120 \"$1\" || dpkg -i \"$1\"\n",
-        PkgKind::Rpm => "rpm -U --replacepkgs \"$1\"\n",
+        PkgKind::Deb => "trap 'rm -f \"$1\"' EXIT\nexport DEBIAN_FRONTEND=noninteractive\napt-get install -y -o DPkg::Lock::Timeout=120 \"$1\"\n",
+        PkgKind::Rpm => "trap 'rm -f \"$1\"' EXIT\nif command -v dnf >/dev/null 2>&1; then\n  dnf install -y \"$1\"\nelse\n  rpm -U --replacepkgs \"$1\"\nfi\n",
     }
 }
 
@@ -86,15 +132,45 @@ fn command_args(systemd: bool, script: &str, arg: Option<&str>) -> (String, Vec<
 
 /// `systemd-run` itself (not the package manager) could not start the unit.
 fn systemd_run_refused(out: &str) -> bool {
+    let lower = out.to_ascii_lowercase();
     [
-        "Failed to start transient",
-        "Failed to connect to",
-        "Failed to create bus connection",
-        "Interactive authentication required",
-        "Access denied",
+        "failed to start transient",
+        "failed to connect to",
+        "failed to create bus connection",
+        "interactive authentication required",
+        "access denied",
+        "already loaded",
+        "already exists",
     ]
     .iter()
-    .any(|m| out.contains(m))
+    .any(|m| lower.contains(m))
+}
+
+fn read_tail(mut r: impl std::io::Read, max_bytes: usize) -> String {
+    let mut ring = std::collections::VecDeque::with_capacity(max_bytes.min(8192));
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = if n >= max_bytes {
+                    ring.clear();
+                    &buf[n - max_bytes..n]
+                } else {
+                    let overflow = (ring.len() + n).saturating_sub(max_bytes);
+                    for _ in 0..overflow {
+                        ring.pop_front();
+                    }
+                    &buf[..n]
+                };
+                ring.extend(slice);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let bytes: Vec<u8> = ring.into_iter().collect();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn booted_with_systemd() -> bool {
@@ -107,15 +183,36 @@ fn booted_with_systemd() -> bool {
 /// Run a script as root (outside the helper's sandbox when systemd is there) and wait for it.
 fn run_privileged(script: &str, arg: Option<&str>) -> Result<()> {
     let systemd = booted_with_systemd();
+    if systemd {
+        let _ = crate::tun::run_status_timeout(
+            "systemctl",
+            &["reset-failed", &format!("{UNIT}.service")],
+            std::time::Duration::from_secs(5),
+        );
+    }
     let (prog, args) = command_args(systemd, script, arg);
-    let mut child = Command::new(&prog)
-        .args(&args)
+    let mut cmd = Command::new(&prog);
+    cmd.args(&args)
         .env_clear()
         .env("PATH", PATH_ENV)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    if !systemd {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setpgid(0, 0) is async-signal-safe and puts the child in its own group so
+        // timeout cleanup can kill the entire subtree.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("cannot start {prog}"))?;
     let pid = child.id();
@@ -123,21 +220,11 @@ fn run_privileged(script: &str, arg: Option<&str>) -> Result<()> {
     // take the pipes out first so waiting and reading cannot deadlock on a full pipe
     let (so, se) = (child.stdout.take(), child.stderr.take());
     std::thread::spawn(move || {
-        use std::io::Read;
-        let (mut out, mut err) = (String::new(), String::new());
-        let t = so.map(|mut s| {
-            std::thread::spawn(move || {
-                let mut b = String::new();
-                let _ = s.read_to_string(&mut b);
-                b
-            })
-        });
-        if let Some(mut s) = se {
-            let _ = s.read_to_string(&mut err);
-        }
-        if let Some(t) = t {
-            out = t.join().unwrap_or_default();
-        }
+        let t = so.map(|s| std::thread::spawn(move || read_tail(s, MAX_CAPTURE_BYTES)));
+        let err = se
+            .map(|s| read_tail(s, MAX_CAPTURE_BYTES))
+            .unwrap_or_default();
+        let out = t.and_then(|h| h.join().ok()).unwrap_or_default();
         let status = child.wait();
         let _ = tx.send((status, format!("{out}\n{err}")));
     });
@@ -155,16 +242,41 @@ fn run_privileged(script: &str, arg: Option<&str>) -> Result<()> {
         }
         Ok((Err(e), _)) => bail!("installation failed: {e}"),
         Err(_) => {
-            // SAFETY: plain signal to the child we started.
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            // SAFETY: plain signal to the child / process group we created.
+            unsafe {
+                if !systemd && pid > 1 {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
             if systemd {
-                let _ = Command::new("systemctl")
-                    .args(["stop", &format!("{UNIT}.service")])
-                    .env("PATH", PATH_ENV)
-                    .status();
+                let _ = crate::tun::run_status_timeout(
+                    "systemctl",
+                    &["stop", &format!("{UNIT}.service")],
+                    std::time::Duration::from_secs(10),
+                );
             }
             bail!("installation failed: timed out")
         }
+    }
+}
+
+fn fetch_sums_with_timeout(
+    tag: &str,
+    proxy: Option<std::net::SocketAddr>,
+) -> Result<std::collections::HashMap<String, String>> {
+    let tag_owned = tag.to_string();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = updater::fetch_official_sums_blocking(&tag_owned, proxy);
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(SUMS_TIMEOUT) {
+        Ok(res) => res,
+        Err(_) => bail!(
+            "timed out fetching SHA256SUMS.txt after {}s",
+            SUMS_TIMEOUT.as_secs()
+        ),
     }
 }
 
@@ -202,10 +314,10 @@ pub fn install_update(
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&staged)
         .context("cannot create the staged copy")?;
-    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o644))?;
+    dst.set_permissions(std::fs::Permissions::from_mode(0o644))?;
     let (_, got) = updater::copy_and_hash(src, dst, updater::MAX_PACKAGE_BYTES).map_err(reject)?;
 
-    let sums = updater::fetch_official_sums_blocking(tag, proxy).map_err(|e| {
+    let sums = fetch_sums_with_timeout(tag, proxy).map_err(|e| {
         anyhow!("{UNVERIFIABLE_PREFIX}could not fetch the official SHA256SUMS.txt: {e:#}")
     })?;
     updater::check_hash(name, &got, &sums).map_err(reject)?;
@@ -289,9 +401,31 @@ mod tests {
         assert!(systemd_run_refused(
             "Failed to connect to bus: No such file or directory"
         ));
+        assert!(systemd_run_refused(
+            "Unit sepehr-pkg-install.service already loaded"
+        ));
+        assert!(systemd_run_refused(
+            "Failed to start transient service unit: File already exists"
+        ));
         assert!(!systemd_run_refused(
             "E: Unable to locate package strongswan-swanctl"
         ));
+    }
+
+    #[test]
+    fn read_tail_bounds_capture_and_keeps_end() {
+        let data = format!("{}END-MARKER", "a".repeat(200));
+        let got = read_tail(data.as_bytes(), 32);
+        assert_eq!(got.len(), 32);
+        assert!(got.ends_with("END-MARKER"), "{got}");
+    }
+
+    #[test]
+    fn package_scripts_clean_up_staged_file_and_avoid_blind_fallback() {
+        let deb = package_script(PkgKind::Deb);
+        assert!(deb.contains("rm -f \"$1\"") && !deb.contains("dpkg -i"));
+        let rpm = package_script(PkgKind::Rpm);
+        assert!(rpm.contains("rm -f \"$1\"") && rpm.contains("dnf install -y \"$1\""));
     }
 
     #[test]

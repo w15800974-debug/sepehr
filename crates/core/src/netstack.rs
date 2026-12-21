@@ -10,7 +10,7 @@ use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant as SInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,8 +20,9 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 const MAX_CONNS: usize = 384;
-const RX_BUF: usize = 1024 * 1024;
-const TX_BUF: usize = 512 * 1024;
+const MAX_DNSQ: usize = 256;
+const RX_BUF: usize = 256 * 1024;
+const TX_BUF: usize = 128 * 1024;
 const CHANNEL_CAP: usize = 256;
 const COPY_BUF: usize = 64 * 1024;
 const UDP_BURST_MAX: usize = 256;
@@ -199,9 +200,10 @@ struct Dev {
     rx: VecDeque<Vec<u8>>,
     tx: VecDeque<Vec<u8>>,
     pool: Vec<Vec<u8>>,
+    rx_recycled: Vec<Vec<u8>>,
     mtu: usize,
 }
-struct Rx(Vec<u8>);
+struct Rx<'a>(Vec<u8>, &'a mut Vec<Vec<u8>>);
 struct Tx<'a>(&'a mut VecDeque<Vec<u8>>, &'a mut Vec<Vec<u8>>);
 
 fn take_buf(pool: &mut Vec<Vec<u8>>, len: usize) -> Vec<u8> {
@@ -220,9 +222,11 @@ fn recycle_buf(pool: &mut Vec<Vec<u8>>, mut b: Vec<u8>) {
     }
 }
 
-impl RxToken for Rx {
+impl RxToken for Rx<'_> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
+        let r = f(&self.0);
+        recycle_buf(self.1, self.0);
+        r
     }
 }
 
@@ -236,11 +240,14 @@ impl TxToken for Tx<'_> {
 }
 
 impl Device for Dev {
-    type RxToken<'a> = Rx;
+    type RxToken<'a> = Rx<'a>;
     type TxToken<'a> = Tx<'a>;
-    fn receive(&mut self, _: SInstant) -> Option<(Rx, Tx<'_>)> {
+    fn receive(&mut self, _: SInstant) -> Option<(Rx<'_>, Tx<'_>)> {
         let p = self.rx.pop_front()?;
-        Some((Rx(p), Tx(&mut self.tx, &mut self.pool)))
+        Some((
+            Rx(p, &mut self.rx_recycled),
+            Tx(&mut self.tx, &mut self.pool),
+        ))
     }
     fn transmit(&mut self, _: SInstant) -> Option<Tx<'_>> {
         (self.tx.len() < TX_QUEUE_MAX).then_some(Tx(&mut self.tx, &mut self.pool))
@@ -273,6 +280,7 @@ enum Req {
 
 struct Conn {
     h: SocketHandle,
+    port: u16,
     reply: Option<oneshot::Sender<Result<ClientIo, String>>>,
     client: Option<ClientIo>,
     to_client: Option<mpsc::Sender<Vec<u8>>>,
@@ -286,6 +294,7 @@ struct Conn {
 
 struct DnsJob {
     h: SocketHandle,
+    port: u16,
     query: Vec<u8>,
     sent: u8,
     next_try: Instant,
@@ -294,18 +303,37 @@ struct DnsJob {
 }
 
 fn rand_u16() -> u16 {
+    use ring::rand::{SecureRandom, SystemRandom};
     let mut b = [0u8; 2];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut b);
-    }
+    let _ = SystemRandom::new().fill(&mut b);
     u16::from_le_bytes(b)
+}
+
+fn alloc_port(port_ctr: &mut u16, used_ports: &HashSet<u16>) -> Option<u16> {
+    const MIN: u16 = 20_000;
+    const MAX: u16 = 60_000;
+    const SPAN: u32 = (MAX - MIN + 1) as u32;
+    for _ in 0..SPAN {
+        *port_ctr = if *port_ctr >= MAX || *port_ctr < MIN {
+            MIN
+        } else {
+            *port_ctr + 1
+        };
+        if !used_ports.contains(port_ctr) {
+            return Some(*port_ctr);
+        }
+    }
+    None
 }
 
 async fn send_net_all(udp: &UdpSocket, pkts: &mut Vec<Vec<u8>>) {
     for p in pkts.drain(..) {
-        if udp.try_send(&p).is_err() {
-            let _ = udp.send(&p).await;
+        match udp.try_send(&p) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let _ = udp.send(&p).await;
+            }
+            Err(_) => {}
         }
     }
 }
@@ -317,6 +345,7 @@ fn handle_req(
     conns: &mut Vec<Conn>,
     dnsq: &mut Vec<DnsJob>,
     port_ctr: &mut u16,
+    used_ports: &mut HashSet<u16>,
     dns_id: &mut u16,
 ) {
     match req {
@@ -328,10 +357,9 @@ fn handle_req(
                 let _ = reply.send(Err("too many connections".into()));
                 return;
             }
-            *port_ctr = if *port_ctr >= 60000 {
-                20000
-            } else {
-                *port_ctr + 1
+            let Some(port) = alloc_port(port_ctr, used_ports) else {
+                let _ = reply.send(Err("no ephemeral ports available".into()));
+                return;
             };
             let mut s = tcp::Socket::new(
                 tcp::SocketBuffer::new(vec![0u8; RX_BUF]),
@@ -343,17 +371,19 @@ fn handle_req(
             match s.connect(
                 iface.context(),
                 (remote.ip().to_owned(), remote.port()),
-                *port_ctr,
+                port,
             ) {
                 Err(e) => {
                     let _ = reply.send(Err(format!("{e}")));
                 }
                 Ok(()) => {
+                    used_ports.insert(port);
                     let h = sockets.add(s);
                     let (c2r_tx, c2r_rx) = mpsc::channel(CHANNEL_CAP);
                     let (r2c_tx, r2c_rx) = mpsc::channel(CHANNEL_CAP);
                     conns.push(Conn {
                         h,
+                        port,
                         reply: Some(reply),
                         client: Some(ClientIo {
                             to_remote: c2r_tx,
@@ -371,22 +401,27 @@ fn handle_req(
             }
         }
         Req::Resolve { name, reply } => {
-            *dns_id = dns_id.wrapping_add(1);
-            *port_ctr = if *port_ctr >= 60000 {
-                20000
-            } else {
-                *port_ctr + 1
+            if dnsq.len() >= MAX_DNSQ {
+                let _ = reply.send(None);
+                return;
+            }
+            let Some(port) = alloc_port(port_ctr, used_ports) else {
+                let _ = reply.send(None);
+                return;
             };
+            *dns_id = dns_id.wrapping_add(1);
             let mut s = udp::Socket::new(
                 udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 2048]),
                 udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 2048]),
             );
-            if s.bind(*port_ctr).is_err() {
+            if s.bind(port).is_err() {
                 let _ = reply.send(None);
             } else {
+                used_ports.insert(port);
                 let h = sockets.add(s);
                 dnsq.push(DnsJob {
                     h,
+                    port,
                     query: crate::dns::build_query(*dns_id, &name, crate::dns::TYPE_A),
                     sent: 0,
                     next_try: Instant::now(),
@@ -416,6 +451,7 @@ async fn engine<D: TunnelDriver>(
         rx: VecDeque::with_capacity(256),
         tx: VecDeque::with_capacity(256),
         pool: Vec::with_capacity(POOL_MAX),
+        rx_recycled: Vec::with_capacity(64),
         mtu,
     };
     let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut dev, now());
@@ -428,11 +464,13 @@ async fn engine<D: TunnelDriver>(
     let mut sockets = SocketSet::new(vec![]);
     let mut conns: Vec<Conn> = vec![];
     let mut dnsq: Vec<DnsJob> = vec![];
+    let mut used_ports: HashSet<u16> = HashSet::new();
     let mut port_ctr: u16 = 20000 + rand_u16() % 30000;
     let mut ubuf = vec![0u8; 65536];
     let mut net_out: Vec<Vec<u8>> = Vec::with_capacity(32);
     let mut timers = tokio::time::interval(Duration::from_millis(250));
     let mut dns_id: u16 = rand_u16();
+    let mut udp_errs: u32 = 0;
 
     driver.start(&mut net_out);
     send_net_all(&udp, &mut net_out).await;
@@ -440,12 +478,16 @@ async fn engine<D: TunnelDriver>(
         return;
     }
 
+    let sleep = tokio::time::sleep(Duration::from_millis(250));
+    tokio::pin!(sleep);
+
     loop {
         let delay = iface
             .poll_delay(now(), &sockets)
             .map(|d| Duration::from_micros(d.total_micros()))
             .unwrap_or(Duration::from_millis(250))
             .clamp(Duration::from_millis(1), Duration::from_millis(250));
+        sleep.as_mut().reset(tokio::time::Instant::now() + delay);
         tokio::select! {
             _ = stop.changed() => {
                 driver.shutdown(&mut net_out);
@@ -455,6 +497,7 @@ async fn engine<D: TunnelDriver>(
             r = udp.recv(&mut ubuf) => {
                 match r {
                     Ok(n) => {
+                        udp_errs = 0;
                         let pool = &mut dev.pool;
                         let rxq = &mut dev.rx;
                         let mut push_ip = |ip_pkt: &[u8]| {
@@ -475,16 +518,24 @@ async fn engine<D: TunnelDriver>(
                             break;
                         }
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => continue,
+                    Err(_) => {
+                        udp_errs = udp_errs.saturating_add(1);
+                        if udp_errs >= 3 {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        } else {
+                            tokio::task::yield_now().await;
+                        }
+                    }
                 }
             }
             _ = notify.notified() => {}
             req = req_rx.recv() => {
                 let Some(req) = req else { break };
-                handle_req(req, &mut iface, &mut sockets, &mut conns, &mut dnsq, &mut port_ctr, &mut dns_id);
+                handle_req(req, &mut iface, &mut sockets, &mut conns, &mut dnsq, &mut port_ctr, &mut used_ports, &mut dns_id);
                 for _ in 0..32 {
                     match req_rx.try_recv() {
-                        Ok(r) => handle_req(r, &mut iface, &mut sockets, &mut conns, &mut dnsq, &mut port_ctr, &mut dns_id),
+                        Ok(r) => handle_req(r, &mut iface, &mut sockets, &mut conns, &mut dnsq, &mut port_ctr, &mut used_ports, &mut dns_id),
                         Err(_) => break,
                     }
                 }
@@ -496,24 +547,27 @@ async fn engine<D: TunnelDriver>(
                     break;
                 }
             }
-            _ = tokio::time::sleep(delay) => {}
+            _ = &mut sleep => {}
         }
 
-        for pass in 0..4 {
+        for _pass in 0..4 {
             let t = now();
             iface.poll(t, &mut dev, &mut sockets);
-            service_tcp(&mut conns, &mut sockets);
-            service_dns(&mut dnsq, &mut sockets, dns);
+            for b in dev.rx_recycled.drain(..) {
+                recycle_buf(&mut dev.pool, b);
+            }
+            service_tcp(&mut conns, &mut sockets, &mut used_ports);
+            service_dns(&mut dnsq, &mut sockets, &mut used_ports, dns);
             iface.poll(t, &mut dev, &mut sockets);
+            for b in dev.rx_recycled.drain(..) {
+                recycle_buf(&mut dev.pool, b);
+            }
             while let Some(pkt) = dev.tx.pop_front() {
                 stats.tx.fetch_add(pkt.len() as u64, Ordering::Relaxed);
                 driver.encapsulate(&pkt, &mut net_out);
                 recycle_buf(&mut dev.pool, pkt);
             }
             send_net_all(&udp, &mut net_out).await;
-            if pass > 0 && dev.rx.is_empty() && dev.tx.is_empty() {
-                break;
-            }
             if dev.rx.is_empty() && dev.tx.is_empty() {
                 break;
             }
@@ -521,7 +575,7 @@ async fn engine<D: TunnelDriver>(
     }
 }
 
-fn service_tcp(conns: &mut Vec<Conn>, sockets: &mut SocketSet<'_>) {
+fn service_tcp(conns: &mut Vec<Conn>, sockets: &mut SocketSet<'_>, used_ports: &mut HashSet<u16>) {
     conns.retain_mut(|c| {
         let s = sockets.get_mut::<tcp::Socket>(c.h);
         if c.reply.is_some() {
@@ -545,6 +599,7 @@ fn service_tcp(conns: &mut Vec<Conn>, sockets: &mut SocketSet<'_>) {
                     }
                     s.abort();
                     sockets.remove(c.h);
+                    used_ports.remove(&c.port);
                     return false;
                 }
             }
@@ -581,6 +636,17 @@ fn service_tcp(conns: &mut Vec<Conn>, sockets: &mut SocketSet<'_>) {
             s.close();
             c.closing_since = Some(Instant::now());
         }
+        if c.closing_since.is_none()
+            && matches!(
+                s.state(),
+                tcp::State::FinWait1
+                    | tcp::State::FinWait2
+                    | tcp::State::Closing
+                    | tcp::State::LastAck
+            )
+        {
+            c.closing_since = Some(Instant::now());
+        }
         if let Some(tx) = &c.to_client {
             while s.can_recv() && tx.capacity() > 0 {
                 let v = s.recv(|b| {
@@ -607,23 +673,37 @@ fn service_tcp(conns: &mut Vec<Conn>, sockets: &mut SocketSet<'_>) {
         if dead {
             s.abort();
             sockets.remove(c.h);
+            used_ports.remove(&c.port);
             return false;
         }
         true
     });
 }
 
-fn service_dns(jobs: &mut Vec<DnsJob>, sockets: &mut SocketSet<'_>, dns: Ipv4Addr) {
+fn service_dns(
+    jobs: &mut Vec<DnsJob>,
+    sockets: &mut SocketSet<'_>,
+    used_ports: &mut HashSet<u16>,
+    dns: Ipv4Addr,
+) {
     jobs.retain_mut(|j| {
         let s = sockets.get_mut::<udp::Socket>(j.h);
         let mut answer = None;
+        let mut got_reply = false;
         while let Ok((data, _)) = s.recv() {
+            if !crate::dns::reply_matches(&j.query, data) {
+                continue;
+            }
+            // Fail fast on NXDOMAIN / NODATA / SERVFAIL instead of retrying 4x for 9 s.
+            got_reply = true;
             if let Some(ip) = crate::dns::answer_ipv4s(data).first() {
                 answer = Some(*ip);
-                break;
             }
+            break;
         }
-        let done = answer.is_some() || Instant::now() > j.deadline;
+        let done = got_reply
+            || Instant::now() > j.deadline
+            || (j.sent >= 4 && Instant::now() >= j.next_try);
         if !done && Instant::now() >= j.next_try && j.sent < 4 && s.can_send() {
             let _ = s.send_slice(&j.query, IpEndpoint::new(IpAddress::Ipv4(dns), 53));
             j.sent += 1;
@@ -635,6 +715,7 @@ fn service_dns(jobs: &mut Vec<DnsJob>, sockets: &mut SocketSet<'_>, dns: Ipv4Add
                 let _ = r.send(answer);
             }
             sockets.remove(j.h);
+            used_ports.remove(&j.port);
             return false;
         }
         true
@@ -658,23 +739,39 @@ async fn socks_client(
     cache: DnsCache,
 ) -> Result<()> {
     s.set_nodelay(true).ok();
-    let mut h = [0u8; 2];
-    s.read_exact(&mut h).await?;
-    if h[0] != 5 {
-        bail!("not SOCKS5");
-    }
-    let mut methods = vec![0u8; h[1] as usize];
-    s.read_exact(&mut methods).await?;
-    s.write_all(&[5, 0]).await?;
-    let mut r = [0u8; 3];
-    s.read_exact(&mut r).await?;
-    if r[1] != 1 {
-        reply_code(&mut s, 0x07).await;
+    let target = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut h = [0u8; 2];
+        s.read_exact(&mut h).await?;
+        if h[0] != 5 {
+            bail!("not SOCKS5");
+        }
+        let mut methods = vec![0u8; h[1] as usize];
+        s.read_exact(&mut methods).await?;
+        if !methods.contains(&0x00) {
+            let _ = s.write_all(&[5, 0xff]).await;
+            return Ok(None);
+        }
+        s.write_all(&[5, 0]).await?;
+        let mut r = [0u8; 3];
+        s.read_exact(&mut r).await?;
+        if r[0] != 5 {
+            reply_code(&mut s, 0x01).await;
+            return Ok(None);
+        }
+        if r[1] != 1 {
+            reply_code(&mut s, 0x07).await;
+            return Ok(None);
+        }
+        let target = socks::read_target(&mut s)
+            .await
+            .map_err(|e| anyhow!("{e:?}"))?;
+        Ok::<_, anyhow::Error>(Some(target))
+    })
+    .await
+    .map_err(|_| anyhow!("SOCKS5 handshake timed out"))??;
+    let Some(target) = target else {
         return Ok(());
-    }
-    let target = socks::read_target(&mut s)
-        .await
-        .map_err(|e| anyhow!("{e:?}"))?;
+    };
     let remote = match target {
         Target::Ip(SocketAddr::V4(a)) => a,
         Target::Ip(_) => {
@@ -702,8 +799,16 @@ async fn socks_client(
                         .and_then(|r| r.ok())
                         .flatten();
                     if let (Some(ip), Ok(mut c)) = (ip, cache.lock()) {
-                        if c.len() > 4096 {
-                            c.clear();
+                        if c.len() >= 4096 {
+                            c.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(120));
+                            if c.len() >= 4096 {
+                                let mut by_age: Vec<(Instant, String)> =
+                                    c.iter().map(|(k, (_, t))| (*t, k.clone())).collect();
+                                by_age.sort_by_key(|(t, _)| *t);
+                                for (_, old_k) in by_age.into_iter().take(512) {
+                                    c.remove(&old_k);
+                                }
+                            }
                         }
                         c.insert(key, (ip, Instant::now()));
                     }

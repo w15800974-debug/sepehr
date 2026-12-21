@@ -63,18 +63,21 @@ impl Default for AppState {
     }
 }
 
-static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 static STATE: OnceLock<AppState> = OnceLock::new();
 
-fn rt() -> &'static Runtime {
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .worker_threads(4)
-            .thread_name("sepehr-rt")
-            .build()
-            .expect("tokio runtime")
-    })
+fn rt() -> Result<&'static Runtime, String> {
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(4)
+                .thread_name("sepehr-rt")
+                .build()
+                .map_err(|e| format!("failed to build tokio runtime: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn state() -> &'static AppState {
@@ -110,10 +113,15 @@ fn store_settings(st: &AppState, s: &Settings) {
 }
 
 fn current_status_sync(st: &AppState) -> Status {
-    let g = st.session.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(sess) = g.as_ref() {
-        let s = sess.status();
-        *st.last_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+    let gen_before = st.session_gen.load(Ordering::SeqCst);
+    let live = {
+        let g = st.session.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|sess| sess.status())
+    };
+    if let Some(s) = live {
+        if st.session_gen.load(Ordering::SeqCst) == gen_before {
+            *st.last_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
+        }
         return s;
     }
     if let Some(prev) = st
@@ -135,10 +143,18 @@ fn current_status_sync(st: &AppState) -> Status {
 
 async fn ws_api_for(st: &AppState, via_aether: bool) -> windscribe::Api {
     let cur = current_status_sync(st);
-    let bridge = (cur.phase == Phase::Connected)
-        .then(|| cur.bridge.parse::<std::net::SocketAddr>().ok())
-        .flatten();
-    windscribe::Api::for_bridge(via_aether, bridge)
+    let settings = cached_settings(st);
+    let proxy = if via_aether {
+        (cur.stage1 && !cur.stage1_addr.is_empty())
+            .then(|| cur.stage1_addr.parse::<std::net::SocketAddr>().ok())
+            .flatten()
+    } else {
+        (cur.phase == Phase::Connected)
+            .then(|| cur.bridge.parse::<std::net::SocketAddr>().ok())
+            .flatten()
+    };
+    windscribe::Api::for_bridge(via_aether, proxy)
+        .with_extra_domains(&settings.windscribe_api_domains)
 }
 
 fn ws_step(
@@ -288,8 +304,12 @@ async fn watch_session_loop(
             Err(_) => {
                 if session_gen.load(Ordering::SeqCst) == my_gen {
                     let final_status = rx.borrow().clone();
-                    *last_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(final_status);
-                    *session_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    {
+                        *session_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
+                    if session_gen.load(Ordering::SeqCst) == my_gen {
+                        *last_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(final_status);
+                    }
                     coord.signal_exit();
                 }
                 break;
@@ -299,6 +319,7 @@ async fn watch_session_loop(
 }
 
 pub(crate) fn start_session_impl(st: &AppState, raw_settings: &str) -> Result<Value, String> {
+    let runtime = rt()?;
     let _op = st.session_op.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = if raw_settings.trim().is_empty() {
         cached_settings(st)
@@ -314,7 +335,8 @@ pub(crate) fn start_session_impl(st: &AppState, raw_settings: &str) -> Result<Va
     let my_gen = st.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let old = st.session.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(prev) = old {
-        rt().block_on(prev.stop());
+        st.tun_coord.cancel_pending();
+        runtime.block_on(prev.stop());
     }
     st.tun_coord.clear_events();
     *st.last_status.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -325,12 +347,12 @@ pub(crate) fn start_session_impl(st: &AppState, raw_settings: &str) -> Result<Va
             coord: st.tun_coord.clone(),
         });
         let s2 = s.clone();
-        rt().block_on(async move { Session::start_android(s2, adapter) })
+        runtime.block_on(async move { Session::start_android(s2, adapter) })
     };
     #[cfg(not(target_os = "android"))]
     let sess = {
         let s2 = s.clone();
-        rt().block_on(async move { Session::start(s2) })
+        runtime.block_on(async move { Session::start(s2) })
     };
 
     let rx = sess.subscribe();
@@ -338,7 +360,7 @@ pub(crate) fn start_session_impl(st: &AppState, raw_settings: &str) -> Result<Va
     let session_slot = st.session.clone();
     let last_status = st.last_status.clone();
     let session_gen = st.session_gen.clone();
-    rt().spawn(watch_session_loop(
+    runtime.spawn(watch_session_loop(
         rx,
         coord,
         session_slot,
@@ -355,11 +377,34 @@ pub(crate) fn stop_session_impl(st: &AppState) {
     let _op = st.session_op.lock().unwrap_or_else(|e| e.into_inner());
     st.session_gen.fetch_add(1, Ordering::SeqCst);
     let old = st.session.lock().unwrap_or_else(|e| e.into_inner()).take();
+    st.tun_coord.signal_exit();
     if let Some(sess) = old {
-        rt().block_on(sess.stop());
+        if let Ok(runtime) = rt() {
+            runtime.block_on(sess.stop());
+        }
     }
     *st.last_status.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    st.tun_coord.signal_exit();
+}
+
+fn run_diagnostics_impl(private_dns: &str) -> String {
+    let runtime = match rt() {
+        Ok(r) => r,
+        Err(e) => return err_json(e),
+    };
+    let st = state();
+    let cur = current_status_sync(st);
+    let bridge = (cur.phase == Phase::Connected)
+        .then(|| cur.bridge.parse().ok())
+        .flatten();
+    let pdns = (!private_dns.trim().is_empty()).then(|| private_dns.trim().to_string());
+    let ctx = diagnose::DiagContext {
+        bridge,
+        kernel_tun: false,
+        tun_mode: true,
+        private_dns: pdns,
+    };
+    let rep = runtime.block_on(diagnose::run_with_context(&ctx));
+    ok_json(json!(rep))
 }
 
 // ========================================================================= JNI
@@ -378,16 +423,43 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_init(
             return err_json("filesDir is empty");
         }
         paths::set_app_dirs(PathBuf::from(&fdir), PathBuf::from(&ldir));
+        log::set_sink(crate::jni_ffi::android_log_sink);
+        log::open_log_file();
         let st = state();
         if !ldir.is_empty() {
             st.tun_coord.set_native_lib_dir(PathBuf::from(&ldir));
         }
-        let _ = rt();
+        if let Err(e) = rt() {
+            log_android(true, &e);
+            return err_json(e);
+        }
         log_android(
             false,
             &format!("Sepehr core {} initialized", sepehr_core::VERSION),
         );
         ok_json(json!({ "version": sepehr_core::VERSION }))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_getLang(
+    env: JNIEnvPtr,
+    _cls: JClass,
+) -> JString {
+    jni_wrap(env, || {
+        let lang = cached_settings(state()).lang;
+        ok_json(json!({ "lang": lang }))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_cancelTunWait(
+    env: JNIEnvPtr,
+    _cls: JClass,
+) -> JString {
+    jni_wrap(env, || {
+        state().tun_coord.signal_exit_fast();
+        ok_json(json!({ "cancelled": true }))
     })
 }
 
@@ -607,7 +679,11 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_quickPingTest(
         let bridge: Option<std::net::SocketAddr> = (cur.phase == Phase::Connected)
             .then(|| cur.bridge.parse().ok())
             .flatten();
-        let res = rt().block_on(async move {
+        let runtime = match rt() {
+            Ok(r) => r,
+            Err(e) => return err_json(e),
+        };
+        let res = runtime.block_on(async move {
             let mut samples: Vec<Option<f64>> = Vec::with_capacity(3);
             for i in 0..3 {
                 let s = match bridge {
@@ -643,14 +719,18 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_runDiagnostics(
     env: JNIEnvPtr,
     _cls: JClass,
 ) -> JString {
+    jni_wrap(env, || run_diagnostics_impl(""))
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_runDiagnosticsWithContext(
+    env: JNIEnvPtr,
+    _cls: JClass,
+    private_dns: JString,
+) -> JString {
     jni_wrap(env, || {
-        let st = state();
-        let cur = current_status_sync(st);
-        let bridge = (cur.phase == Phase::Connected)
-            .then(|| cur.bridge.parse().ok())
-            .flatten();
-        let rep = rt().block_on(diagnose::run(bridge));
-        ok_json(json!(rep))
+        let pdns = jstring_to_string(env, private_dns);
+        run_diagnostics_impl(&pdns)
     })
 }
 
@@ -706,8 +786,15 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_wsStatus(
         let st = state();
         let mut err = Value::Null;
         if refresh != 0 && windscribe::Stored::load().is_some() {
-            if let Err(e) = rt().block_on(async { ws_api_for(st, false).await.status().await }) {
-                err = Value::String(e.to_string());
+            match rt() {
+                Ok(runtime) => {
+                    if let Err(e) =
+                        runtime.block_on(async { ws_api_for(st, false).await.status().await })
+                    {
+                        err = Value::String(e.to_string());
+                    }
+                }
+                Err(e) => err = Value::String(e),
             }
         }
         let mut v = windscribe::public_view();
@@ -724,7 +811,7 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_wsAccounts(
 ) -> JString {
     jni_wrap(env, || {
         let mut v = wsaccounts::public_list();
-        v["strongswan"] = json!(false);
+        v["strongswan"] = json!(sepehr_core::wsproto::ike_engine_available());
         ok_json(v)
     })
 }
@@ -735,13 +822,18 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_wsAccountsRefresh(
     _cls: JClass,
 ) -> JString {
     jni_wrap(env, || {
+        let runtime = match rt() {
+            Ok(r) => r,
+            Err(e) => return err_json(e),
+        };
         let st = state();
-        let failed = rt().block_on(async {
+        let failed = runtime.block_on(async {
             let api = ws_api_for(st, false).await;
             wsaccounts::refresh_all(&api).await
         });
         let mut v = wsaccounts::public_list();
         v["failed"] = json!(failed);
+        v["account"] = windscribe::public_view();
         ok_json(v)
     })
 }
@@ -811,9 +903,14 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_wsLogin(
         if u.is_empty() || p.is_empty() {
             return err_json("Windscribe: enter the username and the password");
         }
+        let runtime = match rt() {
+            Ok(r) => r,
+            Err(e) => return err_json(e),
+        };
         let via = via_aether != 0;
         let st = state();
-        let step = rt().block_on(async { ws_api_for(st, via).await.login_begin(&u, &p, &c).await });
+        let step =
+            runtime.block_on(async { ws_api_for(st, via).await.login_begin(&u, &p, &c).await });
         match ws_step(st, step, (u, p, c, via)) {
             Ok(v) => ok_json(v),
             Err(e) => err_json(e),
@@ -851,12 +948,16 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_wsLoginCaptcha(
         if !tc.is_empty() {
             p.code = tc.to_string();
         }
+        let runtime = match rt() {
+            Ok(r) => r,
+            Err(e) => return err_json(e),
+        };
         let sol = windscribe::Solution {
             answer: ans,
             trail_x: tx,
             trail_y: ty,
         };
-        let step = rt().block_on(async {
+        let step = runtime.block_on(async {
             ws_api_for(st, p.via_aether)
                 .await
                 .login_solve((&p.username, &p.password, &p.code), &p.ticket, &sol)
@@ -884,7 +985,11 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_wsLoginCaptchaNew(
         else {
             return err_json("Windscribe: no login is waiting for a CAPTCHA");
         };
-        let step = rt().block_on(async {
+        let runtime = match rt() {
+            Ok(r) => r,
+            Err(e) => return err_json(e),
+        };
+        let step = runtime.block_on(async {
             ws_api_for(st, p.via_aether)
                 .await
                 .login_again((&p.username, &p.password, &p.code), &p.ticket, false)
@@ -922,9 +1027,13 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_wsLoginHash(
                 "Windscribe: the account hash is not valid (it is 32+ letters and digits)",
             );
         }
+        let runtime = match rt() {
+            Ok(r) => r,
+            Err(e) => return err_json(e),
+        };
         let via = via_aether != 0;
         let st = state();
-        match rt().block_on(async { ws_api_for(st, via).await.login_hash(&h).await }) {
+        match runtime.block_on(async { ws_api_for(st, via).await.login_hash(&h).await }) {
             Ok(_) => ok_json(json!({ "ok": true, "account": windscribe::public_view() })),
             Err(e) => err_json(e),
         }
@@ -938,9 +1047,13 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_wsSignup(
     via_aether: JBoolean,
 ) -> JString {
     jni_wrap(env, || {
+        let runtime = match rt() {
+            Ok(r) => r,
+            Err(e) => return err_json(e),
+        };
         let via = via_aether != 0;
         let st = state();
-        let (user, pass, step) = rt().block_on(async {
+        let (user, pass, step) = runtime.block_on(async {
             let api = ws_api_for(st, via).await;
             let (u, p) = api.generate_credentials().await;
             let res = api.signup_begin((&u, &p)).await;
@@ -977,12 +1090,16 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_wsSignupCaptcha(
         else {
             return err_json("Windscribe: no sign-up is waiting for a CAPTCHA");
         };
+        let runtime = match rt() {
+            Ok(r) => r,
+            Err(e) => return err_json(e),
+        };
         let sol = windscribe::Solution {
             answer: ans,
             trail_x: tx,
             trail_y: ty,
         };
-        let step = rt().block_on(async {
+        let step = runtime.block_on(async {
             ws_api_for(st, p.via_aether)
                 .await
                 .signup_solve((&p.username, &p.password), &p.ticket, &sol)
@@ -1010,7 +1127,11 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_wsSignupCaptchaNew(
         else {
             return err_json("Windscribe: no sign-up is waiting for a CAPTCHA");
         };
-        let step = rt().block_on(async {
+        let runtime = match rt() {
+            Ok(r) => r,
+            Err(e) => return err_json(e),
+        };
+        let step = runtime.block_on(async {
             ws_api_for(st, p.via_aether)
                 .await
                 .signup_again((&p.username, &p.password), &p.ticket, false)
@@ -1040,8 +1161,12 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_wsLogout(
     _cls: JClass,
 ) -> JString {
     jni_wrap(env, || {
+        let runtime = match rt() {
+            Ok(r) => r,
+            Err(e) => return err_json(e),
+        };
         let st = state();
-        rt().block_on(async { ws_api_for(st, false).await.logout().await });
+        runtime.block_on(async { ws_api_for(st, false).await.logout().await });
         ok_json(windscribe::public_view())
     })
 }
@@ -1056,9 +1181,13 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_wsLocations(
         let Some(stored) = windscribe::Stored::load() else {
             return err_json(windscribe::WsError::NotLoggedIn);
         };
+        let runtime = match rt() {
+            Ok(r) => r,
+            Err(e) => return err_json(e),
+        };
         let st = state();
         let r = refresh != 0;
-        match rt().block_on(async { ws_api_for(st, false).await.inventory(r).await }) {
+        match runtime.block_on(async { ws_api_for(st, false).await.inventory(r).await }) {
             Ok(inv) => ok_json(json!({
                 "premium": stored.info.is_premium,
                 "ports": windscribe::WG_PORTS,

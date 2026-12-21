@@ -8,9 +8,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(target_os = "android")]
+use std::sync::Condvar;
+#[cfg(target_os = "android")]
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+#[cfg(target_os = "android")]
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
 const HEV_INIT: u8 = 0;
@@ -100,8 +104,10 @@ fn load_hev_api(native_lib_dir: Option<&Path>) -> anyhow::Result<&'static HevApi
         ));
     }
 
-    let sym_main = CString::new("hev_socks5_tunnel_main_from_str").unwrap();
-    let sym_quit = CString::new("hev_socks5_tunnel_quit").unwrap();
+    let sym_main = CString::new("hev_socks5_tunnel_main_from_str")
+        .map_err(|e| anyhow!("invalid symbol name: {e}"))?;
+    let sym_quit =
+        CString::new("hev_socks5_tunnel_quit").map_err(|e| anyhow!("invalid symbol name: {e}"))?;
     // SAFETY: `handle` is a valid `dlopen` handle; symbols match `hev-main.h`.
     let main_ptr = unsafe { libc::dlsym(handle, sym_main.as_ptr()) };
     let quit_ptr = unsafe { libc::dlsym(handle, sym_quit.as_ptr()) };
@@ -116,12 +122,16 @@ fn load_hev_api(native_lib_dir: Option<&Path>) -> anyhow::Result<&'static HevApi
         quit_fn: unsafe { std::mem::transmute::<*mut std::ffi::c_void, FnQuit>(quit_ptr) },
     };
     let _ = HEV_API.set(api);
-    Ok(HEV_API.get().expect("HEV_API initialized"))
+    HEV_API
+        .get()
+        .ok_or_else(|| anyhow!("HEV_API initialization failed"))
 }
 
 pub struct HevRunner {
     running: Arc<AtomicBool>,
     lifecycle_state: Arc<AtomicU8>,
+    #[cfg(target_os = "android")]
+    finished: Arc<(Mutex<bool>, Condvar)>,
     join: Mutex<Option<JoinHandle<i32>>>,
     #[cfg(target_os = "android")]
     quit_fn: Option<FnQuit>,
@@ -143,6 +153,8 @@ impl HevRunner {
         Self {
             running: Arc::new(AtomicBool::new(false)),
             lifecycle_state: Arc::new(AtomicU8::new(HEV_STOPPED)),
+            #[cfg(target_os = "android")]
+            finished: Arc::new((Mutex::new(true), Condvar::new())),
             join: Mutex::new(None),
             #[cfg(target_os = "android")]
             quit_fn: None,
@@ -151,6 +163,24 @@ impl HevRunner {
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+
+    /// Non-blocking quit signal safe to call from UI/Binder threads (e.g. `onRevoke`/`onDestroy`).
+    pub fn request_quit(&self) {
+        #[cfg(target_os = "android")]
+        {
+            let prev = self.lifecycle_state.swap(HEV_STOPPED, Ordering::SeqCst);
+            if prev == HEV_RUNNING {
+                if let Some(q) = self.quit_fn {
+                    // SAFETY: `q` comes from a loaded shared library that stays resident.
+                    unsafe { q() };
+                }
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = self.lifecycle_state.swap(HEV_STOPPED, Ordering::SeqCst);
+        }
     }
 
     #[cfg(target_os = "android")]
@@ -168,6 +198,12 @@ impl HevRunner {
             bail!("invalid TUN file descriptor: {tun_fd}");
         }
         self.stop();
+        {
+            let (lock, _) = &*self.finished;
+            if !*lock.lock().unwrap_or_else(|e| e.into_inner()) {
+                bail!("previous hev-socks5-tunnel thread did not exit yet");
+            }
+        }
 
         let api = load_hev_api(native_lib_dir.map(PathBuf::as_path))?;
         let main_fn = api.main_fn;
@@ -186,8 +222,13 @@ impl HevRunner {
         }
         let yaml = build_hev_yaml(mtu, socks_port).into_bytes();
         self.lifecycle_state.store(HEV_INIT, Ordering::SeqCst);
+        {
+            let (lock, _) = &*self.finished;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        }
         let running = self.running.clone();
         let state = self.lifecycle_state.clone();
+        let finished = self.finished.clone();
         running.store(true, Ordering::SeqCst);
         let j = std::thread::Builder::new()
             .name("sepehr-hev".into())
@@ -206,11 +247,17 @@ impl HevRunner {
                 // SAFETY: `hev-socks5-tunnel` keeps `tun_fd_local = 0` for external fds and never closes `dup_fd`.
                 unsafe { libc::close(dup_fd) };
                 running.store(false, Ordering::SeqCst);
+                let (lock, cv) = &*finished;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cv.notify_all();
                 rc
             })
             .map_err(|e| {
                 self.lifecycle_state.store(HEV_STOPPED, Ordering::SeqCst);
                 self.running.store(false, Ordering::SeqCst);
+                let (lock, cv) = &*self.finished;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cv.notify_all();
                 unsafe { libc::close(dup_fd) };
                 anyhow!("failed to spawn sepehr-hev thread: {e}")
             })?;
@@ -233,20 +280,59 @@ impl HevRunner {
 
     pub fn stop(&mut self) {
         #[cfg(target_os = "android")]
-        let prev = self.lifecycle_state.swap(HEV_STOPPED, Ordering::SeqCst);
-        #[cfg(not(target_os = "android"))]
-        let _ = self.lifecycle_state.swap(HEV_STOPPED, Ordering::SeqCst);
-        #[cfg(target_os = "android")]
-        if prev == HEV_RUNNING {
-            if let Some(q) = self.quit_fn {
+        {
+            let prev = self.lifecycle_state.swap(HEV_STOPPED, Ordering::SeqCst);
+            let quit = if prev == HEV_RUNNING {
+                self.quit_fn
+            } else {
+                None
+            };
+            if let Some(q) = quit {
                 // SAFETY: `q` comes from a loaded shared library that stays resident.
                 unsafe { q() };
             }
+            let (lock, cv) = &*self.finished;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    crate::jni_ffi::log_android(
+                        true,
+                        "hev-socks5-tunnel did not exit within 5s after quit signals",
+                    );
+                    break;
+                }
+                let step = left.min(Duration::from_millis(50));
+                let (g, _) = cv
+                    .wait_timeout(done, step)
+                    .unwrap_or_else(|e| e.into_inner());
+                done = g;
+                if !*done {
+                    if let Some(q) = quit {
+                        // Re-signal quit periodically to close the race between
+                        // HEV_INIT -> HEV_RUNNING and C event-loop entry.
+                        unsafe { q() };
+                    }
+                }
+            }
+            let is_done = *done;
+            drop(done);
+            if is_done {
+                if let Some(j) = self.join.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = j.join();
+                }
+                self.running.store(false, Ordering::SeqCst);
+            }
         }
-        if let Some(j) = self.join.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = j.join();
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = self.lifecycle_state.swap(HEV_STOPPED, Ordering::SeqCst);
+            if let Some(j) = self.join.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = j.join();
+            }
+            self.running.store(false, Ordering::SeqCst);
         }
-        self.running.store(false, Ordering::SeqCst);
     }
 }
 

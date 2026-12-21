@@ -10,8 +10,9 @@ ExecStart=/usr/libexec/sepehr/sepehr-helper serve
 ExecStopPost=-/usr/libexec/sepehr/sepehr-helper cleanup
 # Only what a TUN/route/DNS/firewall helper needs (CAP_SETFCAP is for granting Aether --mark).
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_SETFCAP
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_SETFCAP
 NoNewPrivileges=yes
+UMask=0022
+LimitNOFILE=65536
 # (no ProtectHome: granting CAP_NET_ADMIN to a user-owned Aether copy must write its xattr)
 PrivateTmp=yes
 # No ProtectKernelModules: with it the kernel could not auto-load wireguard / xfrm_interface on systems
@@ -20,3 +21,4 @@ PrivateTmp=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 Restart=on-failure
+RestartSec=1

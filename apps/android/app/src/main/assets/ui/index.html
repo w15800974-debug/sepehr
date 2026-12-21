@@ -101,7 +101,7 @@
           <span class="brand-mark"><svg class="ic" viewBox="0 0 24 24"><use href="#i-logo" /></svg></span>
           <div class="brand-tx">
             <strong data-i18n="app_name">سپهر</strong>
-            <small id="ver" dir="ltr">0.10.2 · Android</small>
+            <small id="ver" dir="ltr">0.11.0 · Android</small>
           </div>
         </div>
         <div class="top-acts">
@@ -127,6 +127,11 @@
         <div id="notif-banner" class="banner info" hidden>
           <span data-i18n="notif_hint">برای نمایش وضعیت و دکمهٔ قطع سریع در نوار اعلان، مجوز اعلان را فعال کنید.</span>
           <button id="btn-grant-notif" type="button" class="btn small" data-i18n="notif_allow">فعال‌سازی</button>
+        </div>
+
+        <div id="sys-warn-banner" class="banner" hidden>
+          <span id="sys-warn-text"></span>
+          <button id="btn-sys-warn" type="button" class="btn small" data-i18n="open_settings">تنظیمات</button>
         </div>
 
         <!-- TAB 1: HOME -->
@@ -192,6 +197,13 @@
               </div>
               <input id="sw-ai" type="checkbox" class="toggle" />
             </label>
+            <div id="ai-note" class="smart-note" hidden>
+              <p id="ai-note-t"></p>
+              <div class="btn-pair">
+                <button id="ai-go-ws" type="button" class="btn small" data-i18n="mode_aether_windscribe">اتر + ویندسکرایب</button>
+                <button id="ai-go-psi" type="button" class="btn small ghost" data-i18n="mode_chain">اتر + سایفون</button>
+              </div>
+            </div>
           </div>
 
           <!-- Quick Windscribe Login Slot (when Windscribe mode is selected & logged out) -->
@@ -384,6 +396,12 @@
               <input id="rt-in" type="text" dir="ltr" autocapitalize="off" autocomplete="off" spellcheck="false" data-i18n-ph="rt_ph" placeholder="chatgpt.com or digikala.com" />
               <button id="rt-btn" type="button" class="btn" data-i18n="rt_btn">تست مسیر</button>
             </div>
+            <div id="rt-chips" class="rt-chips">
+              <button type="button" class="chip-filter" data-domain="chatgpt.com" dir="ltr">chatgpt.com</button>
+              <button type="button" class="chip-filter" data-domain="youtube.com" dir="ltr">youtube.com</button>
+              <button type="button" class="chip-filter" data-domain="digikala.com" dir="ltr">digikala.com</button>
+              <button type="button" class="chip-filter" data-domain="doubleclick.net" dir="ltr">doubleclick.net</button>
+            </div>
             <div id="rt-out" class="rt-res" hidden>
               <div class="rt-top">
                 <b id="rt-host" dir="ltr"></b>
@@ -396,6 +414,13 @@
           <!-- Built-in Categories & LAN Share -->
           <div class="card">
             <strong data-i18n="smart_title">مسیریابی هوشمند</strong>
+            <div id="priority-strip" class="priority-strip">
+              <span class="prio-step"><span class="prio-pill block" data-i18n="prio_block">مسدود / تبلیغات</span><span class="prio-sep">›</span></span>
+              <span class="prio-step"><span class="prio-pill custom" data-i18n="prio_custom">قواعد شما</span><span class="prio-sep">›</span></span>
+              <span class="prio-step"><span class="prio-pill clean" data-i18n="prio_ai">هوش مصنوعی</span><span class="prio-sep">›</span></span>
+              <span class="prio-step"><span class="prio-pill direct" data-i18n="prio_cats">ایران و روزمره</span><span class="prio-sep">›</span></span>
+              <span class="prio-step"><span class="prio-pill aether" data-i18n="prio_default">مسیر حالت</span></span>
+            </div>
             <p class="sub" data-i18n="smart_hint">تغییرات با اتصال مجدد اعمال می‌شوند.</p>
             <div class="switch-list">
               <label class="sw-item">
@@ -415,9 +440,13 @@
                 <input id="sw-ads" type="checkbox" class="toggle" />
               </label>
               <label class="sw-item">
-                <div><b data-i18n="lan_share">اشتراک‌گذاری در شبکه محلی (Hotspot/Wi-Fi)</b><small data-i18n="lan_share_d">ارائه پروکسی SOCKS5 روی هات‌اسپات یا وای‌فای</small></div>
+                <div><b data-i18n="lan_share">اشتراک‌گذاری در شبکه محلی (Hotspot/Wi-Fi)</b><small data-i18n="lan_share_d">ارائه پروکسی HTTP / SOCKS5 روی هات‌اسپات یا وای‌فای</small></div>
                 <input id="sw-lan" type="checkbox" class="toggle" />
               </label>
+            </div>
+            <div id="lan-pass-row" class="mt8" hidden>
+              <div class="field-label" data-i18n="lan_password">گذرواژه اشتراک LAN</div>
+              <input id="in-lan-password" class="mt4" type="password" dir="ltr" autocomplete="new-password" autocapitalize="off" spellcheck="false" data-i18n-ph="lan_password_ph" placeholder="خالی = تولید خودکار" />
             </div>
             <div id="lan-info" class="lan-box" hidden></div>
           </div>
@@ -451,16 +480,29 @@
             <div class="card-head">
               <div class="row-ico">
                 <svg class="ic acc" viewBox="0 0 24 24"><use href="#i-apps" /></svg>
-                <strong data-i18n="apps_title">بای‌پس برنامه‌های نصب‌شده</strong>
+                <strong data-i18n="apps_title">تفکیک برنامه‌های نصب‌شده</strong>
               </div>
               <span id="apps-count" class="pill-mini">0</span>
             </div>
-            <p class="sub" data-i18n="apps_hint">برنامه‌های تیک‌خورده مستقیم از اینترنت گوشی عبور می‌کنند (مناسب همراه بانک، آپ، اسنپ، بلوبانک و برنامه‌های داخلی).</p>
+            <div class="field-label" data-i18n="apps_mode_label">حالت تفکیک برنامه‌ها</div>
+            <div id="split-bypass-mode" class="seg2 mt4" role="radiogroup">
+              <button type="button" role="radio" data-v="exclude" class="on" data-i18n="apps_mode_exclude">بای‌پس (مستقیم)</button>
+              <button type="button" role="radio" data-v="include" data-i18n="apps_mode_include">فقط این برنامه‌ها</button>
+            </div>
+            <p id="apps-hint" class="sub mt8" data-i18n="apps_hint">برنامه‌های تیک‌خورده مستقیم از اینترنت گوشی عبور می‌کنند (مناسب همراه بانک، آپ، اسنپ، بلوبانک و برنامه‌های داخلی).</p>
+            <div class="field-label mt8" data-i18n="apps_presets_label">افزودن سریع برنامه‌های ایرانی نصب‌شده:</div>
+            <div id="apps-presets" class="chips-bar mt4">
+              <button type="button" class="chip-filter" data-preset="bank" data-i18n="apps_preset_bank">بانک و پرداخت</button>
+              <button type="button" class="chip-filter" data-preset="ride" data-i18n="apps_preset_ride">اسنپ و تپسی</button>
+              <button type="button" class="chip-filter" data-preset="shop" data-i18n="apps_preset_shop">دیجی‌کالا و دیوار</button>
+              <button type="button" class="chip-filter" data-preset="msg" data-i18n="apps_preset_msg">پیام‌رسان داخلی</button>
+            </div>
             <div class="search-row mt8">
               <div class="search-box">
                 <svg class="ic" viewBox="0 0 24 24"><use href="#i-search" /></svg>
                 <input id="app-search" type="search" data-i18n-ph="apps_search" placeholder="نام برنامه یا پکیج…" />
               </div>
+              <button id="btn-apps-refresh" type="button" class="btn small ghost" data-i18n="apps_refresh">تازه‌سازی</button>
               <button id="btn-apps-clear" type="button" class="btn small ghost" data-i18n="apps_clear">پاک‌کردن</button>
             </div>
             <div class="apps-opts">
@@ -504,6 +546,9 @@
                   <span id="ws-usage" dir="ltr"></span>
                   <small id="ws-reset"></small>
                 </div>
+                <div class="mt4">
+                  <span id="ws-ike-cache" class="pill-mini" hidden></span>
+                </div>
                 <div class="mt8">
                   <button id="btn-wsa-add" type="button" class="btn small ghost" data-i18n="wsa_add">افزودن حساب دیگر</button>
                 </div>
@@ -525,13 +570,14 @@
               <!-- Login / Hash / Signup Forms -->
               <div id="ws-login" class="ws-form">
                 <div class="form-stack">
-                  <input id="ws-user" type="text" dir="ltr" autocapitalize="off" autocomplete="off" data-i18n-ph="ws_user" placeholder="نام کاربری ویندسکرایب" />
-                  <input id="ws-pass" type="password" dir="ltr" data-i18n-ph="ws_pass" placeholder="رمز عبور" />
-                  <input id="ws-2fa" type="text" dir="ltr" inputmode="numeric" hidden data-i18n-ph="ws_2fa" placeholder="کد دو مرحله‌ای (2FA)" />
-                  <label class="chk-inline">
-                    <input id="ws-via-aether" type="checkbox" checked />
+                  <input id="ws-user" type="text" dir="ltr" autocapitalize="off" autocomplete="username" spellcheck="false" data-i18n-ph="ws_user" placeholder="نام کاربری ویندسکرایب" />
+                  <input id="ws-pass" type="password" dir="ltr" autocomplete="current-password" data-i18n-ph="ws_pass" placeholder="رمز عبور" />
+                  <input id="ws-2fa" type="text" dir="ltr" inputmode="numeric" autocomplete="one-time-code" hidden data-i18n-ph="ws_2fa" placeholder="کد دو مرحله‌ای (2FA)" />
+                  <label id="ws-via-wrap" class="chk-inline">
+                    <input id="ws-via-aether" type="checkbox" />
                     <span data-i18n="ws_via_aether">ورود از طریق اتر (اگر سایت فیلتر است)</span>
                   </label>
+                  <small id="ws-via-hint" class="muted" hidden data-i18n="ws_via_need">ورود از طریق اتر فقط وقتی اتر متصل است فعال می‌شود.</small>
                   <div class="btn-pair">
                     <button id="btn-ws-login" type="button" class="btn grow" data-i18n="ws_login">ورود به حساب</button>
                     <button id="btn-wsa-cancel" type="button" class="btn ghost" hidden data-i18n="cancel">انصراف</button>
@@ -541,7 +587,7 @@
                 <div class="divider"><span data-i18n="or">یا</span></div>
 
                 <div class="form-stack">
-                  <input id="ws-hash" type="text" dir="ltr" autocapitalize="off" autocomplete="off" data-i18n-ph="wsh_ph" placeholder="هَش حساب (۳۲ حرف و عدد)" />
+                  <input id="ws-hash" type="password" dir="ltr" autocapitalize="off" autocomplete="off" spellcheck="false" data-i18n-ph="wsh_ph" placeholder="هَش حساب (۳۲ حرف و عدد)" />
                   <div class="btn-pair">
                     <button id="btn-ws-hash" type="button" class="btn ghost grow" data-i18n="wsh_login">ورود با هَش</button>
                     <button id="btn-ws-signup" type="button" class="btn ghost grow" data-i18n="wsh_signup">ساخت حساب ناشناس</button>
@@ -563,8 +609,8 @@
                     <div id="ws-cs-knob" class="cs-knob">⇄</div>
                   </div>
                 </div>
-                <input id="ws-captcha-answer" type="text" dir="ltr" hidden data-i18n-ph="ws_captcha_ph" placeholder="کد تصویر" />
-                <input id="ws-captcha-2fa" type="text" dir="ltr" hidden data-i18n-ph="ws_2fa" placeholder="کد دو مرحله‌ای (اختیاری)" />
+                <input id="ws-captcha-answer" type="text" dir="ltr" autocapitalize="off" autocomplete="off" spellcheck="false" hidden data-i18n-ph="ws_captcha_ph" placeholder="کد تصویر" />
+                <input id="ws-captcha-2fa" type="text" dir="ltr" inputmode="numeric" autocomplete="one-time-code" hidden data-i18n-ph="ws_2fa" placeholder="کد دو مرحله‌ای (اختیاری)" />
                 <div class="btn-pair mt8">
                   <button id="btn-ws-captcha-ok" type="button" class="btn grow" data-i18n="confirm">تأیید</button>
                   <button id="btn-ws-captcha-new" type="button" class="btn ghost" data-i18n="ws_captcha_new">کپچای جدید</button>
@@ -605,7 +651,10 @@
                 <div class="field-label mt8" data-i18n="ws_port">پورت WireGuard</div>
                 <div id="ws-port" class="seg-wrap" role="radiogroup"></div>
                 <div class="field-label mt8" data-i18n="ws_dns">DNS اختصاصی ویندسکرایب</div>
-                <input id="ws-dns" type="text" dir="ltr" placeholder="10.255.255.1" />
+                <input id="ws-dns" type="text" dir="ltr" inputmode="decimal" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="10.255.255.1" />
+                <div class="field-label mt8" data-i18n="ws_api_domains">دامنه‌های جایگزین API ویندسکرایب</div>
+                <input id="in-ws-api-domains" type="text" dir="ltr" autocomplete="off" autocapitalize="off" spellcheck="false" data-i18n-ph="ws_api_domains_ph" placeholder="mirror.example.com" />
+                <small class="muted" data-i18n="ws_api_domains_hint">در صورت فیلتر بودن windscribe.com، دامنه‌های اضافی را با کاما جدا کنید.</small>
               </div>
             </div>
           </div>
@@ -622,26 +671,37 @@
                 <span data-i18n="notif_perm_label">مجوز اعلان پس‌زمینه</span>
                 <span id="st-notif-perm" class="pill-mini">—</span>
               </div>
+              <div class="status-kv">
+                <span data-i18n="battery_perm_label">معافیت بهینه‌سازی باتری</span>
+                <span id="st-battery-perm" class="pill-mini">—</span>
+              </div>
             </div>
             <div class="btn-pair mt8">
               <button id="btn-open-vpn-settings" type="button" class="btn ghost grow" data-i18n="open_always_on">تنظیمات Always-On VPN</button>
+              <button id="btn-open-battery" type="button" class="btn ghost" hidden data-i18n="battery_allow">تنظیمات باتری</button>
               <button id="btn-req-vpn-2" type="button" class="btn ghost" hidden data-i18n="vpn_perm_allow">تأیید مجوز VPN</button>
               <button id="btn-req-notif-2" type="button" class="btn ghost" hidden data-i18n="notif_allow">مجوز اعلان</button>
             </div>
 
             <div class="field-label mt12" data-i18n="dns_title">سرور DNS داخلی تونل</div>
-            <div id="dns-seg" class="seg2 mt4" role="radiogroup">
+            <div id="dns-seg" class="seg3 mt4" role="radiogroup">
               <button type="button" role="radio" data-v="" data-i18n="dns_auto">پیش‌فرض هوشمند</button>
               <button type="button" role="radio" data-v="1.1.1.1,1.0.0.1">Cloudflare</button>
               <button type="button" role="radio" data-v="8.8.8.8,8.8.4.4">Google</button>
+              <button type="button" role="radio" data-v="9.9.9.9,149.112.112.112">Quad9</button>
+              <button type="button" role="radio" data-v="94.140.14.14,94.140.15.15">AdGuard</button>
               <button type="button" role="radio" data-v="custom" data-i18n="dns_custom">دلخواه</button>
             </div>
-            <input id="dns-custom" class="mt8" type="text" dir="ltr" hidden placeholder="1.1.1.1, 9.9.9.9" />
+            <input id="dns-custom" class="mt8" type="text" dir="ltr" inputmode="decimal" autocomplete="off" autocapitalize="off" spellcheck="false" hidden placeholder="1.1.1.1, 9.9.9.9" />
 
             <div class="switch-list mt12">
               <label class="sw-item">
                 <div><b data-i18n="auto_reconn">اتصال مجدد خودکار</b><small data-i18n="auto_reconn_d">با تغییر وای‌فای و اینترنت همراه خودکار وصل شود</small></div>
                 <input id="sw-reconn" type="checkbox" class="toggle" />
+              </label>
+              <label class="sw-item">
+                <div><b data-i18n="o_race">مسابقه موازی (Race)</b><small data-i18n="o_race_d">تکتیک‌های WireGuard و MASQUE هم‌زمان آزمایش می‌شوند</small></div>
+                <input id="sw-race" type="checkbox" class="toggle" />
               </label>
               <label class="sw-item">
                 <div><b data-i18n="frag_title">تکه‌سازی TLS (Fragment)</b><small data-i18n="frag_d">مقاوم‌سازی در برابر قطع شدن هندشیک</small></div>
@@ -651,11 +711,28 @@
 
             <div class="row-split mt12">
               <div><b data-i18n="bridge_port">پورت پل محلی</b></div>
-              <input id="in-bridge-port" class="num-in" type="number" dir="ltr" min="1024" max="65535" />
+              <input id="in-bridge-port" class="num-in" type="number" dir="ltr" inputmode="numeric" min="1024" max="65535" />
             </div>
 
-            <div class="mt12">
-              <button id="btn-reset-mem" type="button" class="btn ghost full" data-i18n="reset_mem">پاک‌سازی حافظه مسیرهای اتر</button>
+            <div class="btn-pair mt12">
+              <button id="btn-reset-mem" type="button" class="btn ghost grow" data-i18n="reset_mem">پاک‌سازی حافظه مسیرهای اتر</button>
+              <button id="btn-reset-warp" type="button" class="btn ghost grow" data-i18n="reset_warp">پاک‌سازی + ریست هویت WARP</button>
+            </div>
+          </div>
+
+          <!-- App Updates -->
+          <div class="card">
+            <div class="card-head">
+              <strong data-i18n="upd_title">به‌روزرسانی برنامه</strong>
+              <button id="btn-check-update" type="button" class="btn small" data-i18n="upd_check">بررسی نسخه جدید</button>
+            </div>
+            <div id="upd-box" class="upd-box" hidden>
+              <div id="upd-msg" class="sub"></div>
+              <div class="btn-pair">
+                <button id="btn-upd-open" type="button" class="btn small" hidden data-i18n="upd_download">دانلود نسخه جدید</button>
+                <button id="btn-upd-release" type="button" class="btn small ghost" hidden data-i18n="upd_open_release">مشاهده در GitHub</button>
+              </div>
+              <pre id="upd-notes" class="upd-notes sel-text" dir="ltr" hidden></pre>
             </div>
           </div>
         </section>
@@ -675,7 +752,10 @@
           <div class="card">
             <div class="card-head">
               <strong data-i18n="logs_title">لاگ زنده هسته</strong>
-              <button id="btn-copy-rep" type="button" class="btn small ghost" data-i18n="copy_report">کپی گزارش</button>
+              <div class="btn-pair">
+                <button id="btn-share-rep" type="button" class="btn small ghost" data-i18n="share_report">اشتراک‌گذاری</button>
+                <button id="btn-copy-rep" type="button" class="btn small ghost" data-i18n="copy_report">کپی گزارش</button>
+              </div>
             </div>
             <div class="search-row">
               <div class="search-box">

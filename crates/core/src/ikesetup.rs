@@ -94,8 +94,8 @@ pub fn install_script(pm: PackageManager) -> String {
 
 // ------------------------------------------------------------- readiness --
 
-/// Where strongSwan keeps its plugins (Debian/Ubuntu, Fedora/RHEL, Arch, source builds).
-const PLUGIN_DIRS: [&str; 8] = [
+/// Where strongSwan keeps its plugins (Debian/Ubuntu, Fedora/RHEL, Arch, ARM, source builds).
+const PLUGIN_DIRS: [&str; 11] = [
     "/usr/lib/ipsec/plugins",
     "/usr/lib/x86_64-linux-gnu/ipsec/plugins",
     "/usr/lib64/ipsec/plugins",
@@ -103,8 +103,30 @@ const PLUGIN_DIRS: [&str; 8] = [
     "/usr/lib/strongswan/plugins",
     "/usr/libexec/ipsec/plugins",
     "/usr/local/lib/ipsec/plugins",
+    "/usr/local/lib/strongswan/plugins",
     "/usr/lib/aarch64-linux-gnu/ipsec/plugins",
+    "/usr/lib/arm-linux-gnueabihf/ipsec/plugins",
+    "/usr/lib/arm-linux-gnueabihf/strongswan/plugins",
 ];
+
+const CHARON_PATHS: [&str; 12] = [
+    "/usr/lib/ipsec/charon-systemd",
+    "/usr/libexec/ipsec/charon-systemd",
+    "/usr/lib/x86_64-linux-gnu/ipsec/charon-systemd",
+    "/usr/lib/aarch64-linux-gnu/ipsec/charon-systemd",
+    "/usr/lib/arm-linux-gnueabihf/ipsec/charon-systemd",
+    "/usr/lib/strongswan/charon-systemd",
+    "/usr/sbin/charon-systemd",
+    "/usr/lib/ipsec/charon",
+    "/usr/libexec/ipsec/charon",
+    "/usr/lib/strongswan/charon",
+    "/usr/lib64/strongswan/charon",
+    "/usr/sbin/charon",
+];
+
+fn charon_installed() -> bool {
+    exe_exists("charon-systemd") || CHARON_PATHS.iter().any(|p| Path::new(p).is_file())
+}
 
 /// Plugins that can provide MD4/DES for `eap-mschapv2` (same list the helper checks at connect).
 const MD4_PROVIDERS: [&str; 5] = ["md4", "openssl", "gcrypt", "wolfssl", "botan"];
@@ -154,10 +176,18 @@ pub struct Readiness {
     pub manager: Option<PackageManager>,
     /// The one-click install can run on this system.
     pub can_install: bool,
+    /// Detected MD4/DES provider plugin (e.g. `openssl`, `gcrypt`, `md4`), if plugins were found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub md4_provider: Option<String>,
 }
 
 /// Pure rule behind [`readiness`].
 pub fn assess(swanctl: bool, files: &[String], manager: Option<PackageManager>) -> Readiness {
+    let have: BTreeSet<&str> = files.iter().filter_map(|f| plugin_name(f)).collect();
+    let md4_provider = ["md4", "gcrypt", "wolfssl", "botan", "openssl"]
+        .iter()
+        .find(|p| have.contains(**p))
+        .map(|p| (*p).to_string());
     let mut missing: Vec<String> = Vec::new();
     if !swanctl {
         missing.push("strongswan".into());
@@ -170,15 +200,18 @@ pub fn assess(swanctl: bool, files: &[String], manager: Option<PackageManager>) 
         missing,
         manager,
         can_install: manager.is_some(),
+        md4_provider,
     }
 }
 
 pub fn readiness() -> Readiness {
-    assess(
-        crate::wsproto::strongswan_installed(),
-        &plugin_files(),
-        detect_package_manager(),
-    )
+    let swanctl = crate::wsproto::strongswan_installed();
+    let mut r = assess(swanctl, &plugin_files(), detect_package_manager());
+    if swanctl && !charon_installed() {
+        r.missing.push("charon-systemd".into());
+        r.ready = false;
+    }
+    r
 }
 
 // --------------------------------------------------------------- install --
@@ -201,14 +234,22 @@ pub fn tail(s: &str, n: usize) -> String {
 
 async fn via_pkexec(pm: PackageManager) -> Result<()> {
     let script = install_script(pm);
-    let out = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("pkexec")
-            .args(["sh", "-c", &script])
-            .stdin(std::process::Stdio::null())
-            .output()
-    })
-    .await?
-    .map_err(|e| anyhow!("pkexec is not available: {e}"))?;
+    let mut cmd = tokio::process::Command::new("pkexec");
+    cmd.args(["sh", "-c", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("pkexec is not available: {e}"))?;
+    let out = match tokio::time::timeout(INSTALL_TIMEOUT, child.wait_with_output()).await {
+        Ok(res) => res.map_err(|e| anyhow!("pkexec failed: {e}"))?,
+        Err(_) => bail!(
+            "installation timed out after {} minutes (pkexec)",
+            INSTALL_TIMEOUT.as_secs() / 60
+        ),
+    };
     if out.status.success() {
         return Ok(());
     }
@@ -233,7 +274,7 @@ async fn via_pkexec(pm: PackageManager) -> Result<()> {
 pub async fn install() -> Result<&'static str> {
     let pm = detect_package_manager().ok_or_else(|| {
         anyhow!(
-            "no supported package manager (apt, dnf, pacman) was found: {}",
+            "no supported package manager (apt, dnf, pacman) was found; openSUSE: sudo zypper install strongswan · Alpine: sudo apk add strongswan · {}",
             crate::wsproto::INSTALL_HINT
         )
     })?;

@@ -66,10 +66,16 @@ pub fn signals_of(line: &str) -> u32 {
     {
         bits |= S_SCAN_EMPTY;
     }
+    let tls_http_ctx = has("tls")
+        || has("ssl")
+        || has("http")
+        || has("h2")
+        || has("handshake")
+        || has("reset")
+        || has("clienthello");
     if has("connection reset")
         || has("reset by peer")
-        || has("broken pipe")
-        || has("unexpected eof")
+        || (tls_http_ctx && (has("broken pipe") || has("unexpected eof")))
         || (has("tls") && (has("alert") || has("handshake failure") || has("handshake eof")))
         || (has("handshake") && has("reset"))
     {
@@ -108,6 +114,18 @@ pub struct Readiness {
     signals: AtomicU32,
 }
 
+fn is_fatal_line(t: &str) -> bool {
+    t.starts_with("Error:")
+        || t.contains("] Error:")
+        || t.starts_with("ERROR:")
+        || t.starts_with("ERROR ")
+        || t.contains(" ERROR ")
+        || t.contains(" ERROR:")
+        || t.contains("[ERROR]")
+        || t.contains("] ERROR ")
+        || t.contains("panicked at")
+}
+
 impl Readiness {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
@@ -128,7 +146,7 @@ impl Readiness {
             self.signals.fetch_or(bits, Ordering::SeqCst);
         }
         let t = line.trim();
-        if t.starts_with("Error:") || t.contains("] Error:") {
+        if is_fatal_line(t) {
             let mut g = self.fatal.lock().unwrap_or_else(|e| e.into_inner());
             if g.is_none() {
                 *g = Some(t.chars().take(400).collect());
@@ -195,5 +213,24 @@ mod tests {
         let r = Readiness::new();
         r.ingest("Error: boom");
         assert_eq!(r.fatal_line().as_deref(), Some("Error: boom"));
+
+        let r2 = Readiness::new();
+        r2.ingest("2026-12-20T12:00:00Z ERROR aether: bind failed");
+        assert!(r2.fatal_line().is_some());
+
+        let r3 = Readiness::new();
+        r3.ingest("thread 'main' panicked at src/main.rs:10:5:");
+        assert!(r3.fatal_line().is_some());
+    }
+
+    #[test]
+    fn generic_broken_pipe_or_eof_does_not_trigger_tls_reset() {
+        assert_eq!(
+            signals_of("stdout write failed: broken pipe") & S_TLS_RESET,
+            0
+        );
+        assert_eq!(signals_of("unexpected eof reading config") & S_TLS_RESET, 0);
+        assert!(signals_of("tls: unexpected eof during handshake") & S_TLS_RESET != 0);
+        assert!(signals_of("[h2] broken pipe on stream") & S_TLS_RESET != 0);
     }
 }

@@ -43,7 +43,6 @@ impl WgUser {
         let driver = WgDriver {
             tunn,
             obuf: vec![0u8; 65536 + 64],
-            tx_bytes: 0,
         };
         let inner = TunnelUser::spawn(driver, udp, addr, dns, mtu).await?;
         Ok(WgUser(inner))
@@ -63,11 +62,11 @@ pub fn make_tunn(cfg: &WgConfig) -> Result<Tunn> {
         Some(key32(&cfg.preshared_key)?)
     };
     let index = {
+        use ring::rand::{SecureRandom, SystemRandom};
         let mut b = [0u8; 4];
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            use std::io::Read;
-            let _ = f.read_exact(&mut b);
-        }
+        SystemRandom::new()
+            .fill(&mut b)
+            .map_err(|_| anyhow!("failed to generate WireGuard index"))?;
         u32::from_le_bytes(b) & 0x00ff_ffff
     };
     Tunn::new(sk, pk, psk, Some(25), index, None).map_err(|e| anyhow!("WireGuard: {e}"))
@@ -84,7 +83,6 @@ fn key32(b64: &str) -> Result<[u8; 32]> {
 struct WgDriver {
     tunn: Tunn,
     obuf: Vec<u8>,
-    tx_bytes: u64,
 }
 
 impl TunnelDriver for WgDriver {
@@ -112,15 +110,14 @@ impl TunnelDriver for WgDriver {
                 TunnResult::WriteToNetwork(p) => net_out.push(p.to_vec()),
                 TunnResult::WriteToTunnelV4(p, _) => {
                     on_ip_rx(p);
-                    return;
                 }
-                _ => return,
+                TunnResult::WriteToTunnelV6(_, _) => {}
+                TunnResult::Done | TunnResult::Err(_) => return,
             }
         }
     }
 
     fn encapsulate(&mut self, ip_pkt: &[u8], net_out: &mut Vec<Vec<u8>>) {
-        self.tx_bytes = self.tx_bytes.saturating_add(ip_pkt.len() as u64);
         if let TunnResult::WriteToNetwork(p) = self.tunn.encapsulate(ip_pkt, &mut self.obuf) {
             net_out.push(p.to_vec());
         }
@@ -133,10 +130,9 @@ impl TunnelDriver for WgDriver {
     }
 
     fn sync_stats(&mut self, stats: &TunnelStats, hs_notify: &Notify) -> bool {
-        let (age, _, rx, _, _) = self.tunn.stats();
+        let (age, _, _, _, _) = self.tunn.stats();
         let new_age = age.map(|d| d.as_millis() as u64).unwrap_or(u64::MAX);
         let prev = stats.handshake_age_ms.swap(new_age, Ordering::Relaxed);
-        stats.rx.store(rx as u64, Ordering::Relaxed);
         if prev == u64::MAX && new_age != u64::MAX {
             hs_notify.notify_waiters();
         }

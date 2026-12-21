@@ -1,9 +1,10 @@
 #!/bin/sh
 set -e
 case "${1:-}" in
-  remove|purge)
-    if [ -x /usr/libexec/sepehr/sepehr-helper ]; then /usr/libexec/sepehr/sepehr-helper cleanup || true; fi
+  remove|purge|0)
     if [ -d /run/systemd/system ]; then systemctl disable --now sepehr-helper.socket sepehr-helper.service >/dev/null 2>&1 || true; fi
+    if [ -x /usr/libexec/sepehr/sepehr-helper ]; then /usr/libexec/sepehr/sepehr-helper cleanup || true; fi
+    rm -f /etc/modules-load.d/sepehr.conf
     ;;
 esac
 exit 0

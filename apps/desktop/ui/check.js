@@ -98,7 +98,8 @@ for (const id of [
   "rules-card", "rule-dest", "rule-in", "rule-add", "rule-hint", "rule-filter", "rules-list",
 ]) if (!ids.has(id)) fail("index.html lacks #" + id);
 
-const destBtns = [...html.matchAll(/<button type="button" data-dest="([a-z]+)"/g)].map((m) => m[1]);
+const ruleDestBlock = html.slice(html.indexOf('id="rule-dest"'), html.indexOf("</div>", html.indexOf('id="rule-dest"')));
+const destBtns = [...ruleDestBlock.matchAll(/<button[^>]*data-dest="([a-z]+)"/g)].map((m) => m[1]);
 if (JSON.stringify(destBtns) !== JSON.stringify(["direct", "aether", "clean", "block"])) fail("rule-dest must offer direct, aether, clean, block; got " + destBtns);
 
 for (const k of ["tab_routing", "ai_title", "ai_desc", "ai_state_on", "smart_single", "smart_hint", "cat_ai", "cat_iran", "cat_daily", "cat_ads", "lane_direct", "lane_aether", "lane_clean", "lane_stats", "ws_clean_path", "ws_clean_path_d", "ws_clean_direct", "ws_clean_aether", "routing_title", "rules_title", "rules_hint", "rule_dest_direct", "rule_dest_aether", "rule_dest_clean", "rule_dest_block", "rule_cidr_hint", "rule_ip_direct_only", "rule_bad", "rules_empty"]) {
@@ -190,6 +191,34 @@ for (const l of ["fa", "en"]) for (const ph of ["{d}", "{a}", "{c}"]) if (!windo
     if (tunRelay.includes("WireGuard")) fail("TUN relay stop must say tunnel not WireGuard: " + tunRelay);
     const st2dir = fa_("stage 2: Windscribe (direct, WireGuard)…");
     if (!st2dir.includes("مستقیم") || st2dir.includes("از مسیر اتر")) fail("Stage 2 direct line must say direct: " + st2dir);
+
+    // v0.11.0: HashCaptcha, IKEv2 stopped/stale, and MSG_EN replacement check (no literal $1)
+    const faHash = fa_("HashCaptcha");
+    if (faHash === "HashCaptcha" || !faHash.includes("کپچا")) fail("msgFa lacks HashCaptcha translation: " + faHash);
+    const faIkeStop = fa_("the IKEv2 engine stopped unexpectedly");
+    if (faIkeStop === "the IKEv2 engine stopped unexpectedly" || !faIkeStop.includes("IKEv2")) fail("msgFa lacks IKEv2 stopped translation: " + faIkeStop);
+    const faIkeStale = fa_("IKEv2 SA is stale");
+    if (faIkeStale === "IKEv2 SA is stale" || !faIkeStale.includes("IKEv2")) fail("msgFa lacks IKEv2 stale translation: " + faIkeStale);
+
+    api.setLang("en");
+    const enDirectWg = api.msgFa("stage 2: Windscribe (direct, WireGuard)…");
+    if (enDirectWg.includes("$1") || !enDirectWg.includes("WireGuard")) fail("MSG_EN left literal $1 or dropped protocol: " + enDirectWg);
+    const enDirectIke = api.msgFa("stage 2: Windscribe (direct, IKEv2)…");
+    if (enDirectIke.includes("$1") || !enDirectIke.includes("IKEv2")) fail("MSG_EN left literal $1 or dropped IKEv2: " + enDirectIke);
+  }
+}
+
+// v0.11.0: idle guards, dark color-scheme, focus-visible, and phase-gated wave-sweep
+if (!/function renderStatus[\s\S]{0,400}const isLive\s*=/.test(js)) fail("renderStatus must guard stale fields with isLive");
+if (!/function renderLiveLanes[\s\S]{0,400}const isLive\s*=/.test(js)) fail("renderLiveLanes must guard stale fields with isLive");
+if (!/\[data-theme="dark"\][^}]*color-scheme\s*:\s*dark/.test(css)) fail("style.css dark theme must set color-scheme: dark");
+if (!/:focus-visible\s*\{/.test(css)) fail("style.css must define :focus-visible outline");
+const waveBlocks = [...css.matchAll(/([^{}]+)\{[^}]*animation\s*:\s*wave-sweep[^}]*\}/g)];
+if (!waveBlocks.length) fail("style.css missing wave-sweep animation rule");
+for (const wb of waveBlocks) {
+  const sel = wb[1];
+  if (!/data-phase="(?:connecting|reconnecting|disconnecting)"/.test(sel) || /data-phase="(?:idle|connected|error)"/.test(sel)) {
+    fail("wave-sweep must only run during active transition phases, got selector: " + sel.trim());
   }
 }
 

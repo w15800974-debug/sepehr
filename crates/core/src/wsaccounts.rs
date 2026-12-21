@@ -71,6 +71,12 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+static VAULT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn vault_guard() -> std::sync::MutexGuard<'static, ()> {
+    VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Vault {
     /// Read the vault; a pre-0.5.0 `windscribe.json` is imported as the first, active account.
     pub fn load() -> Vault {
@@ -106,11 +112,19 @@ impl Vault {
     }
 
     /// Insert or update the account of `st` (matched by its session hash).
+    /// Respects [`MAX_ACCOUNTS`] when inserting a new account (evicts an unusable non-active
+    /// entry if full, never silently growing unboundedly).
     pub fn upsert(&mut self, st: &Stored, kind: Option<Kind>) -> String {
         let id = id_for(&st.auth_hash);
         match self.accounts.iter_mut().find(|a| a.id == id) {
             Some(a) => {
-                a.stored = st.clone();
+                let mut merged = st.clone();
+                if !merged.has_ike_creds() && a.stored.has_ike_creds() {
+                    merged.ike_user = a.stored.ike_user.clone();
+                    merged.ike_pass = a.stored.ike_pass.clone();
+                    merged.ike_fetched_at = a.stored.ike_fetched_at;
+                }
+                a.stored = merged;
                 a.invalid = false;
                 if st.info.exhausted() {
                     a.exhausted_at = unix_now();
@@ -121,13 +135,30 @@ impl Vault {
                     a.kind = k;
                 }
             }
-            None => self.accounts.push(Account {
-                id: id.clone(),
-                kind: kind.unwrap_or_default(),
-                stored: st.clone(),
-                invalid: false,
-                exhausted_at: if st.info.exhausted() { unix_now() } else { 0 },
-            }),
+            None => {
+                if self.accounts.len() >= MAX_ACCOUNTS {
+                    if let Some(pos) = self
+                        .accounts
+                        .iter()
+                        .position(|a| a.id != self.active && !Self::usable(a))
+                    {
+                        self.accounts.remove(pos);
+                    } else {
+                        log::warn(
+                            TAG,
+                            &format!("account vault reached limit ({MAX_ACCOUNTS})"),
+                        );
+                        return id;
+                    }
+                }
+                self.accounts.push(Account {
+                    id: id.clone(),
+                    kind: kind.unwrap_or_default(),
+                    stored: st.clone(),
+                    invalid: false,
+                    exhausted_at: if st.info.exhausted() { unix_now() } else { 0 },
+                });
+            }
         }
         id
     }
@@ -193,20 +224,28 @@ pub fn sync(st: &Stored) {
     if st.auth_hash.is_empty() {
         return;
     }
+    let _g = vault_guard();
     let mut v = Vault::load_raw();
-    let kind = None;
-    let id = v.upsert(st, kind);
-    v.active = id;
+    let id = v.upsert(st, None);
+    if v.accounts.iter().any(|a| a.id == id) {
+        v.active = id;
+    }
     v.save();
 }
 
 /// A login that used / created a hash: remember the account kind (applied by the next [`sync`]).
 pub fn mark_hashed(auth_hash: &str) {
-    let mut v = Vault::load_raw();
+    if auth_hash.is_empty() {
+        return;
+    }
+    let _g = vault_guard();
+    let mut v = Vault::load();
     let id = id_for(auth_hash);
-    match v.accounts.iter_mut().find(|a| a.id == id) {
-        Some(a) => a.kind = Kind::Hashed,
-        None => v.accounts.push(Account {
+    if let Some(a) = v.accounts.iter_mut().find(|a| a.id == id) {
+        a.kind = Kind::Hashed;
+        v.save();
+    } else if v.accounts.len() < MAX_ACCOUNTS {
+        v.accounts.push(Account {
             id,
             kind: Kind::Hashed,
             stored: Stored {
@@ -214,9 +253,9 @@ pub fn mark_hashed(auth_hash: &str) {
                 ..Default::default()
             },
             ..Default::default()
-        }),
+        });
+        v.save();
     }
-    v.save();
 }
 
 impl Vault {
@@ -231,6 +270,7 @@ impl Vault {
 
 /// The active session expired on the server: flag it, keep the entry.
 pub fn mark_invalid_active() {
+    let _g = vault_guard();
     let mut v = Vault::load_raw();
     let id = v.active.clone();
     if let Some(a) = v.accounts.iter_mut().find(|a| a.id == id) {
@@ -242,6 +282,7 @@ pub fn mark_invalid_active() {
 
 /// Remove the active account from the vault (logout).
 pub fn forget_active() {
+    let _g = vault_guard();
     let mut v = Vault::load_raw();
     let id = std::mem::take(&mut v.active);
     v.accounts.retain(|a| a.id != id);
@@ -251,11 +292,15 @@ pub fn forget_active() {
 /// Make `id` the active account: its session replaces `windscribe.json` and the location cache
 /// (a free and a Pro account see different locations).
 pub fn activate(id: &str) -> Result<Stored, String> {
+    let _g = vault_guard();
     let mut v = Vault::load();
     let st = {
         let a = v.find(id).ok_or("no such account")?;
         if a.invalid {
             return Err("this account's session expired; log in again".into());
+        }
+        if a.stored.info.suspended() {
+            return Err("this account is disabled or expired".into());
         }
         a.stored.clone()
     };
@@ -271,6 +316,7 @@ pub fn activate(id: &str) -> Result<Stored, String> {
 
 /// Delete one account. If it was the active one, the session files go too.
 pub fn remove(id: &str) {
+    let _g = vault_guard();
     let mut v = Vault::load();
     let was_active = v.active == id;
     v.accounts.retain(|a| a.id != id);
@@ -303,6 +349,7 @@ pub fn public_list() -> Value {
                 "invalid": a.invalid,
                 "active": a.id == v.active,
                 "email": i.email,
+                "ike_cached": a.stored.has_ike_creds(),
             })
         })
         .collect();
@@ -323,13 +370,56 @@ pub fn is_account_limit(e: &anyhow::Error) -> bool {
     )
 }
 
-/// Refresh every account's plan and usage (best effort, one request each). Returns how many failed.
+/// Refresh every account's plan and usage concurrently without holding the vault lock across
+/// network I/O (prevents lost updates during concurrent add/remove/switch). Returns how many failed.
 pub async fn refresh_all(api: &crate::windscribe::Api) -> usize {
-    let mut v = Vault::load();
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    let snapshot: Vec<(String, Stored)> = {
+        let _g = vault_guard();
+        Vault::load()
+            .accounts
+            .into_iter()
+            .map(|a| (a.id, a.stored))
+            .collect()
+    };
+    if snapshot.is_empty() {
+        return 0;
+    }
+    let sem = Arc::new(Semaphore::new(4));
+    let mut set = tokio::task::JoinSet::new();
+    for (id, mut st) in snapshot {
+        let api = api.clone();
+        let sem = sem.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let res = api.refresh_stored(&mut st).await;
+            (id, st.info, res)
+        });
+    }
+    let mut results = Vec::new();
     let mut failed = 0;
-    for a in v.accounts.iter_mut() {
-        match api.refresh_stored(&mut a.stored).await {
+    while let Some(joined) = set.join_next().await {
+        if let Ok(item) = joined {
+            if item.2.is_err() {
+                failed += 1;
+            }
+            results.push(item);
+        } else {
+            failed += 1;
+        }
+    }
+    let _g = vault_guard();
+    let mut v = Vault::load();
+    let mut clear_active_files = false;
+    for (id, info, res) in results {
+        let Some(a) = v.accounts.iter_mut().find(|a| a.id == id) else {
+            continue;
+        };
+        match res {
             Ok(()) => {
+                a.stored.info = info;
                 a.invalid = false;
                 a.exhausted_at = if a.stored.info.exhausted() {
                     unix_now()
@@ -342,13 +432,17 @@ pub async fn refresh_all(api: &crate::windscribe::Api) -> usize {
                 | crate::windscribe::WsError::Disabled(_),
             ) => {
                 a.invalid = true;
-                failed += 1;
+                if v.active == id {
+                    v.active.clear();
+                    clear_active_files = true;
+                }
             }
-            Err(_) => failed += 1,
+            Err(_) => {}
         }
     }
-    // keep the active session file in step with its vault entry
-    if let Some(a) = v.find(&v.active) {
+    if clear_active_files {
+        Stored::clear_files();
+    } else if let Some(a) = v.find(&v.active) {
         if !a.invalid {
             let _ = a.stored.write_session();
         }

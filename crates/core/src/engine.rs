@@ -4,9 +4,11 @@ use crate::procguard;
 use crate::signals::Readiness;
 use crate::{log, paths, socks};
 use anyhow::{anyhow, Result};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -77,6 +79,18 @@ pub struct Engine {
     pub spec: EngineSpec,
     pub ready: Arc<Readiness>,
     started: Instant,
+    stopped: bool,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if !self.stopped {
+            self.stopped = true;
+            if let Some(pid) = self.child.id() {
+                procguard::kill_group(pid);
+            }
+        }
+    }
 }
 
 /// Move any non-UTF-8 identity file out of the way. The engine would die on
@@ -115,16 +129,44 @@ pub fn quarantine_damaged_identities(dir: &Path) -> Vec<PathBuf> {
     moved
 }
 
-/// Copy the gateway caches a race lane proved to the session identity names
+/// Convenience wrapper intended to be invoked once before launching a race.
+pub fn quarantine_identities_once(dir: &Path) -> Vec<PathBuf> {
+    quarantine_damaged_identities(dir)
+}
+
+/// Copy gateway cache files matching `winner_identity_or_prefix` from the race
+/// namespace to the session identity names
 /// (`aether-race-masque-lastconn.toml` → `aether-masque-lastconn.toml`).
-pub fn adopt_race_gateways(dir: &Path) -> usize {
+pub fn adopt_race_gateway(dir: &Path, winner_identity_or_prefix: &str) -> usize {
+    let raw = winner_identity_or_prefix.trim().trim_end_matches(".toml");
+    if raw.is_empty() {
+        return 0;
+    }
+    let match_prefix = if raw.starts_with("aether-race") {
+        raw.to_string()
+    } else {
+        format!("aether-race-{raw}")
+    };
     let mut n = 0;
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with("aether-race") && name.contains("lastconn") && name.ends_with(".toml") {
+        if !name.contains("lastconn") || !name.ends_with(".toml") {
+            continue;
+        }
+        let matches_winner = if raw == "aether-race" {
+            name.starts_with("aether-race")
+        } else if raw == "wg" {
+            name == "aether-race-lastconn.toml"
+                || name.starts_with("aether-race-wg-")
+                || name.starts_with("aether-race-wg.")
+        } else {
+            name.strip_prefix(&match_prefix)
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
+        };
+        if matches_winner {
             let target = name.replacen("aether-race", "aether", 1);
             if std::fs::copy(e.path(), dir.join(target)).is_ok() {
                 n += 1;
@@ -134,12 +176,20 @@ pub fn adopt_race_gateways(dir: &Path) -> usize {
     n
 }
 
+/// Copy the gateway caches a race lane proved to the session identity names
+/// (`aether-race-masque-lastconn.toml` → `aether-masque-lastconn.toml`).
+pub fn adopt_race_gateways(dir: &Path) -> usize {
+    adopt_race_gateway(dir, "aether-race")
+}
+
 impl Engine {
     pub async fn spawn(spec: EngineSpec) -> Result<Engine> {
         let dir = paths::aether_dir();
         paths::ensure_dir(&dir)?;
         paths::ensure_dir(&dir.join("tmp"))?;
-        quarantine_damaged_identities(&dir);
+        if !spec.identity.starts_with("aether-race") {
+            quarantine_damaged_identities(&dir);
+        }
         let args = spec.args();
         log::info(TAG, &format!("spawn {} {}", EXE_NAME, args.join(" ")));
         let mut cmd = Command::new(&spec.bin);
@@ -169,6 +219,7 @@ impl Engine {
             spec,
             ready,
             started: Instant::now(),
+            stopped: false,
         })
     }
 
@@ -177,7 +228,14 @@ impl Engine {
     }
 
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                self.stopped = true;
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     pub fn alive_ms(&self) -> u64 {
@@ -186,6 +244,16 @@ impl Engine {
 
     pub fn addr(&self) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], self.spec.port))
+    }
+
+    /// Wait briefly after a fast exit so the stdout/stderr drain task can ingest
+    /// the final fatal line before callers inspect `self.ready.fatal_line()`.
+    pub async fn wait_stderr_drain(&mut self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        while self.ready.fatal_line().is_none() && Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            tokio::time::sleep(left.min(Duration::from_millis(25))).await;
+        }
     }
 
     /// The readiness gate. Opening the TCP port proves nothing; we wait for the
@@ -204,16 +272,11 @@ impl Engine {
             let serving = self.ready.is_serving();
             let elapsed = self.alive_ms();
             if let Ok(Some(status)) = self.child.try_wait() {
+                self.stopped = true;
                 // stderr is read by its own task: give it a moment to deliver the last
                 // (fatal) line, otherwise a fast crash loses its real reason
-                let mut fatal = self.ready.fatal_line();
-                for _ in 0..8 {
-                    if fatal.is_some() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    fatal = self.ready.fatal_line();
-                }
+                self.wait_stderr_drain(Duration::from_millis(400)).await;
+                let fatal = self.ready.fatal_line();
                 return Err(Failure {
                     reason: fatal
                         .clone()
@@ -256,6 +319,10 @@ impl Engine {
     }
 
     pub async fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
         if let Some(pid) = self.child.id() {
             procguard::terminate_group(pid);
             let wait = tokio::time::timeout(Duration::from_millis(1500), self.child.wait()).await;
@@ -284,7 +351,10 @@ fn drain_lines<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     });
 }
 
-fn strip_ansi(s: &str) -> String {
+fn strip_ansi(s: &str) -> Cow<'_, str> {
+    if !s.as_bytes().contains(&0x1b) {
+        return Cow::Borrowed(s);
+    }
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -301,7 +371,7 @@ fn strip_ansi(s: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 // ---------------------------------------------------------------- probes --
@@ -316,71 +386,99 @@ pub struct GateInfo {
     pub rtt_ms: u64,
 }
 
-fn client_via(addr: SocketAddr, timeout: Duration) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .proxy(reqwest::Proxy::all(format!("socks5h://{addr}"))?)
-        .timeout(timeout)
-        .connect_timeout(timeout)
-        .user_agent("sepehr/0.1")
-        .build()?)
+const CLIENT_CACHE_MAX: usize = 32;
+
+fn client_cache() -> &'static Mutex<HashMap<Option<SocketAddr>, reqwest::Client>> {
+    static CACHE: OnceLock<Mutex<HashMap<Option<SocketAddr>, reqwest::Client>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn client_for(proxy: Option<SocketAddr>) -> Result<reqwest::Client> {
+    if let Some(c) = client_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&proxy)
+        .cloned()
+    {
+        return Ok(c);
+    }
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(4)
+        .user_agent(format!("sepehr/{}", crate::VERSION));
+    builder = match proxy {
+        Some(addr) => builder.proxy(reqwest::Proxy::all(format!("socks5h://{addr}"))?),
+        None => builder.no_proxy(),
+    };
+    let client = builder.build()?;
+    let mut g = client_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= CLIENT_CACHE_MAX {
+        g.clear();
+    }
+    g.insert(proxy, client.clone());
+    Ok(client)
+}
+
+fn client_via(addr: SocketAddr) -> Result<reqwest::Client> {
+    client_for(Some(addr))
+}
+
+fn client_direct() -> Result<reqwest::Client> {
+    client_for(None)
+}
+
+async fn run_gate(c: reqwest::Client, timeout: Duration) -> Result<GateInfo> {
+    let deadline = Instant::now() + timeout;
+    let rem = || deadline.saturating_duration_since(Instant::now());
+    let t0 = Instant::now();
+    let per = rem();
+    if per.is_zero() {
+        return Err(anyhow!("HTTP probe timed out"));
+    }
+    let r = tokio::time::timeout(
+        per,
+        c.get("http://cp.cloudflare.com/generate_204")
+            .timeout(per)
+            .send(),
+    )
+    .await
+    .map_err(|_| anyhow!("HTTP probe timed out"))??;
+    if !(r.status().as_u16() == 204 || r.status().is_success()) {
+        return Err(anyhow!("HTTP probe answered {}", r.status()));
+    }
+    let rtt_ms = t0.elapsed().as_millis() as u64;
+    let per = rem();
+    if per.is_zero() {
+        return Err(anyhow!("HTTPS probe timed out"));
+    }
+    let body = tokio::time::timeout(per, async {
+        c.get("https://www.cloudflare.com/cdn-cgi/trace")
+            .timeout(per)
+            .send()
+            .await?
+            .text()
+            .await
+    })
+    .await
+    .map_err(|_| anyhow!("HTTPS probe timed out"))??;
+    let mut info = parse_trace(&body);
+    info.rtt_ms = rtt_ms;
+    if info.ip.is_empty() {
+        return Err(anyhow!("HTTPS probe returned no trace"));
+    }
+    Ok(info)
 }
 
 /// Smart Connection Gate: one light HTTP request and one HTTPS request
 /// through the active output port. "Connected" is only announced if both come back.
 pub async fn connection_gate(addr: SocketAddr, timeout: Duration) -> Result<GateInfo> {
-    let c = client_via(addr, timeout)?;
-    let t0 = Instant::now();
-    let r = c
-        .get("http://cp.cloudflare.com/generate_204")
-        .send()
-        .await?;
-    if !(r.status().as_u16() == 204 || r.status().is_success()) {
-        return Err(anyhow!("HTTP probe answered {}", r.status()));
-    }
-    let rtt_ms = t0.elapsed().as_millis() as u64;
-    let body = c
-        .get("https://www.cloudflare.com/cdn-cgi/trace")
-        .send()
-        .await?
-        .text()
-        .await?;
-    let mut info = parse_trace(&body);
-    info.rtt_ms = rtt_ms;
-    if info.ip.is_empty() {
-        return Err(anyhow!("HTTPS probe returned no trace"));
-    }
-    Ok(info)
+    run_gate(client_via(addr)?, timeout).await
 }
 
 /// The same gate for a full-system tunnel (Kernel WireGuard): the request simply uses the
 /// system routing, which now points into the tunnel. No proxy is involved.
 pub async fn connection_gate_direct(timeout: Duration) -> Result<GateInfo> {
-    let c = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(timeout)
-        .connect_timeout(timeout)
-        .build()?;
-    let t0 = Instant::now();
-    let r = c
-        .get("http://cp.cloudflare.com/generate_204")
-        .send()
-        .await?;
-    if !(r.status().as_u16() == 204 || r.status().is_success()) {
-        return Err(anyhow!("HTTP probe answered {}", r.status()));
-    }
-    let rtt_ms = t0.elapsed().as_millis() as u64;
-    let body = c
-        .get("https://www.cloudflare.com/cdn-cgi/trace")
-        .send()
-        .await?
-        .text()
-        .await?;
-    let mut info = parse_trace(&body);
-    info.rtt_ms = rtt_ms;
-    if info.ip.is_empty() {
-        return Err(anyhow!("HTTPS probe returned no trace"));
-    }
-    Ok(info)
+    run_gate(client_direct()?, timeout).await
 }
 
 /// Latency probe without a proxy: one TCP handshake through the system routing, in ms.
@@ -424,33 +522,76 @@ pub async fn ping_ms(addr: SocketAddr) -> Option<f64> {
     Some(t.elapsed().as_secs_f64() * 1000.0)
 }
 
-/// Quality used by the fair race: min RTT of two probes + a short download.
+/// Quality used by the fair race: min RTT of two probes (with HTTPS 204 fallback)
+/// plus a short download, bounded by a single overall deadline (`window + 2s`).
 pub async fn measure_quality(addr: SocketAddr, window: Duration) -> Option<crate::plan::Quality> {
-    let c = client_via(addr, window + Duration::from_secs(3)).ok()?;
+    let deadline = Instant::now() + window + Duration::from_secs(2);
+    let left = |d: Instant| d.saturating_duration_since(Instant::now());
+    let c = client_via(addr).ok()?;
     let mut best = u64::MAX;
     for _ in 0..2 {
+        let rem = left(deadline);
+        if rem.is_zero() {
+            break;
+        }
+        let per = rem.min(Duration::from_millis(2_500));
         let t = Instant::now();
-        if c.get("http://cp.cloudflare.com/generate_204")
-            .send()
-            .await
-            .is_ok()
-        {
+        let http_ok = tokio::time::timeout(
+            per,
+            c.get("http://cp.cloudflare.com/generate_204")
+                .timeout(per)
+                .send(),
+        )
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
+        .is_some_and(|r| r.status().as_u16() == 204 || r.status().is_success());
+        if http_ok {
+            best = best.min(t.elapsed().as_millis() as u64);
+            continue;
+        }
+        let rem = left(deadline);
+        if rem.is_zero() {
+            break;
+        }
+        let per = rem.min(Duration::from_millis(2_500));
+        let t = Instant::now();
+        let https_ok = tokio::time::timeout(
+            per,
+            c.get("https://cp.cloudflare.com/generate_204")
+                .timeout(per)
+                .send(),
+        )
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
+        .is_some_and(|r| r.status().as_u16() == 204 || r.status().is_success());
+        if https_ok {
             best = best.min(t.elapsed().as_millis() as u64);
         }
     }
     if best == u64::MAX {
         return None;
     }
-    let t = Instant::now();
     let mut kbps = 0;
-    if let Ok(Ok(r)) = tokio::time::timeout(
-        window,
-        c.get("https://speed.cloudflare.com/__down?bytes=400000")
-            .send(),
-    )
-    .await
-    {
-        if let Ok(Ok(b)) = tokio::time::timeout(window, r.bytes()).await {
+    let rem = left(deadline);
+    if !rem.is_zero() {
+        let dl_budget = rem.min(window);
+        let t = Instant::now();
+        let dl = tokio::time::timeout(dl_budget, async {
+            let r = c
+                .get("https://speed.cloudflare.com/__down?bytes=400000")
+                .timeout(dl_budget)
+                .send()
+                .await
+                .ok()?;
+            if !r.status().is_success() {
+                return None;
+            }
+            r.bytes().await.ok()
+        })
+        .await;
+        if let Ok(Some(b)) = dl {
             let secs = t.elapsed().as_secs_f64().max(0.05);
             kbps = (b.len() as f64 * 8.0 / 1000.0 / secs) as u64;
         }
@@ -507,9 +648,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sepehr-a-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("aether-race-masque-lastconn.toml"), "x=1\n").unwrap();
-        assert_eq!(adopt_race_gateways(&dir), 1);
+        std::fs::write(dir.join("aether-race-lastconn.toml"), "w=1\n").unwrap();
+        assert_eq!(adopt_race_gateway(&dir, "masque"), 1);
         assert!(dir.join("aether-masque-lastconn.toml").exists());
+        assert!(!dir.join("aether-lastconn.toml").exists());
+        assert_eq!(adopt_race_gateways(&dir), 2);
+        assert!(dir.join("aether-lastconn.toml").exists());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn strip_ansi_borrows_clean_lines() {
+        assert!(matches!(strip_ansi("plain log line"), Cow::Borrowed(_)));
+        assert_eq!(strip_ansi("\x1b[32mgreen\x1b[0m"), "green");
+    }
+
+    #[test]
+    fn client_cache_reuses_instance_per_proxy() {
+        let a: SocketAddr = "127.0.0.1:1819".parse().unwrap();
+        assert!(client_via(a).is_ok());
+        assert!(client_via(a).is_ok());
+        assert!(client_direct().is_ok());
     }
 
     #[test]
@@ -543,6 +702,7 @@ mod tests {
             spec: spec(),
             ready,
             started: Instant::now(),
+            stopped: false,
         };
         let t = Instant::now();
         let f = e

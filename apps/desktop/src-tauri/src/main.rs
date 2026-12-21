@@ -13,13 +13,14 @@
 use sepehr_core::config::{Mode, Settings};
 use sepehr_core::session::{Command, Phase, Session, Status};
 use sepehr_core::{
-    control, diagnose, engine, ikesetup, lan, memory, regions, routes, sysproxy, updater,
+    control, diagnose, engine, ikesetup, lan, memory, paths, regions, routes, sysproxy, updater,
     windscribe, wsaccounts, wsproto,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -46,8 +47,16 @@ struct App {
     ws_signup: Mutex<Option<PendingSignup>>,
     /// An update is being downloaded / installed (one at a time; cleared by [`Busy`]).
     update_busy: AtomicBool,
+    /// An update finished installing and is waiting for the user to restart.
+    update_ready: AtomicBool,
+    /// Last notice sequence acknowledged by the UI (survives closing to tray).
+    last_notice_seq: AtomicU64,
+    /// Monotonic token so older mode-switch watchers never overwrite newer choices.
+    mode_watch_seq: AtomicU64,
     /// The IKEv2 prerequisites are being installed.
     ike_busy: AtomicBool,
+    /// Throttle window geometry writes during live resizing.
+    win_saved_at: Mutex<Option<Instant>>,
 }
 
 /// Holds a busy flag and clears it when dropped, so an error (or a panic) can never leave the
@@ -93,12 +102,80 @@ fn store(app: &App, s: &Settings) {
 }
 
 struct TrayItems {
+    status_line: MenuItem<tauri::Wry>,
     toggle: MenuItem<tauri::Wry>,
+    ai_mode: CheckMenuItem<tauri::Wry>,
     mode_aether: CheckMenuItem<tauri::Wry>,
     mode_chain: CheckMenuItem<tauri::Wry>,
     mode_windscribe: CheckMenuItem<tauri::Wry>,
     mode_aether_windscribe: CheckMenuItem<tauri::Wry>,
     rotate: MenuItem<tauri::Wry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WindowGeom {
+    width: f64,
+    height: f64,
+}
+
+const DEFAULT_WIN_W: f64 = 960.0;
+const DEFAULT_WIN_H: f64 = 740.0;
+const MIN_WIN_W: f64 = 420.0;
+const MIN_WIN_H: f64 = 640.0;
+
+fn window_geom_path() -> std::path::PathBuf {
+    paths::data_dir().join("ui-window.json")
+}
+
+fn load_window_geom() -> (f64, f64) {
+    let g: Option<WindowGeom> = std::fs::read(window_geom_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    match g {
+        Some(g) if g.width.is_finite() && g.height.is_finite() => (
+            g.width.clamp(MIN_WIN_W, 3840.0),
+            g.height.clamp(MIN_WIN_H, 2160.0),
+        ),
+        _ => (DEFAULT_WIN_W, DEFAULT_WIN_H),
+    }
+}
+
+fn save_window_geom(window: &tauri::Window, force: bool) {
+    if window.is_minimized().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
+        return;
+    }
+    let state = window.state::<App>();
+    {
+        let mut t = state.win_saved_at.lock().unwrap_or_else(|e| e.into_inner());
+        if !force && t.is_some_and(|last| last.elapsed() < Duration::from_millis(400)) {
+            return;
+        }
+        *t = Some(Instant::now());
+    }
+    let Ok(size) = window.inner_size() else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+    let width = (size.width as f64 / scale).clamp(MIN_WIN_W, 3840.0);
+    let height = (size.height as f64 / scale).clamp(MIN_WIN_H, 2160.0);
+    let _ = paths::ensure_dir(&paths::data_dir());
+    if let Ok(bytes) = serde_json::to_vec(&WindowGeom { width, height }) {
+        let _ = std::fs::write(window_geom_path(), bytes);
+    }
+}
+
+fn tray_notify(title: &str, body: &str) {
+    sepehr_core::log::warn("tray", &format!("{title}: {body}"));
+    let _ = std::process::Command::new("notify-send")
+        .args(["--app-name=Sepehr", title, body])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn shell_quote(a: &str) -> String {
+    format!("'{}'", a.replace('\'', "'\\''"))
 }
 
 /// Which tray icon belongs to a phase.
@@ -157,7 +234,14 @@ fn bootstrap(app: State<'_, App>) -> Value {
         "version": sepehr_core::VERSION,
         // the window may have been closed (and rebuilt) while an update was running
         "update_busy": app.update_busy.load(Ordering::SeqCst),
+        "update_ready": app.update_ready.load(Ordering::SeqCst),
+        "last_notice_seq": app.last_notice_seq.load(Ordering::SeqCst),
     })
+}
+
+#[tauri::command]
+fn ack_notice(app: State<'_, App>, seq: u64) {
+    app.last_notice_seq.fetch_max(seq, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -173,8 +257,11 @@ fn save_settings(app: State<'_, App>, settings: Settings) -> Result<Settings, St
     Ok(s)
 }
 
-async fn connect_inner(app: &App, settings: Settings) -> Result<(), String> {
+async fn connect_inner(app: &App, settings: Settings) -> Result<Settings, String> {
     let s = settings.sanitize();
+    if s.mode.uses_windscribe() && windscribe::Stored::load().is_none() {
+        return Err(windscribe::WsError::NotLoggedIn.to_string());
+    }
     s.save().map_err(|e| e.to_string())?;
     store(app, &s);
     let old = app.session.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -188,7 +275,7 @@ async fn connect_inner(app: &App, settings: Settings) -> Result<(), String> {
                 .into(),
         );
     }
-    let session = Session::start(s);
+    let session = Session::start(s.clone());
     let guard = match control::serve(
         session.subscribe(),
         session.cancel_handle(),
@@ -203,7 +290,7 @@ async fn connect_inner(app: &App, settings: Settings) -> Result<(), String> {
         }
     };
     *app.session.lock().unwrap_or_else(|e| e.into_inner()) = Some((session, guard));
-    Ok(())
+    Ok(s)
 }
 
 async fn disconnect_inner(app: &App) -> Result<(), String> {
@@ -215,15 +302,21 @@ async fn disconnect_inner(app: &App) -> Result<(), String> {
     }
     // attached to a CLI-owned session: ask its owner to disconnect
     if control::is_running().await {
-        control::request(json!({"cmd": "disconnect"}))
+        let r = control::request(json!({"cmd": "disconnect"}))
             .await
             .map_err(|e| e.to_string())?;
+        if r["ok"] != true {
+            return Err(r["error"]
+                .as_str()
+                .unwrap_or("the running session refused to disconnect")
+                .to_string());
+        }
     }
     Ok(())
 }
 
 #[tauri::command]
-async fn connect(app: State<'_, App>, settings: Settings) -> Result<(), String> {
+async fn connect(app: State<'_, App>, settings: Settings) -> Result<Settings, String> {
     let _op = app.op_lock.lock().await;
     connect_inner(&app, settings).await
 }
@@ -236,24 +329,74 @@ async fn disconnect(app: State<'_, App>) -> Result<(), String> {
 
 /// Live switch on a running session (own or CLI-owned): Aether-only <-> Aether + Psiphon
 /// and Aether-only <-> Aether + Windscribe never drop Aether; any other change reconnects.
-async fn live_mode_inner(app: &App, mode: Mode) -> Result<(), String> {
+/// Persists `settings.mode` only after the session confirms `st.mode == mode`.
+async fn live_mode_inner(app: &App, handle: &AppHandle, mode: Mode) -> Result<(), String> {
+    if mode.uses_windscribe() && windscribe::Stored::load().is_none() {
+        return Err(windscribe::WsError::NotLoggedIn.to_string());
+    }
     let own = app
         .session
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|(sess, _)| sess.commands());
+    let running = own.is_some() || control::is_running().await;
+    if !running {
+        app.mode_watch_seq.fetch_add(1, Ordering::SeqCst);
+        let mut s = cached(app);
+        s.mode = mode;
+        s.save().map_err(|e| e.to_string())?;
+        store(app, &s);
+        let _ = handle.emit("settings-changed", ());
+        return Ok(());
+    }
     if let Some(tx) = own {
         tx.send(Command::SetMode(mode)).map_err(|e| e.to_string())?;
-    } else if control::is_running().await {
-        control::request(json!({"cmd": "mode", "mode": mode.id()}))
+    } else {
+        let r = control::request(json!({"cmd": "mode", "mode": mode.id()}))
             .await
             .map_err(|e| e.to_string())?;
+        if r["ok"] != true {
+            return Err(r["error"]
+                .as_str()
+                .unwrap_or("the session refused the mode switch")
+                .to_string());
+        }
     }
-    let mut s = cached(app);
-    s.mode = mode;
-    s.save().map_err(|e| e.to_string())?;
-    store(app, &s);
+    let watch_seq = app.mode_watch_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let h = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut saw_switch = false;
+        for _ in 0..135 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let state = h.state::<App>();
+            if state.mode_watch_seq.load(Ordering::SeqCst) != watch_seq {
+                return;
+            }
+            let st = current_status(&state).await;
+            if !st.switching.is_empty() {
+                saw_switch = true;
+                continue;
+            }
+            if st.phase == Phase::Connected && st.mode == mode {
+                let mut s = cached(&state);
+                if s.mode != mode {
+                    s.mode = mode;
+                    if s.save().is_ok() {
+                        store(&state, &s);
+                    }
+                }
+                let _ = h.emit("settings-changed", ());
+                return;
+            }
+            if (saw_switch && st.switching.is_empty())
+                || matches!(st.phase, Phase::Idle | Phase::Error)
+            {
+                let _ = h.emit("settings-changed", ());
+                return;
+            }
+        }
+    });
     Ok(())
 }
 
@@ -261,23 +404,21 @@ async fn live_mode_inner(app: &App, mode: Mode) -> Result<(), String> {
 async fn set_mode_live(app: State<'_, App>, handle: AppHandle, mode: String) -> Result<(), String> {
     let m = Mode::parse(&mode).ok_or_else(|| format!("unknown mode '{mode}'"))?;
     let _op = app.op_lock.lock().await;
-    live_mode_inner(&app, m).await?;
-    let _ = handle.emit("settings-changed", ());
-    Ok(())
+    live_mode_inner(&app, &handle, m).await
 }
 
 // ------------------------------------------------------------ Windscribe --
 
-/// The Windscribe API for the GUI. "via Aether" sends the request only through the local
-/// Aether / active session bridge port; when a session is connected (including under parallel
-/// race mode where Aether binds `18190+`), route via its active bridge (`st.bridge`), falling
-/// back to `STAGE1_PORT` otherwise.
+/// The Windscribe API for the GUI. "via Aether" sends the request only through the real Aether
+/// stage-1 SOCKS5 address (`st.stage1_addr`, even when parallel race chose 18191/18192), never
+/// through the bridge. User-configured extra API domains are always attached.
 async fn ws_api_for(app: &App, via_aether: bool) -> windscribe::Api {
+    let s = cached(app);
     let st = current_status(app).await;
-    let bridge = (st.phase == Phase::Connected)
-        .then(|| st.bridge.parse::<std::net::SocketAddr>().ok())
+    let stage1 = (st.phase == Phase::Connected && st.stage1 && st.mode != Mode::Windscribe)
+        .then(|| st.stage1_addr.parse::<std::net::SocketAddr>().ok())
         .flatten();
-    windscribe::Api::for_bridge(via_aether, bridge)
+    windscribe::Api::for_bridge(via_aether, stage1).with_extra_domains(&s.windscribe_api_domains)
 }
 
 /// JSON for the page after a login step: `{ok, account}`, `{need_2fa}` or `{captcha, wrong}`.
@@ -323,6 +464,7 @@ async fn ws_login(
     if username.trim().is_empty() || password.is_empty() {
         return Err("Windscribe: enter the username and the password".into());
     }
+    *app.ws_signup.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let creds = (
         username.trim().to_string(),
         password,
@@ -486,6 +628,7 @@ async fn ws_accounts_refresh(app: State<'_, App>) -> Result<Value, String> {
     let failed = wsaccounts::refresh_all(&api).await;
     let mut v = wsaccounts::public_list();
     v["failed"] = json!(failed);
+    v["account"] = windscribe::public_view();
     Ok(v)
 }
 
@@ -509,25 +652,31 @@ fn ws_account_reveal(id: String) -> Result<String, String> {
     wsaccounts::reveal_hash(&id).ok_or_else(|| "no such account".to_string())
 }
 
-/// Log in with an account hash instead of a password.
+/// Log in with an account hash instead of a password. Official `0x...` hashes support in-app
+/// CAPTCHA challenges via `ws_login_captcha`.
 #[tauri::command]
 async fn ws_login_hash(
     app: State<'_, App>,
     hash: String,
     via_aether: bool,
 ) -> Result<Value, String> {
+    *app.ws_signup.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let hash = windscribe::normalize_account_hash(&hash);
     if !windscribe::valid_account_hash(&hash) {
         return Err(
-            "Windscribe: the account hash is not valid (it is 32+ letters and digits)".into(),
+            "Windscribe: the account hash is not valid (16 to 128 allowed characters)".into(),
         );
     }
-    ws_api_for(&app, via_aether)
+    let official = windscribe::official_hash(&hash).unwrap_or_else(|| hash.clone());
+    let step = ws_api_for(&app, via_aether)
         .await
-        .login_hash(&hash)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(json!({"ok": true, "account": windscribe::public_view()}))
+        .login_hash_begin(&hash)
+        .await;
+    ws_step(
+        &app,
+        step,
+        (official.clone(), official, String::new(), via_aether),
+    )
 }
 
 /// JSON after a sign-up step: `{ok, created, account}` or `{captcha, wrong}`.
@@ -564,6 +713,7 @@ fn ws_signup_json(
 /// Create a hashed (anonymous) account online: generated name and password, then the CAPTCHA.
 #[tauri::command]
 async fn ws_signup(app: State<'_, App>, via_aether: bool) -> Result<Value, String> {
+    *app.ws_pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let api = ws_api_for(&app, via_aether).await;
     let (user, pass) = api.generate_credentials().await;
     let step = api.signup_begin((&user, &pass)).await;
@@ -634,11 +784,14 @@ fn ws_signup_cancel(app: State<'_, App>) {
 
 #[tauri::command]
 async fn ws_logout(app: State<'_, App>) -> Result<Value, String> {
+    *app.ws_pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *app.ws_signup.lock().unwrap_or_else(|e| e.into_inner()) = None;
     ws_api_for(&app, false).await.logout().await;
     Ok(windscribe::public_view())
 }
 
 /// Windscribe locations/cities (Pro ones are marked `pro`; `locked` on a free account).
+/// Enriches each datacenter with the selected node's `net_load` percentage when present.
 #[tauri::command]
 async fn ws_locations(app: State<'_, App>, refresh: bool) -> Result<Value, String> {
     let st =
@@ -648,10 +801,25 @@ async fn ws_locations(app: State<'_, App>, refresh: bool) -> Result<Value, Strin
         .inventory(refresh)
         .await
         .map_err(|e| e.to_string())?;
+    let mut locations = windscribe::locations_view(&inv, st.info.is_premium);
+    if let Some(arr) = locations.as_array_mut() {
+        for loc in arr {
+            if let Some(dcs) = loc.get_mut("dcs").and_then(|v| v.as_array_mut()) {
+                for dc in dcs {
+                    if let Some(id) = dc.get("id").and_then(|v| v.as_i64()) {
+                        let load = inv.best_node(id).map(|n| n.net_load).unwrap_or(-1);
+                        if load >= 0 {
+                            dc["net_load"] = json!(load);
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(json!({
         "premium": st.info.is_premium,
         "ports": windscribe::WG_PORTS,
-        "locations": windscribe::locations_view(&inv, st.info.is_premium),
+        "locations": locations,
     }))
 }
 
@@ -667,10 +835,16 @@ async fn rotate_server(app: State<'_, App>) -> Result<(), String> {
     if let Some(tx) = own {
         return tx.send(Command::Rotate).map_err(|e| e.to_string());
     }
-    control::request(json!({"cmd": "rotate"}))
+    let r = control::request(json!({"cmd": "rotate"}))
         .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if r["ok"] != true {
+        return Err(r["error"]
+            .as_str()
+            .unwrap_or("the session refused to rotate")
+            .to_string());
+    }
+    Ok(())
 }
 
 /// Terminal `export` lines for a given bridge port (live-updates the env box).
@@ -708,12 +882,18 @@ async fn install_update(app: State<'_, App>, handle: AppHandle) -> Result<String
         return Err("an update is already in progress".into());
     };
     let proxy = update_proxy(&app).await;
+    let h = handle.clone();
     let report = move |ev: updater::UpdateEvent| {
-        let _ = handle.emit("update-progress", ev);
+        if ev.stage == updater::Stage::Ready {
+            h.state::<App>().update_ready.store(true, Ordering::SeqCst);
+        }
+        let _ = h.emit("update-progress", ev);
     };
-    updater::run_update(proxy, &report)
+    let res = updater::run_update(proxy, &report)
         .await
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| format!("{e:#}"))?;
+    app.update_ready.store(true, Ordering::SeqCst);
+    Ok(res)
 }
 
 fn resolve_restart_binary(handle: &AppHandle) -> Result<std::path::PathBuf, String> {
@@ -791,7 +971,72 @@ async fn run_diagnostics(app: State<'_, App>) -> Result<diagnose::Report, String
     let bridge = (st.phase == Phase::Connected)
         .then(|| st.bridge.parse().ok())
         .flatten();
-    Ok(diagnose::run(bridge).await)
+    let ctx = diagnose::DiagContext {
+        bridge,
+        kernel_tun: st.tun && (st.ws_engine == "kernel" || st.ws_engine == "ikev2"),
+        tun_mode: st.tun,
+        private_dns: None,
+    };
+    Ok(diagnose::run_with_context(&ctx).await)
+}
+
+#[tauri::command]
+fn run_bypass_app(command: String, args: Option<Vec<String>>) -> Result<(), String> {
+    let program = command.trim();
+    if program.is_empty() || program.contains('\0') {
+        return Err("enter a valid application path or command".into());
+    }
+    let extra = args.unwrap_or_default();
+    if extra.iter().any(|a| a.contains('\0')) {
+        return Err("command arguments contain invalid characters".into());
+    }
+    let tun = sepehr_core::TUN_IFACES
+        .iter()
+        .any(|iface| std::path::Path::new(&format!("/sys/class/net/{iface}")).exists());
+    let mut cmd = if tun {
+        let mut parts = Vec::with_capacity(extra.len() + 1);
+        parts.push(shell_quote(program));
+        for a in &extra {
+            parts.push(shell_quote(a));
+        }
+        let mut c = std::process::Command::new("sg");
+        c.arg("sepehr")
+            .arg("-c")
+            .arg(format!("exec {}", parts.join(" ")));
+        c
+    } else {
+        let mut c = std::process::Command::new(program);
+        c.args(&extra);
+        c
+    };
+    for v in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ] {
+        cmd.env_remove(v);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn().map(|_| ()).map_err(|e| {
+        format!(
+            "cannot start '{program}': {e}{}",
+            if tun {
+                " (TUN bypass requires membership in group 'sepehr')"
+            } else {
+                ""
+            }
+        )
+    })
 }
 
 #[tauri::command]
@@ -824,9 +1069,6 @@ async fn quick_ping_test(app: State<'_, App>) -> Result<Value, String> {
             None => engine::ping_direct().await,
         };
         samples.push(s);
-        if i == 0 && s.is_none() {
-            break;
-        }
         if i < 2 {
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
@@ -834,10 +1076,16 @@ async fn quick_ping_test(app: State<'_, App>) -> Result<Value, String> {
     let summary = diagnose::summarize_pings(&samples);
     let vals: Vec<f64> = samples.iter().flatten().copied().collect();
     let best = vals.iter().copied().reduce(f64::min);
+    let avg = (!vals.is_empty())
+        .then(|| summary.map(|(a, _, _)| a))
+        .flatten();
+    let jitter = (!vals.is_empty())
+        .then(|| summary.map(|(_, j, _)| j))
+        .flatten();
     Ok(json!({
         "via": if bridge.is_some() { "tunnel" } else if st.phase == Phase::Connected { "kernel" } else { "direct" },
-        "avg_ms": summary.map(|(a, _, _)| a),
-        "jitter_ms": summary.map(|(_, j, _)| j),
+        "avg_ms": avg,
+        "jitter_ms": jitter,
         "loss_pct": summary.map(|(_, _, l)| l).unwrap_or(100.0),
         "best_ms": best,
         "samples": vals,
@@ -891,10 +1139,11 @@ fn shutdown(app: &AppHandle) {
 /// second launch of the app.
 fn create_main(app: &AppHandle) {
     sepehr_core::set_ui_visible(true);
+    let (w, h) = load_window_geom();
     let r = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("سپهر — Sepehr")
-        .inner_size(520.0, 840.0)
-        .min_inner_size(420.0, 620.0)
+        .inner_size(w, h)
+        .min_inner_size(MIN_WIN_W, MIN_WIN_H)
         .resizable(true)
         .build();
     if let Err(e) = r {
@@ -913,31 +1162,50 @@ fn show_main(app: &AppHandle) {
     }
 }
 
-/// Connect when idle, disconnect otherwise (tray action).
+/// Connect when idle, disconnect otherwise (tray action). Re-reads settings.json on connect so
+/// CLI edits never drift from the tray.
 async fn toggle(handle: &AppHandle) {
     let state = handle.state::<App>();
     let _op = state.op_lock.lock().await;
     let st = current_status(&state).await;
-    if matches!(st.phase, Phase::Idle | Phase::Error) && !st.attached {
-        let s = cached(&state);
-        let _ = connect_inner(&state, s).await;
-    } else {
-        let _ = disconnect_inner(&state).await;
+    if st.phase == Phase::Disconnecting {
+        return;
     }
+    if matches!(st.phase, Phase::Idle | Phase::Error) && !st.attached {
+        let s = Settings::load();
+        store(&state, &s);
+        if let Err(e) = connect_inner(&state, s).await {
+            tray_notify("Sepehr", &e);
+        }
+    } else if let Err(e) = disconnect_inner(&state).await {
+        tray_notify("Sepehr", &e);
+    }
+}
+
+/// Tray action: toggle AI Mode and persist it.
+async fn toggle_ai_mode(handle: &AppHandle) {
+    let state = handle.state::<App>();
+    let mut s = Settings::load();
+    s.ai_mode = !s.ai_mode;
+    if let Err(e) = s.save() {
+        tray_notify("Sepehr", &e.to_string());
+        return;
+    }
+    store(&state, &s);
+    let _ = handle.emit("settings-changed", ());
 }
 
 /// Tray action: pick the mode. With a running session this is a LIVE switch:
-/// Aether stays connected, only Psiphon is added or removed.
+/// Aether stays connected, only Psiphon or Windscribe is added or removed.
 async fn set_mode(handle: &AppHandle, mode: Mode) {
     let state = handle.state::<App>();
     let _op = state.op_lock.lock().await;
-    if live_mode_inner(&state, mode).await.is_ok() {
-        let _ = handle.emit("settings-changed", ());
+    if let Err(e) = live_mode_inner(&state, handle, mode).await {
+        tray_notify("Sepehr", &e);
     }
 }
 
-/// Keeps the tray icon, tooltip and menu in step with the session. Settings come
-/// from memory (no disk read); with the window closed it only wakes every 3 s.
+/// Keeps the tray icon, tooltip, live status line, and menu in step with the session.
 async fn tray_loop(handle: AppHandle) {
     let mut last = String::new();
     loop {
@@ -945,50 +1213,60 @@ async fn tray_loop(handle: AppHandle) {
         tokio::time::sleep(Duration::from_millis(if visible { 1000 } else { 3000 })).await;
         let state = handle.state::<App>();
         let st = current_status(&state).await;
+        let s = cached(&state);
         let mode = if matches!(st.phase, Phase::Idle | Phase::Error) {
-            cached(&state).mode
+            s.mode
         } else {
             st.mode
         };
         let kind = tray_kind(st.phase);
         let key = format!(
-            "{kind}|{mode:?}|{}|{}|{}",
-            st.attached, st.stage2, st.switching
+            "{kind}|{mode:?}|{}|{}|{}|{}|{}|{}",
+            st.attached, st.stage2, st.switching, st.exit_ip, st.exit_country, s.ai_mode
         );
         if key == last {
             continue;
         }
         last = key;
+        let status_label = match st.phase {
+            Phase::Connected if !st.exit_ip.is_empty() && !st.exit_country.is_empty() => {
+                format!("Connected · {} ({})", st.exit_ip, st.exit_country)
+            }
+            Phase::Connected if !st.exit_ip.is_empty() => format!("Connected · {}", st.exit_ip),
+            Phase::Connected => "Connected / متصل".to_string(),
+            Phase::Connecting | Phase::Reconnecting => "Connecting / در حال اتصال…".to_string(),
+            Phase::Disconnecting => "Disconnecting / در حال قطع…".to_string(),
+            Phase::Error => "Error / خطا".to_string(),
+            Phase::Idle => "Disconnected / قطع".to_string(),
+        };
         if let Some(tray) = handle.tray_by_id("main") {
             if let Some(icon) = tray_icon(kind) {
                 let _ = tray.set_icon(Some(icon));
             }
-            let tip = match st.phase {
-                Phase::Connected => "Sepehr — connected / متصل",
-                Phase::Connecting | Phase::Reconnecting => "Sepehr — connecting / در حال اتصال",
-                Phase::Disconnecting => "Sepehr — disconnecting / در حال قطع",
-                Phase::Error => "Sepehr — error / خطا",
-                Phase::Idle => "Sepehr — disconnected / قطع",
-            };
-            let _ = tray.set_tooltip(Some(tip));
+            let _ = tray.set_tooltip(Some(format!("Sepehr — {status_label}")));
         }
         if let Some(items) = handle.try_state::<TrayItems>() {
             let on = !matches!(st.phase, Phase::Idle | Phase::Error);
+            let _ = items.status_line.set_text(&status_label);
             let _ = items.toggle.set_text(if on {
                 "Disconnect — قطع اتصال"
             } else {
                 "Connect — اتصال"
             });
+            let _ = items.toggle.set_enabled(st.phase != Phase::Disconnecting);
+            let _ = items.ai_mode.set_checked(s.ai_mode);
             let _ = items.mode_aether.set_checked(mode == Mode::Aether);
             let _ = items.mode_chain.set_checked(mode == Mode::Chain);
             let _ = items.mode_windscribe.set_checked(mode == Mode::Windscribe);
             let _ = items
                 .mode_aether_windscribe
                 .set_checked(mode == Mode::AetherWindscribe);
-            // "change server" replaces Psiphon only
-            let _ = items
-                .rotate
-                .set_enabled(st.phase == Phase::Connected && st.stage2 && mode == Mode::Chain);
+            let _ = items.rotate.set_enabled(
+                st.phase == Phase::Connected
+                    && st.stage2
+                    && mode == Mode::Chain
+                    && st.switching.is_empty(),
+            );
         }
     }
 }
@@ -1002,6 +1280,7 @@ fn main() {
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            ack_notice,
             status,
             save_settings,
             set_mode_live,
@@ -1034,6 +1313,7 @@ fn main() {
             connect,
             disconnect,
             run_diagnostics,
+            run_bypass_app,
             test_domain_route,
             quick_ping_test,
             logs
@@ -1046,9 +1326,24 @@ fn main() {
             if !control::is_running_blocking() {
                 sysproxy::recover(false);
             }
+            let status_line = MenuItem::with_id(
+                app,
+                "status_line",
+                "Disconnected / قطع",
+                false,
+                None::<&str>,
+            )?;
             let show = MenuItem::with_id(app, "show", "Show / نمایش پنجره", true, None::<&str>)?;
             let toggle_item =
                 MenuItem::with_id(app, "toggle", "Connect — اتصال", true, None::<&str>)?;
+            let ai_mode = CheckMenuItem::with_id(
+                app,
+                "ai_mode",
+                "AI Mode / حالت هوش مصنوعی",
+                true,
+                settings.ai_mode,
+                None::<&str>,
+            )?;
             let mode_aether = CheckMenuItem::with_id(
                 app,
                 "mode_aether",
@@ -1089,13 +1384,17 @@ fn main() {
                 None::<&str>,
             )?;
             let quit = MenuItem::with_id(app, "quit", "Quit / خروج", true, None::<&str>)?;
+            let sep0 = PredefinedMenuItem::separator(app)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let menu = Menu::with_items(
                 app,
                 &[
+                    &status_line,
+                    &sep0,
                     &show,
                     &toggle_item,
+                    &ai_mode,
                     &sep1,
                     &mode_aether,
                     &mode_chain,
@@ -1118,11 +1417,17 @@ fn main() {
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move { toggle(&handle).await });
                 }
+                "ai_mode" => {
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move { toggle_ai_mode(&handle).await });
+                }
                 "rotate" => {
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move {
                         let state = handle.state::<App>();
-                        let _ = rotate_server(state).await;
+                        if let Err(e) = rotate_server(state).await {
+                            tray_notify("Sepehr", &e);
+                        }
                     });
                 }
                 "mode_aether" | "mode_chain" | "mode_windscribe" | "mode_aether_windscribe" => {
@@ -1136,14 +1441,19 @@ fn main() {
                     tauri::async_runtime::spawn(async move { set_mode(&handle, mode).await });
                 }
                 "quit" => {
-                    shutdown(app);
-                    app.exit(0);
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        shutdown_async(&handle).await;
+                        handle.exit(0);
+                    });
                 }
                 _ => {}
             })
             .build(app)?;
             app.manage(TrayItems {
+                status_line,
                 toggle: toggle_item,
+                ai_mode,
                 mode_aether,
                 mode_chain,
                 mode_windscribe,
@@ -1154,11 +1464,22 @@ fn main() {
             tauri::async_runtime::spawn(tray_loop(app.handle().clone()));
             Ok(())
         })
-        .on_window_event(|_window, event| {
+        .on_window_event(|window, event| {
             // closing the window lets Tauri destroy the WebView (no hide): the
             // tunnel lives on in the Rust backend and the tray
-            if let WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed = event {
-                sepehr_core::set_ui_visible(false);
+            match event {
+                WindowEvent::Resized(_) => save_window_geom(window, false),
+                WindowEvent::CloseRequested { .. } => {
+                    save_window_geom(window, true);
+                    sepehr_core::set_ui_visible(false);
+                }
+                WindowEvent::Destroyed => {
+                    sepehr_core::set_ui_visible(false);
+                    let state = window.state::<App>();
+                    *state.ws_pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *state.ws_signup.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                _ => {}
             }
         })
         .build(tauri::generate_context!())

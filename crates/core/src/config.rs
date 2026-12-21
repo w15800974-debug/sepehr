@@ -120,6 +120,10 @@ pub struct Settings {
     /// Windscribe directly (`true`, default: lower ping and no double tunnel while Aether runs
     /// alongside) instead of tunnelling Windscribe through Aether (`false`).
     pub windscribe_direct_clean: bool,
+    /// v0.11.0: extra Windscribe API domains tried after `windscribe.com` (user-supplied).
+    pub windscribe_api_domains: Vec<String>,
+    /// v0.11.0 (Android): `"exclude"` (default: listed apps bypass VPN) or `"include"` (only listed apps use VPN).
+    pub split_bypass_mode: String,
 }
 
 impl Default for Settings {
@@ -160,6 +164,8 @@ impl Default for Settings {
             route_clean_domains: vec![],
             split_bypass_packages: vec![],
             windscribe_direct_clean: true,
+            windscribe_api_domains: vec![],
+            split_bypass_mode: "exclude".into(),
         }
     }
 }
@@ -184,32 +190,58 @@ impl Settings {
         if self.lan_share && self.lan_password.trim().len() < 6 {
             self.lan_password = random_password();
         }
-        self.split_bypass_cidrs.retain(|c| valid_cidr(c));
+        let mut seen_cidr = std::collections::HashSet::new();
+        self.split_bypass_cidrs = self
+            .split_bypass_cidrs
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| valid_cidr(c) && seen_cidr.insert(c.clone()))
+            .take(MAX_ROUTE_DOMAINS)
+            .collect();
+        let mut seen_uid = std::collections::HashSet::new();
+        self.split_bypass_uids.retain(|u| seen_uid.insert(*u));
+        self.split_bypass_uids.truncate(128);
         self.split_direct_domains = clean_domains(&self.split_direct_domains);
+        self.split_direct_domains.truncate(MAX_ROUTE_DOMAINS);
         self.split_block_domains = clean_domains(&self.split_block_domains);
+        self.split_block_domains.truncate(MAX_ROUTE_DOMAINS);
         self.route_aether_domains = clean_domains(&self.route_aether_domains);
         self.route_aether_domains.truncate(MAX_ROUTE_DOMAINS);
         self.route_clean_domains = clean_domains(&self.route_clean_domains);
         self.route_clean_domains.truncate(MAX_ROUTE_DOMAINS);
         self.split_bypass_packages = clean_packages(&self.split_bypass_packages);
         self.split_bypass_packages.truncate(MAX_ROUTE_DOMAINS);
+        self.windscribe_api_domains = clean_domains(&self.windscribe_api_domains);
+        self.windscribe_api_domains.truncate(16);
         let mut seen_dns = std::collections::HashSet::new();
-        self.dns_servers
-            .retain(|d| d.parse::<std::net::Ipv4Addr>().is_ok() && seen_dns.insert(d.clone()));
-        self.dns_servers.truncate(4);
-        if let Some(e) = &self.ech {
+        self.dns_servers = self
+            .dns_servers
+            .iter()
+            .map(|d| d.trim().to_string())
+            .filter(|d| d.parse::<std::net::Ipv4Addr>().is_ok() && seen_dns.insert(d.clone()))
+            .take(4)
+            .collect();
+        self.ech = self.ech.take().and_then(|e| {
             let t = e.trim();
-            if !(t.is_empty()
-                || t == "auto"
+            if t.is_empty()
+                || t.eq_ignore_ascii_case("auto")
                 || t.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(c)))
+                    .all(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(c))
             {
-                self.ech = None;
+                Some(if t.eq_ignore_ascii_case("auto") {
+                    "auto".to_string()
+                } else {
+                    t.to_string()
+                })
+            } else {
+                None
             }
-        }
+        });
+        self.lang = self.lang.trim().to_ascii_lowercase();
         if !["fa", "en"].contains(&self.lang.as_str()) {
             self.lang = "fa".into();
         }
+        self.theme = self.theme.trim().to_ascii_lowercase();
         if !["dark", "light"].contains(&self.theme.as_str()) {
             self.theme = "dark".into();
         }
@@ -219,11 +251,17 @@ impl Settings {
         if self.windscribe_location < 0 {
             self.windscribe_location = 0;
         }
+        self.windscribe_dns = self.windscribe_dns.trim().to_string();
         if self.windscribe_dns.parse::<std::net::Ipv4Addr>().is_err() {
             self.windscribe_dns.clear();
         }
+        self.windscribe_protocol = self.windscribe_protocol.trim().to_ascii_lowercase();
         if !["auto", "wireguard", "ikev2"].contains(&self.windscribe_protocol.as_str()) {
             self.windscribe_protocol = "auto".into();
+        }
+        self.split_bypass_mode = self.split_bypass_mode.trim().to_ascii_lowercase();
+        if !["exclude", "include"].contains(&self.split_bypass_mode.as_str()) {
+            self.split_bypass_mode = "exclude".into();
         }
         let mut seen_dc = std::collections::HashSet::new();
         self.windscribe_favorites
@@ -240,11 +278,26 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        std::fs::read(paths::config_file())
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
-            .unwrap_or_default()
-            .sanitize()
+        let path = paths::config_file();
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => return Self::default().sanitize(),
+        };
+        match serde_json::from_slice::<Settings>(&bytes) {
+            Ok(s) => s.sanitize(),
+            Err(e) => {
+                let bak = path.with_extension("json.corrupt");
+                let _ = paths::write_private(&bak, &bytes);
+                crate::log::error(
+                    "config",
+                    &format!(
+                        "settings.json could not be parsed ({e}); backed up to {}",
+                        bak.display()
+                    ),
+                );
+                Self::default().sanitize()
+            }
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -257,25 +310,47 @@ impl Settings {
     }
 }
 
-/// Lower-cased, de-duplicated, syntactically plausible domain rules.
+/// Normalize one domain input: strips URL scheme, path, query, port and leading `*.`.
+pub fn normalize_domain(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if let Some((_, rest)) = s.split_once("://") {
+        s = rest.to_string();
+    }
+    if let Some((host, _)) = s.split_once(['/', '?', '#']) {
+        s = host.to_string();
+    }
+    if let Some((host, port)) = s.rsplit_once(':') {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            s = host.to_string();
+        }
+    }
+    s.trim_start_matches("*.")
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_string()
+}
+
+/// Strictly validates a DNS domain suffix rule (requires at least one dot except for `localhost`,
+/// no empty labels, no leading/trailing hyphens on any label, ASCII host chars only).
+pub fn valid_domain_rule(d: &str) -> bool {
+    !d.is_empty()
+        && d.len() <= 253
+        && (d == "localhost" || d.contains('.'))
+        && d.split('.').all(|lbl| {
+            !lbl.is_empty()
+                && lbl.len() <= 63
+                && !lbl.starts_with('-')
+                && !lbl.ends_with('-')
+                && lbl.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// Lower-cased, de-duplicated, syntactically valid domain rules.
 pub fn clean_domains(list: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     list.iter()
-        .map(|d| {
-            d.trim()
-                .trim_start_matches("*.")
-                .trim_start_matches('.')
-                .trim_end_matches('.')
-                .to_ascii_lowercase()
-        })
-        .filter(|d| {
-            !d.is_empty()
-                && d.len() <= 253
-                && d.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-                && !d.starts_with('-')
-                && seen.insert(d.clone())
-        })
+        .map(|d| normalize_domain(d))
+        .filter(|d| valid_domain_rule(d) && seen.insert(d.clone()))
         .collect()
 }
 
@@ -310,10 +385,10 @@ pub fn valid_cidr(c: &str) -> bool {
 }
 
 pub fn random_password() -> String {
-    let mut buf = [0u8; 9];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut buf);
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut buf = [0u8; 12];
+    if SystemRandom::new().fill(&mut buf).is_err() {
+        panic!("OS CSPRNG unavailable for random_password");
     }
     use base64::Engine as _;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)

@@ -31,12 +31,11 @@ pub fn detect() -> Desktop {
     let xdg = std::env::var("XDG_CURRENT_DESKTOP")
         .unwrap_or_default()
         .to_ascii_uppercase();
-    let gnome_like = ["GNOME", "CINNAMON", "UNITY", "BUDGIE", "PANTHEON", "MATE"]
-        .iter()
-        .any(|d| xdg.contains(d));
-    if xdg.contains("KDE") {
+    let parts: Vec<&str> = xdg.split(':').filter(|p| !p.is_empty()).collect();
+    let has = |names: &[&str]| parts.iter().any(|p| names.contains(p));
+    if has(&["KDE"]) {
         Desktop::Kde
-    } else if gnome_like || (have("gsettings") && !xdg.contains("XFCE") && !xdg.contains("LXQT")) {
+    } else if has(&["GNOME", "CINNAMON", "UNITY", "BUDGIE", "PANTHEON", "MATE"]) {
         Desktop::Gnome
     } else {
         Desktop::Other
@@ -122,10 +121,7 @@ pub fn kde_settings(host: &str, http_port: u16, socks_port: u16) -> Vec<Entry> {
         e("httpProxy", format!("http://{host} {http_port}")),
         e("httpsProxy", format!("http://{host} {http_port}")),
         e("socksProxy", format!("socks://{host} {socks_port}")),
-        e(
-            "NoProxyFor",
-            "localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16".into(),
-        ),
+        e("NoProxyFor", LOCAL_BYPASS.join(",")),
         e("ReversedException", "false".into()),
         e("ProxyType", "1".into()),
     ]
@@ -153,19 +149,49 @@ fn kde_notify() {
         .status();
 }
 
+struct FileLock(std::fs::File);
+
+impl FileLock {
+    fn acquire() -> Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let dir = paths::data_dir();
+        paths::ensure_dir(&dir)?;
+        let lock_path = dir.join("sysproxy.lock");
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)?;
+        // SAFETY: `f` is a valid open file descriptor.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self(f))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `self.0` is a valid locked file descriptor.
+        unsafe {
+            let _ = libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 fn write_backup(b: &Backup) -> Result<()> {
-    paths::ensure_dir(&paths::data_dir())?;
-    let tmp = paths::sysproxy_backup().with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(b)?)?;
-    std::fs::rename(tmp, paths::sysproxy_backup())?;
+    paths::write_private(&paths::sysproxy_backup(), &serde_json::to_vec_pretty(b)?)?;
     Ok(())
 }
 
 /// Turn the system proxy on. Returns a human description of what was done.
 pub fn apply(host: &str, http_port: u16, socks_port: u16) -> Result<String> {
+    let _lock = FileLock::acquire()?;
     // never overwrite an existing backup: it holds the user's real settings
     if paths::sysproxy_backup().exists() {
-        let _ = restore();
+        let _ = restore_unlocked();
     }
     match detect() {
         Desktop::Gnome => {
@@ -189,7 +215,7 @@ pub fn apply(host: &str, http_port: u16, socks_port: u16) -> Result<String> {
             for e in &wanted {
                 let v = e.value.clone().unwrap_or_default();
                 if run("gsettings", &["set", &e.scope, &e.key, &v]).is_none() {
-                    let _ = restore();
+                    let _ = restore_unlocked();
                     return Err(anyhow!("gsettings set {} {} failed", e.scope, e.key));
                 }
             }
@@ -232,7 +258,7 @@ pub fn apply(host: &str, http_port: u16, socks_port: u16) -> Result<String> {
                 )
                 .is_none()
                 {
-                    let _ = restore();
+                    let _ = restore_unlocked();
                     return Err(anyhow!("{w} failed for {}", e.key));
                 }
             }
@@ -246,8 +272,13 @@ pub fn apply(host: &str, http_port: u16, socks_port: u16) -> Result<String> {
     }
 }
 
-/// Restore the backed-up values and delete the backup. Idempotent.
+/// Restore the backed-up values and delete the backup only if every restore succeeded. Idempotent.
 pub fn restore() -> Result<()> {
+    let _lock = FileLock::acquire()?;
+    restore_unlocked()
+}
+
+fn restore_unlocked() -> Result<()> {
     let path = paths::sysproxy_backup();
     let Ok(bytes) = std::fs::read(&path) else {
         return Ok(());
@@ -256,18 +287,18 @@ pub fn restore() -> Result<()> {
         let _ = std::fs::remove_file(&path);
         return Ok(());
     };
+    let mut all_ok = true;
     match b.desktop {
         Desktop::Gnome => {
             // mode last-wins: restore mode after hosts so the proxy is never half-configured
             let (mode, rest): (Vec<_>, Vec<_>) = b.entries.iter().partition(|e| e.key == "mode");
             for e in rest.into_iter().chain(mode) {
-                match &e.value {
-                    Some(v) => {
-                        run("gsettings", &["set", &e.scope, &e.key, v]);
-                    }
-                    None => {
-                        run("gsettings", &["reset", &e.scope, &e.key]);
-                    }
+                let ok = match &e.value {
+                    Some(v) => run("gsettings", &["set", &e.scope, &e.key, v]).is_some(),
+                    None => run("gsettings", &["reset", &e.scope, &e.key]).is_some(),
+                };
+                if !ok {
+                    all_ok = false;
                 }
             }
         }
@@ -278,44 +309,55 @@ pub fn restore() -> Result<()> {
                 b.kde_tool.as_str()
             };
             for e in &b.entries {
-                match &e.value {
-                    Some(v) => {
-                        run(
-                            w,
-                            &[
-                                "--file",
-                                "kioslaverc",
-                                "--group",
-                                &e.scope,
-                                "--key",
-                                &e.key,
-                                v,
-                            ],
-                        );
-                    }
-                    None => {
-                        run(
-                            w,
-                            &[
-                                "--file",
-                                "kioslaverc",
-                                "--group",
-                                &e.scope,
-                                "--key",
-                                &e.key,
-                                "--delete",
-                            ],
-                        );
-                    }
+                let ok = match &e.value {
+                    Some(v) => run(
+                        w,
+                        &[
+                            "--file",
+                            "kioslaverc",
+                            "--group",
+                            &e.scope,
+                            "--key",
+                            &e.key,
+                            v,
+                        ],
+                    )
+                    .is_some(),
+                    None => run(
+                        w,
+                        &[
+                            "--file",
+                            "kioslaverc",
+                            "--group",
+                            &e.scope,
+                            "--key",
+                            &e.key,
+                            "--delete",
+                        ],
+                    )
+                    .is_some(),
+                };
+                if !ok {
+                    all_ok = false;
                 }
             }
             kde_notify();
         }
         Desktop::Other => {}
     }
-    let _ = std::fs::remove_file(&path);
-    log::info(TAG, "system proxy restored");
-    Ok(())
+    if all_ok {
+        let _ = std::fs::remove_file(&path);
+        log::info(TAG, "system proxy restored");
+        Ok(())
+    } else {
+        log::warn(
+            TAG,
+            "some system proxy settings could not be restored; keeping backup",
+        );
+        Err(anyhow!(
+            "some system proxy settings could not be restored; backup retained"
+        ))
+    }
 }
 
 /// Crash recovery: a backup file with no live session means a previous run
@@ -330,7 +372,7 @@ pub fn recover(session_alive: bool) -> bool {
 
 /// Lines for `eval "$(sepehr env)"` or XFCE/terminal use.
 pub fn env_exports(host: &str, http_port: u16, socks_port: u16) -> String {
-    let no_proxy = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+    let no_proxy = LOCAL_BYPASS.join(",");
     format!(
         "export http_proxy=http://{host}:{http_port}\nexport https_proxy=http://{host}:{http_port}\nexport HTTP_PROXY=http://{host}:{http_port}\nexport HTTPS_PROXY=http://{host}:{http_port}\nexport all_proxy=socks5h://{host}:{socks_port}\nexport ALL_PROXY=socks5h://{host}:{socks_port}\nexport no_proxy={no_proxy}\nexport NO_PROXY={no_proxy}\n"
     )

@@ -41,17 +41,10 @@ impl Protocol {
     }
 }
 
-/// Whether an IKEv2 engine is available on this platform (native userspace engine
-/// on Android; strongSwan's `swanctl` on Linux).
+/// Whether an IKEv2 engine is available on this platform (native pure-Rust engine on Android,
+/// strongSwan with automatic pure-Rust `ikestack` fallback on Linux).
 pub fn ike_engine_available() -> bool {
-    #[cfg(target_os = "android")]
-    {
-        true
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        strongswan_installed()
-    }
+    true
 }
 
 /// Is strongSwan's `swanctl` installed? (`sbin` is often missing from a user's `PATH`.)
@@ -77,7 +70,7 @@ pub fn strongswan_installed() -> bool {
 }
 
 /// Exact packages to install, per distribution family (shown to the user).
-pub const INSTALL_HINT: &str = "Debian/Ubuntu: sudo apt install strongswan-swanctl charon-systemd libcharon-extauth-plugins libcharon-extra-plugins · Fedora: sudo dnf install strongswan · Arch: sudo pacman -S strongswan";
+pub const INSTALL_HINT: &str = "Debian/Ubuntu: sudo apt install strongswan-swanctl charon-systemd libcharon-extauth-plugins libcharon-extra-plugins libstrongswan-standard-plugins · Fedora: sudo dnf install strongswan · Arch: sudo pacman -S strongswan";
 
 /// What the session knows when it picks the protocol.
 #[derive(Debug, Clone, Copy)]
@@ -237,11 +230,8 @@ pub async fn probe_ike(ip: Ipv4Addr, wait: Duration) -> Option<u64> {
     let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
     let mut rnd = vec![0u8; 8 + 256 + 32];
     {
-        use std::io::Read;
-        std::fs::File::open("/dev/urandom")
-            .ok()?
-            .read_exact(&mut rnd)
-            .ok()?;
+        use ring::rand::{SecureRandom, SystemRandom};
+        SystemRandom::new().fill(&mut rnd).ok()?;
     }
     let (pkt, spi) = ike_sa_init_probe(&rnd);
     let mut natt_pkt = Vec::with_capacity(4 + pkt.len());
@@ -250,14 +240,16 @@ pub async fn probe_ike(ip: Ipv4Addr, wait: Duration) -> Option<u64> {
     let t0 = Instant::now();
     let mut buf = vec![0u8; 2048];
     let deadline = t0 + wait;
-    // Try UDP/500 first; on retry also probe UDP/4500 (carriers often block 500).
+    // Probe UDP/500 and UDP/4500 in parallel for faster Auto selection on networks blocking 500.
+    let _ = sock.send_to(&pkt, SocketAddr::from((ip, IKE_PORT))).await;
+    let _ = sock.send_to(&natt_pkt, SocketAddr::from((ip, 4500))).await;
     for step in 0..2 {
-        let _ = sock.send_to(&pkt, SocketAddr::from((ip, IKE_PORT))).await;
         if step > 0 {
+            let _ = sock.send_to(&pkt, SocketAddr::from((ip, IKE_PORT))).await;
             let _ = sock.send_to(&natt_pkt, SocketAddr::from((ip, 4500))).await;
         }
         let slice = if step == 0 {
-            wait / 3
+            wait / 2
         } else {
             deadline.saturating_duration_since(Instant::now())
         };

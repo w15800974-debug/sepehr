@@ -19,9 +19,12 @@ echo "::endgroup::"
 
 echo "::group::psiphon-tunnel-core"
 git clone --quiet --depth 50 --branch shirokhorshid https://github.com/CluvexStudio/psiphon-tunnel-core.git "$WORK/psiphon"
-git -C "$WORK/psiphon" checkout --quiet "$PSIPHON_COMMIT" 2>/dev/null || echo "pinned commit is gone, using the branch head"
+if ! git -C "$WORK/psiphon" checkout --quiet "$PSIPHON_COMMIT" 2>/dev/null; then
+  git -C "$WORK/psiphon" fetch --quiet --depth 1 origin "$PSIPHON_COMMIT" 2>/dev/null || true
+  git -C "$WORK/psiphon" checkout --quiet "$PSIPHON_COMMIT" 2>/dev/null || { echo "ERROR: pinned PSIPHON_COMMIT $PSIPHON_COMMIT not found" >&2; exit 1; }
+fi
 git -C "$WORK/psiphon" rev-parse HEAD > "$OUT/psiphon.commit"
-( cd "$WORK/psiphon" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFLAGS=-mod=vendor go build -trimpath -ldflags "-s -w" -o "$OUT/psiphon-tunnel-core" ./ConsoleClient )
+( cd "$WORK/psiphon" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFLAGS=-mod=vendor go build -trimpath -ldflags "-s -w -checklinkname=0" -o "$OUT/psiphon-tunnel-core" ./ConsoleClient )
 cp "$WORK/psiphon/LICENSE" "$OUT/psiphon.LICENSE" 2>/dev/null || true
 echo "::endgroup::"
 

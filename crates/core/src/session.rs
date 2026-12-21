@@ -49,7 +49,8 @@ use tokio::sync::{mpsc, watch};
 
 const TAG: &str = "session";
 const STAGE1_DEADLINE: Duration = Duration::from_secs(240);
-const PSIPHON_LOCAL_PORT: u16 = 18270;
+/// Ephemeral local port (`0` = OS-assigned free port; Psiphon prints `ListeningSocksProxyPort`).
+const PSIPHON_LOCAL_PORT: u16 = 0;
 const RACE_BASE_PORT: u16 = 18191;
 
 /// Live commands for a running session (GUI, tray, CLI, control socket).
@@ -85,6 +86,10 @@ pub struct Status {
     pub region_connected: String,
     pub tactic: String,
     pub stage1: bool,
+    /// Actual loopback SOCKS5 address of Aether (stage 1), e.g. `127.0.0.1:18191` after race;
+    /// empty when no Aether stage is running (v0.11.0).
+    #[serde(default)]
+    pub stage1_addr: String,
     pub stage2: bool,
     pub exit_ip: String,
     pub exit_country: String,
@@ -219,7 +224,14 @@ impl Session {
     /// Disconnect and wait until everything (routes, proxy, children) is cleaned up.
     pub async fn stop(self) {
         let _ = self.cancel.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(20), self.join).await;
+        let mut join = self.join;
+        if tokio::time::timeout(Duration::from_secs(20), &mut join)
+            .await
+            .is_err()
+        {
+            log::warn(TAG, "session task did not stop within 20s; aborting");
+            join.abort();
+        }
     }
 
     /// Wait for the session task to end (after `disconnect` from another place).
@@ -432,13 +444,19 @@ async fn run(
                 }
                 let msg = format!("{e:#}");
                 log::error(TAG, &msg);
-                publish(&tx, |s| {
-                    s.phase = Phase::Error;
-                    s.message = msg.clone();
-                });
                 if !settings.auto_reconnect {
+                    publish(&tx, |s| {
+                        s.phase = Phase::Error;
+                        s.message = msg.clone();
+                    });
                     return finish(nw, &tx).await;
                 }
+                // Stay in Reconnecting while auto-reconnect backoff runs so UI & Quick Settings
+                // Tile do not treat an actively retrying session as stopped.
+                publish(&tx, |s| {
+                    s.phase = Phase::Reconnecting;
+                    s.message = format!("{msg} (retrying in {backoff}s)");
+                });
                 tokio::select! {
                     _ = cancelled(&mut crx) => break,
                     _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
@@ -527,8 +545,15 @@ pub(crate) fn session_check_needs_switch(
 
 /// Is the active Windscribe account out of data or disabled while another saved account is usable?
 /// One API request; any failure answers `false` (never reconnect on a guess).
-async fn wsaccounts_need_switch(bridge_or_stage1: SocketAddr) -> bool {
-    let api = crate::windscribe::Api::for_bridge(false, Some(bridge_or_stage1));
+async fn wsaccounts_need_switch(api_proxy: Option<SocketAddr>, direct_only: bool) -> bool {
+    let api = if direct_only {
+        crate::windscribe::Api {
+            route: crate::windscribe::Route::Direct,
+            ..Default::default()
+        }
+    } else {
+        crate::windscribe::Api::for_bridge(false, api_proxy)
+    };
     let v = crate::wsaccounts::Vault::load();
     if v.accounts.len() < 2 {
         return false;
@@ -829,42 +854,49 @@ async fn hot_add_windscribe(
             wsmode::start_kernel(h, settings, &cfg, Some(&relay)).await
         };
         match started {
-            Ok(port) => match engine::connection_gate_direct(Duration::from_secs(20)).await {
-                Ok(info) => {
-                    let ws = WsLive {
-                        cfg: cfg.with_port(port),
-                        kernel: true,
-                        relay: Some(relay),
-                        user: None,
-                        port,
-                        location: cfg.host.clone(),
-                        ike: false,
-                        notice: None,
-                    };
-                    settings.mode = Mode::AetherWindscribe;
-                    publish_ws(tx, Some(&ws));
-                    publish(tx, |s| {
-                        s.mode = Mode::AetherWindscribe;
-                        s.exit_ip = info.ip.clone();
-                        s.exit_country = info.loc.clone();
-                        s.colo = info.colo.clone();
-                    });
-                    live.ws = Some(ws);
-                    log::info(
-                        TAG,
-                        "hot-switch: Windscribe (Kernel WireGuard) added, Aether untouched",
-                    );
-                    return Ok(());
+            Ok((port, (local_dns_stop, local_dns_stats))) => {
+                match engine::connection_gate_direct(Duration::from_secs(20)).await {
+                    Ok(info) => {
+                        let ws = WsLive {
+                            cfg: cfg.with_port(port),
+                            kernel: true,
+                            relay: Some(relay),
+                            user: None,
+                            port,
+                            location: cfg.host.clone(),
+                            ike: false,
+                            notice: None,
+                            local_dns_stop,
+                            local_dns_stats,
+                        };
+                        settings.mode = Mode::AetherWindscribe;
+                        publish_ws(tx, Some(&ws));
+                        publish(tx, |s| {
+                            s.mode = Mode::AetherWindscribe;
+                            s.exit_ip = info.ip.clone();
+                            s.exit_country = info.loc.clone();
+                            s.colo = info.colo.clone();
+                        });
+                        live.ws = Some(ws);
+                        log::info(
+                            TAG,
+                            "hot-switch: Windscribe (Kernel WireGuard) added, Aether untouched",
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        if let Some(tx) = local_dns_stop {
+                            let _ = tx.send(true);
+                        }
+                        relay.stop();
+                        let restored = restore_hev_tun(live).await;
+                        return Err(SwitchFail {
+                            err: anyhow!("Windscribe did not pass the connection gate: {e:#}"),
+                            restart: restored.is_err(),
+                        });
+                    }
                 }
-                Err(e) => {
-                    relay.stop();
-                    let restored = restore_hev_tun(live).await;
-                    return Err(SwitchFail {
-                        err: anyhow!("Windscribe did not pass the connection gate: {e:#}"),
-                        restart: restored.is_err(),
-                    });
-                }
-            },
+            }
             Err(e) => {
                 relay.stop();
                 let restored = restore_hev_tun(live).await;
@@ -1013,6 +1045,10 @@ async fn hot_add_windscribe(
         location: cfg.host.clone(),
         ike: false,
         notice: fallback_notice.clone(),
+        #[cfg(target_os = "linux")]
+        local_dns_stop: None,
+        #[cfg(target_os = "linux")]
+        local_dns_stats: None,
     };
     settings.mode = Mode::AetherWindscribe;
     publish_ws(tx, Some(&ws));
@@ -1209,8 +1245,14 @@ async fn monitor(
             }
             ev = nev.recv() => {
                 match ev {
-                    Some(netwatch::Event::NetworkChanged) => return Exit::Reconnect("network changed".into()),
-                    Some(netwatch::Event::Resumed) => return Exit::Reconnect("woke from sleep".into()),
+                    Some(netwatch::Event::NetworkChanged) => {
+                        crate::windscribe::reset_reachability_cache();
+                        return Exit::Reconnect("network changed".into());
+                    }
+                    Some(netwatch::Event::Resumed) => {
+                        crate::windscribe::reset_reachability_cache();
+                        return Exit::Reconnect("woke from sleep".into());
+                    }
                     None => {}
                 }
             }
@@ -1262,11 +1304,16 @@ async fn monitor(
                     }
                 }
                 // several accounts: when the active one runs out of data, reconnect on the next one
-                let ws_proxy = live.bridges.first().map(|b| b.addr).unwrap_or(live.stage1);
+                let ws_api_proxy = live
+                    .engine
+                    .as_ref()
+                    .map(|_| live.stage1)
+                    .or_else(|| live.bridges.first().map(|b| b.addr));
+                let ws_direct_only = kernel && live.engine.is_none();
                 if live.ws.is_some()
                     && settings.windscribe_auto_switch
                     && n % 300 == 150
-                    && wsaccounts_need_switch(ws_proxy).await
+                    && wsaccounts_need_switch(ws_api_proxy, ws_direct_only).await
                 {
                     return Exit::Reconnect(
                         "the Windscribe account is out of data or disabled: switching account"
@@ -1338,10 +1385,22 @@ async fn monitor(
                         s.quic_rejected = sh.stats.quic_rejected.load(Ordering::Relaxed);
                         s.udp_dropped = sh.stats.udp_dropped.load(Ordering::Relaxed);
                     }
+                    #[cfg(target_os = "linux")]
+                    if live.shim.is_none() {
+                        if let Some(ls) = live.ws.as_ref().and_then(|w| w.local_dns_stats.as_ref()) {
+                            s.dns_answered = ls.dns_answered.load(Ordering::Relaxed);
+                            s.ads_blocked = ls.ads_blocked.load(Ordering::Relaxed);
+                        }
+                    }
                     s.lane_direct = live.stats.direct.load(Ordering::Relaxed);
                     s.lane_aether = live.stats.via_aether.load(Ordering::Relaxed);
                     s.lane_clean = live.stats.via_clean.load(Ordering::Relaxed);
-                    s.stage1 = true;
+                    s.stage1 = live.engine.is_some();
+                    s.stage1_addr = if live.engine.is_some() {
+                        live.stage1.to_string()
+                    } else {
+                        String::new()
+                    };
                 });
             }
         }
@@ -1419,14 +1478,17 @@ async fn establish(
     // the address of Aether's SOCKS5: 1819, or (v0.5.4) the race port of the winning instance
     let mut stage1: SocketAddr = ([127, 0, 0, 1], STAGE1_PORT).into();
     let mut engine: Option<Engine> = None;
+    let mut stage1_gate: Option<engine::GateInfo> = None;
     if let Some(bin) = aether_bin.as_ref() {
         say(tx, Phase::Connecting, "stage 1: Aether (anti-DPI)…");
-        let (e, tactic) = bring_up_stage1(settings, bin, tun, tx).await?;
+        let (e, tactic, gate_info) = bring_up_stage1(settings, bin, tun, tx).await?;
+        stage1 = e.addr();
+        stage1_gate = Some(gate_info);
         publish(tx, |s| {
             s.tactic = tactic.id.to_string();
             s.stage1 = true;
+            s.stage1_addr = stage1.to_string();
         });
-        stage1 = e.addr();
         engine = Some(e);
     }
     // on any later failure: tear down what exists
@@ -1499,6 +1561,7 @@ async fn establish(
         psi = Some(p);
     }
     let mut ws_via_aether = wsmode::windscribe_via_aether(settings, mode);
+    let ws_api_aether = engine.is_some().then_some(stage1);
     if use_ws {
         let proto_label = if mode == Mode::AetherWindscribe {
             "wireguard"
@@ -1514,9 +1577,10 @@ async fn establish(
         let mut helper_arg = helper.as_mut();
         #[cfg(not(target_os = "linux"))]
         let mut helper_arg: Option<&mut ()> = None;
-        let res = match wsmode::connect(
+        let res = match wsmode::connect_with_api_aether(
             settings,
             ws_via_aether.then_some(stage1),
+            ws_api_aether,
             helper_arg.as_deref_mut(),
             tun,
         )
@@ -1536,18 +1600,23 @@ async fn establish(
                     Phase::Connecting,
                     &windscribe_stage_text(mode, proto_label, true),
                 );
-                wsmode::connect(settings, Some(stage1), helper_arg, tun)
-                    .await
-                    .map(|mut w| {
-                        let msg =
-                            "Direct Windscribe was unreachable; connected through Aether instead"
-                                .to_string();
-                        w.notice = Some(match w.notice.take() {
-                            Some(prev) => format!("{prev}; {msg}"),
-                            None => msg,
-                        });
-                        w
-                    })
+                wsmode::connect_with_api_aether(
+                    settings,
+                    Some(stage1),
+                    ws_api_aether,
+                    helper_arg,
+                    tun,
+                )
+                .await
+                .map(|mut w| {
+                    let msg = "Direct Windscribe was unreachable; connected through Aether instead"
+                        .to_string();
+                    w.notice = Some(match w.notice.take() {
+                        Some(prev) => format!("{prev}; {msg}"),
+                        None => msg,
+                    });
+                    w
+                })
             }
             Err(e) => Err(e),
         };
@@ -1577,15 +1646,27 @@ async fn establish(
     // build the rest; on any failure tear down what exists
     let kernel = ws.as_ref().map(|w| w.kernel).unwrap_or(false);
     let ws_userspace = use_ws && !kernel;
+    // On Linux, `wsmode::start_kernel`/`start_ike` already started `localdns` before `Request::Up`.
+    #[cfg(target_os = "linux")]
+    let local_dns_already_up = ws.as_ref().is_some_and(|w| w.local_dns_stop.is_some());
+    #[cfg(not(target_os = "linux"))]
+    let local_dns_already_up = false;
+    let ws_tunnel_dns: Option<Ipv4Addr> = ws
+        .as_ref()
+        .and_then(|w| wsmode::dns_for(settings, &w.cfg.dns).parse().ok());
     // the helper redirects the virtual resolver to our DNS-only resolver exactly when
     // `wsmode::local_dns_port` says so (the same call builds its parameters)
     #[cfg(target_os = "linux")]
-    let local_dns = match &ws {
-        Some(w) if w.kernel => {
-            let dns = wsmode::dns_for(settings, &w.cfg.dns);
-            wsmode::local_dns_port(settings, &dns, ws_via_aether).and_then(|_| dns.parse().ok())
+    let local_dns = if local_dns_already_up {
+        None
+    } else {
+        match &ws {
+            Some(w) if w.kernel => {
+                let dns = wsmode::dns_for(settings, &w.cfg.dns);
+                wsmode::local_dns_port(settings, &dns, ws_via_aether).and_then(|_| dns.parse().ok())
+            }
+            _ => None,
         }
-        _ => None,
     };
     #[cfg(not(target_os = "linux"))]
     let local_dns: Option<Ipv4Addr> = None;
@@ -1605,6 +1686,9 @@ async fn establish(
             .as_ref()
             .map(|w| keep_direct_for_ws(w.cfg.endpoint_ip, ws_userspace, ws_via_aether))
             .unwrap_or_default(),
+        // Skip duplicate connection gate when stage 1 Aether already passed it and is final egress.
+        stage1_gate: if !chain && !use_ws { stage1_gate } else { None },
+        ws_tunnel_dns,
     };
     let no_udp = shim_no_udp(chain, ws_userspace);
     let res = finish_establish(
@@ -1623,6 +1707,16 @@ async fn establish(
     .await;
     match res {
         Ok((bridges, egress, stats, uplink_h, shim, system_proxy, stop_uplink, _tun_params)) => {
+            // Quietly cache ServerCredentials & Inventory once any tunnel is up so future
+            // standalone IKEv2 connects work even when `api.windscribe.com` is filtered.
+            if crate::windscribe::Stored::load().is_some() {
+                let bg_settings = settings.clone();
+                let bg_aether = engine.is_some().then_some(stage1);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    wsmode::refresh_cache_bg(bg_settings, bg_aether).await;
+                });
+            }
             Ok(Live {
                 engine,
                 psiphon: psi,
@@ -1671,6 +1765,11 @@ struct Plan {
     local_dns: Option<Ipv4Addr>,
     /// v0.6.0: shared Aether lane of every bridge (see [`sync_aether_lane`]).
     aether_lane: Arc<RwLock<Option<SocketAddr>>>,
+    /// Pre-verified gate result when stage 1 Aether is the final egress (avoids duplicate gate).
+    stage1_gate: Option<engine::GateInfo>,
+    /// Preferred tunnel DNS for userspace Windscribe when `settings.dns_servers` is empty.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    ws_tunnel_dns: Option<Ipv4Addr>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1769,12 +1868,19 @@ async fn finish_establish(
         let bypass_tx = make_bypass_tx(settings);
         #[cfg(not(target_os = "linux"))]
         let bypass_tx = None;
-        let resolvers: Vec<SocketAddr> = settings
+        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+        let mut resolvers: Vec<SocketAddr> = settings
             .dns_servers
             .iter()
             .filter_map(|d| d.parse::<Ipv4Addr>().ok())
             .map(|ip| SocketAddr::from((ip, 53)))
             .collect();
+        #[cfg(target_os = "android")]
+        if resolvers.is_empty() {
+            if let Some(ws_dns) = plan.ws_tunnel_dns {
+                resolvers.push(SocketAddr::from((ws_dns, 53)));
+            }
+        }
         let s = Shim::build_with_resolvers(
             egress.clone(),
             routes.clone(),
@@ -1842,42 +1948,49 @@ async fn finish_establish(
     }
 
     // ---- Smart Connection Gate ---------------------------------------------
-    say(
-        tx,
-        Phase::Connecting,
-        "checking the connection with a real request…",
-    );
     let bridge_addr: SocketAddr = bridges
         .first()
         .map(|b| b.addr)
         .unwrap_or_else(|| ([127, 0, 0, 1], 0).into());
-    let mut info = None;
-    let mut last_err = String::new();
-    for attempt in 0..3 {
-        let gate = if kernel {
-            // Kernel WireGuard is already the system route: no proxy in between
-            engine::connection_gate_direct(Duration::from_secs(20)).await
-        } else {
-            engine::connection_gate(bridge_addr, Duration::from_secs(20)).await
-        };
-        match gate {
-            Ok(i) => {
-                info = Some(i);
-                break;
-            }
-            Err(e) => {
-                last_err = format!("{e:#}");
-                log::warn(
-                    TAG,
-                    &format!("gate attempt {} failed: {last_err}", attempt + 1),
-                );
-                tokio::time::sleep(Duration::from_secs(2)).await;
+    let info = if let Some(i) = plan.stage1_gate.clone() {
+        log::info(TAG, "reusing verified stage-1 connection gate");
+        i
+    } else {
+        say(
+            tx,
+            Phase::Connecting,
+            "checking the connection with a real request…",
+        );
+        let mut info = None;
+        let mut last_err = String::new();
+        for attempt in 0..3 {
+            let gate = if kernel {
+                // Kernel WireGuard is already the system route: no proxy in between
+                engine::connection_gate_direct(Duration::from_secs(20)).await
+            } else {
+                engine::connection_gate(bridge_addr, Duration::from_secs(20)).await
+            };
+            match gate {
+                Ok(i) => {
+                    info = Some(i);
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("{e:#}");
+                    log::warn(
+                        TAG,
+                        &format!("gate attempt {} failed: {last_err}", attempt + 1),
+                    );
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
             }
         }
-    }
-    let info = info.ok_or_else(|| {
-        anyhow!("the tunnel is up but no real HTTP(S) response came back through it: {last_err}")
-    })?;
+        info.ok_or_else(|| {
+            anyhow!(
+                "the tunnel is up but no real HTTP(S) response came back through it: {last_err}"
+            )
+        })?
+    };
 
     // ---- routing ------------------------------------------------------------
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
@@ -2108,13 +2221,46 @@ fn udp_probe() -> bool {
     let Ok(s) = UdpSocket::bind("0.0.0.0:0") else {
         return true;
     };
-    let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
+    let _ = s.set_read_timeout(Some(Duration::from_millis(1200)));
     let q = crate::dns::build_query(0x5E0A, "cloudflare.com", crate::dns::TYPE_A);
     if s.send_to(&q, "1.1.1.1:53").is_err() {
         return false;
     }
     let mut b = [0u8; 512];
     s.recv_from(&mut b).is_ok()
+}
+
+/// Probes whether UDP/443 (QUIC) receives any response (RFC 9000 Version Negotiation
+/// from Cloudflare edge when an unsupported version `0x0a0a0a0a` is sent).
+fn quic_probe() -> Option<bool> {
+    use std::net::UdpSocket;
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_millis(1200)));
+    // Minimal 1200-byte QUIC Initial long header with reserved version (triggers Version Negotiation).
+    let mut pkt = vec![0u8; 1200];
+    pkt[0] = 0xc0; // Long header, fixed bit set
+    pkt[1..5].copy_from_slice(&[0x0a, 0x0a, 0x0a, 0x0a]);
+    pkt[5] = 8; // DCID len
+    pkt[6..14].copy_from_slice(&[0x5e, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]);
+    pkt[14] = 0; // SCID len
+    if s.send_to(&pkt, "162.159.192.1:443").is_err() {
+        return Some(false);
+    }
+    let mut b = [0u8; 256];
+    match s.recv_from(&mut b) {
+        Ok((n, _)) if n >= 7 && (b[0] & 0x80) != 0 => Some(true),
+        _ => Some(false),
+    }
+}
+
+fn free_loopback_port(preferred: u16) -> u16 {
+    if std::net::TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
+        return preferred;
+    }
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .unwrap_or(preferred)
 }
 
 /// Mode-aware connect line for the Windscribe stage: distinguishes Stage 2 direct
@@ -2234,7 +2380,7 @@ async fn try_engine(
                 ),
             );
             *knowledge = knowledge.learn(verdict);
-            mem.record_failure(net, t.id);
+            mem.record_failure(net, &plan::memory_key(&t));
             e.stop().await;
             Err(f)
         }
@@ -2246,27 +2392,51 @@ async fn bring_up_stage1(
     bin: &std::path::Path,
     tun: bool,
     tx: &watch::Sender<Status>,
-) -> Result<(Engine, Tactic)> {
+) -> Result<(Engine, Tactic, engine::GateInfo)> {
     let deadline = Instant::now() + STAGE1_DEADLINE;
+    let quarantined = engine::quarantine_damaged_identities(&paths::aether_dir());
+    if !quarantined.is_empty() {
+        log::warn(
+            TAG,
+            &format!(
+                "quarantined {} damaged Aether identity file(s)",
+                quarantined.len()
+            ),
+        );
+    }
     let mut mem = Memory::load();
     let net = memory::network_key();
-    let udp_ok = tokio::task::spawn_blocking(udp_probe).await.unwrap_or(true);
-    let mut knowledge = Knowledge::initial(udp_ok, None);
+    let (udp_res, quic_res) = tokio::join!(
+        tokio::task::spawn_blocking(udp_probe),
+        tokio::task::spawn_blocking(quic_probe)
+    );
+    let udp_ok = udp_res.unwrap_or(true);
+    let quic_ok = quic_res.ok().flatten();
+    let mut knowledge = Knowledge::initial(udp_ok, quic_ok);
     if settings.fragment {
         knowledge.tls_strikes = 1;
     }
-    let dpi = if udp_ok { Dpi::Open } else { Dpi::UdpThrottled };
+    let dpi = if udp_ok && quic_ok != Some(false) {
+        Dpi::Open
+    } else {
+        Dpi::UdpThrottled
+    };
     let ctx = Context {
         dpi,
-        quic: None,
-        prefer_tcp: !udp_ok,
+        quic: quic_ok,
+        prefer_tcp: !udp_ok || quic_ok == Some(false),
     };
     let lanes = plan::plan(ctx, mem.entry(&net), memory::now_secs());
     log::info(
         TAG,
         &format!(
-            "network {net}: udp {} — {}",
+            "network {net}: udp {} quic {} — {}",
             if udp_ok { "ok" } else { "silent" },
+            match quic_ok {
+                Some(true) => "ok",
+                Some(false) => "silent",
+                None => "unknown",
+            },
             knowledge.describe()
         ),
     );
@@ -2281,7 +2451,8 @@ async fn bring_up_stage1(
     let mut last_err = String::from("no tactic worked");
 
     loop {
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             break;
         }
         for q in queues.iter_mut() {
@@ -2306,8 +2477,8 @@ async fn bring_up_stage1(
         }
 
         let raced = cands.len() > 1;
-        let picked = if raced {
-            race(
+        let candidates: Vec<(Tactic, Option<Engine>)> = if raced {
+            let winners = race(
                 &cands,
                 bin,
                 mark,
@@ -2316,50 +2487,68 @@ async fn bring_up_stage1(
                 &mut mem,
                 &net,
                 tx,
+                remaining,
             )
-            .await
-            .map(|(t, e)| (t, Some(e)))
-        } else {
-            Some((cands[0].clone(), None))
-        };
-        let Some((winner, kept)) = picked else {
-            last_err = "every raced lane failed".into();
-            mem.save();
-            continue;
-        };
-        if raced {
-            engine::adopt_race_gateways(&paths::aether_dir());
-        }
-        // a raced winner is used as it is; a single candidate runs on the main identity and port
-        let ready = match kept {
-            Some(e) => Ok(e),
-            None => {
-                let spec = spec_for(&winner, bin, STAGE1_PORT, false, mark, settings);
-                try_engine(spec, &mut knowledge, &mut mem, &net, tx)
-                    .await
-                    .map_err(|f| f.reason)
+            .await;
+            if winners.is_empty() {
+                last_err = "every raced lane failed".into();
+                mem.save();
+                continue;
             }
+            winners.into_iter().map(|(t, e)| (t, Some(e))).collect()
+        } else {
+            vec![(cands[0].clone(), None)]
         };
-        match ready {
-            Ok(mut e) => match engine::connection_gate(e.addr(), Duration::from_secs(20)).await {
-                Ok(info) => {
-                    log::info(
-                        TAG,
-                        &format!("stage 1 up via {} (exit {})", winner.id, info.loc),
-                    );
-                    mem.record_success(&net, winner.id);
-                    mem.save();
-                    publish(tx, |s| s.knowledge = knowledge.describe());
-                    return Ok((e, winner));
+
+        // Try ranked candidates in order, keeping runner-ups alive until one passes `connection_gate()`.
+        let mut chosen: Option<(Engine, Tactic, engine::GateInfo)> = None;
+        let mut iter = candidates.into_iter();
+        for (cand, kept) in iter.by_ref() {
+            let ready = match kept {
+                Some(e) => Ok(e),
+                None => {
+                    let port = free_loopback_port(STAGE1_PORT);
+                    let spec = spec_for(&cand, bin, port, false, mark, settings);
+                    try_engine(spec, &mut knowledge, &mut mem, &net, tx)
+                        .await
+                        .map_err(|f| f.reason)
                 }
-                Err(er) => {
-                    last_err = format!("{} served but carried no traffic: {er:#}", winner.id);
-                    log::warn(TAG, &last_err);
-                    mem.record_failure(&net, winner.id);
-                    e.stop().await;
-                }
-            },
-            Err(reason) => last_err = reason,
+            };
+            match ready {
+                Ok(mut e) => match engine::connection_gate(e.addr(), Duration::from_secs(20)).await
+                {
+                    Ok(info) => {
+                        log::info(
+                            TAG,
+                            &format!("stage 1 up via {} (exit {})", cand.id, info.loc),
+                        );
+                        mem.record_success(&net, &plan::memory_key(&cand));
+                        mem.save();
+                        publish(tx, |s| s.knowledge = knowledge.describe());
+                        chosen = Some((e, cand, info));
+                        break;
+                    }
+                    Err(er) => {
+                        last_err = format!("{} served but carried no traffic: {er:#}", cand.id);
+                        log::warn(TAG, &last_err);
+                        mem.record_failure(&net, &plan::memory_key(&cand));
+                        e.stop().await;
+                    }
+                },
+                Err(reason) => last_err = reason,
+            }
+        }
+        // Stop any remaining runner-up engines now that a winner passed (or all failed).
+        for (_, kept) in iter {
+            if let Some(mut e) = kept {
+                e.stop().await;
+            }
+        }
+        if let Some(hit) = chosen {
+            if raced {
+                engine::adopt_race_gateways(&paths::aether_dir());
+            }
+            return Ok(hit);
         }
         mem.save();
     }
@@ -2368,8 +2557,9 @@ async fn bring_up_stage1(
 }
 
 /// Fair parallel race: all candidates start together on identities of their
-/// own; after the first is ready the others get a 2.5–3.5 s window; the best
-/// by latency and speed wins.
+/// own; after the first is ready the others get a 2.5–3.5 s window; returns
+/// all working lanes ranked best-first so the caller can keep runner-ups alive
+/// until one passes `connection_gate()`.
 async fn race(
     cands: &[Tactic],
     bin: &std::path::Path,
@@ -2379,7 +2569,8 @@ async fn race(
     mem: &mut Memory,
     net: &str,
     tx: &watch::Sender<Status>,
-) -> Option<(Tactic, Engine)> {
+    max_wait: Duration,
+) -> Vec<(Tactic, Engine)> {
     say(
         tx,
         Phase::Connecting,
@@ -2398,7 +2589,8 @@ async fn race(
     let mut lanes: Vec<Lane> = vec![];
     for (i, t) in cands.iter().enumerate() {
         procguard::reclaim_port(race_ports(i), &[engine::EXE_NAME]);
-        let spec = spec_for(t, bin, race_ports(i), true, mark, settings);
+        let port = free_loopback_port(race_ports(i));
+        let spec = spec_for(t, bin, port, true, mark, settings);
         match Engine::spawn(spec).await {
             Ok(e) => lanes.push(Lane {
                 t: t.clone(),
@@ -2421,17 +2613,26 @@ async fn race(
             }),
         }
     }
-    let budget = cands.iter().map(|c| c.budget_ms).max().unwrap_or(20_000);
+    let raw_budget = cands.iter().map(|c| c.budget_ms).max().unwrap_or(20_000);
+    let budget = Duration::from_millis(raw_budget + 2_000).min(max_wait);
     let mut window_end: Option<Instant> = None;
     loop {
         let mut pending = false;
-        for l in lanes.iter_mut() {
+        let mut probe_set = tokio::task::JoinSet::new();
+        for (i, l) in lanes.iter_mut().enumerate() {
             if l.ready_at.is_some() || l.failed.is_some() {
                 continue;
             }
             let Some(e) = l.e.as_mut() else { continue };
             let elapsed = e.alive_ms();
             if !e.is_alive() {
+                // Brief wait for stderr drain thread to deliver fatal line & signals.
+                for _ in 0..4 {
+                    if e.ready.fatal_line().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
                 let fatal = e.ready.fatal_line();
                 l.failed = Some(Failure {
                     reason: fatal.clone().unwrap_or_else(|| "exited".into()),
@@ -2443,16 +2644,16 @@ async fn race(
                 });
                 continue;
             }
-            if e.ready.is_serving()
-                && crate::socks::greeting_ok(e.addr(), Duration::from_millis(800)).await
-            {
-                l.ready_at = Some(Instant::now());
-                if window_end.is_none() {
-                    // window scales with how long the first lane needed, clamped to 2.5–3.5 s
-                    let w = (elapsed / 4)
-                        .clamp(plan::QUALITY_WINDOW_MIN_MS, plan::QUALITY_WINDOW_MAX_MS);
-                    window_end = Some(Instant::now() + Duration::from_millis(w));
-                }
+            if e.ready.is_serving() {
+                let addr = e.addr();
+                probe_set.spawn(async move {
+                    (
+                        i,
+                        elapsed,
+                        crate::socks::greeting_ok(addr, Duration::from_millis(800)).await,
+                    )
+                });
+                pending = true;
                 continue;
             }
             if plan::should_abandon(&l.t, knowledge, elapsed, e.ready.is_serving())
@@ -2470,9 +2671,22 @@ async fn race(
             }
             pending = true;
         }
-        let all_done = !pending;
+        while let Some(res) = probe_set.join_next().await {
+            if let Ok((i, elapsed, true)) = res {
+                lanes[i].ready_at = Some(Instant::now());
+                if window_end.is_none() {
+                    let w = (elapsed / 4)
+                        .clamp(plan::QUALITY_WINDOW_MIN_MS, plan::QUALITY_WINDOW_MAX_MS);
+                    window_end = Some(Instant::now() + Duration::from_millis(w));
+                }
+            }
+        }
+        let still_pending = lanes
+            .iter()
+            .any(|l| l.ready_at.is_none() && l.failed.is_none() && l.e.is_some());
+        let all_done = !pending || !still_pending;
         let window_over = window_end.map(|w| Instant::now() >= w).unwrap_or(false);
-        if all_done || window_over || start.elapsed() > Duration::from_millis(budget + 2_000) {
+        if all_done || window_over || start.elapsed() > budget {
             break;
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -2480,8 +2694,6 @@ async fn race(
 
     // learn from the losers/failures
     for l in lanes.iter_mut() {
-        // a lane that is merely slower than the winner is not a failure: only
-        // lanes that died, timed out or were abandoned teach the brain anything
         if l.ready_at.is_none() && l.failed.is_none() {
             log::info(
                 TAG,
@@ -2497,7 +2709,7 @@ async fn race(
             };
             let v = plan::diagnose(sig, died, alive, plan::rides_udp(&l.t), fatal);
             *knowledge = knowledge.learn(v);
-            mem.record_failure(net, l.t.id);
+            mem.record_failure(net, &plan::memory_key(&l.t));
             log::info(TAG, &format!("race: {} did not make it ({:?})", l.t.id, v));
         }
     }
@@ -2532,26 +2744,29 @@ async fn race(
         log::info(TAG, &format!("race: {} → {:?}", lanes[i].t.id, q));
         measured.push((lanes[i].t.clone(), q));
     }
-    // a lane that served but could not carry a request is not a winner
     let ranked = plan::rank(measured.into_iter().filter(|(_, q)| q.is_some()).collect());
-    // v0.5.4: the winner's engine is not killed and re-spawned on 1819: it is handed to the session
-    // as it is (already connected, on its own race port and identity); only the losers are stopped.
-    let winner = ranked.into_iter().next();
-    let mut kept: Option<Engine> = None;
-    for l in lanes.iter_mut() {
-        if let Some(mut e) = l.e.take() {
-            let is_winner = kept.is_none() && winner.as_ref().is_some_and(|w| w.id == l.t.id);
-            if is_winner {
-                kept = Some(e);
-            } else {
-                e.stop().await;
+    // Stop lanes that didn't rank; return all ranked engines in priority order.
+    let mut out: Vec<(Tactic, Engine)> = Vec::new();
+    let mut slots: Vec<Option<(Tactic, Engine)>> = lanes
+        .into_iter()
+        .filter_map(|l| l.e.map(|e| (l.t, e)))
+        .map(Some)
+        .collect();
+    for w in ranked {
+        if let Some(slot) = slots
+            .iter_mut()
+            .find(|s| s.as_ref().is_some_and(|(t, _)| t.id == w.id))
+        {
+            if let Some(pair) = slot.take() {
+                out.push(pair);
             }
         }
     }
-    match (winner, kept) {
-        (Some(t), Some(e)) => Some((t, e)),
-        _ => None,
+    for leftover in slots.into_iter().flatten() {
+        let mut e = leftover.1;
+        e.stop().await;
     }
+    out
 }
 
 #[cfg(test)]

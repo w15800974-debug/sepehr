@@ -56,6 +56,7 @@ pub const WG_PORTS: [u16; 6] = [443, 80, 53, 123, 1194, 65142];
 pub const WG_DNS: &str = "10.255.255.1";
 pub const FREE_QUOTA_BYTES: i64 = 10 * 1024 * 1024 * 1024;
 /// Platform name of the official Linux client (`Desktop-App` `LinuxUtils`, DEB default).
+/// Intentionally shared on Android too so `(platform, app_version)` always matches `APP_VERSIONS`.
 #[cfg(target_arch = "aarch64")]
 const PLATFORM: &str = "linux_deb_arm64";
 #[cfg(not(target_arch = "aarch64"))]
@@ -361,6 +362,18 @@ pub struct Stored {
     pub preshared: String,
     pub allowed_ips: String,
     pub hashed_cidr: String,
+    /// Cached IKEv2 credentials (`ServerCredentials?type=ikev2`) so IKEv2 works
+    /// even when `api.windscribe.com` is filtered directly (v0.11.0).
+    pub ike_user: String,
+    pub ike_pass: String,
+    /// Unix timestamp when `ike_user`/`ike_pass` were last fetched (0 = never).
+    pub ike_fetched_at: u64,
+}
+
+impl Stored {
+    pub fn has_ike_creds(&self) -> bool {
+        !self.ike_user.is_empty() && !self.ike_pass.is_empty()
+    }
 }
 
 impl std::fmt::Debug for Stored {
@@ -369,6 +382,8 @@ impl std::fmt::Debug for Stored {
             .field("username", &self.username)
             .field("auth_hash", &"<redacted>")
             .field("wg_private", &"<redacted>")
+            .field("ike_user", &"<redacted>")
+            .field("ike_pass", &"<redacted>")
             .finish()
     }
 }
@@ -901,9 +916,11 @@ pub fn valid_key(k: &str) -> bool {
 
 /// New clamped X25519 key pair `(private, public)` as base64.
 pub fn generate_keypair() -> Result<(String, String)> {
-    use std::io::Read;
+    use ring::rand::{SecureRandom, SystemRandom};
     let mut k = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut k)?;
+    SystemRandom::new()
+        .fill(&mut k)
+        .map_err(|_| anyhow!("OS CSPRNG unavailable"))?;
     k[0] &= 248;
     k[31] &= 127;
     k[31] |= 64;
@@ -966,6 +983,85 @@ impl Api {
             ..Default::default()
         }
     }
+
+    /// Attach user-configured extra API domains from settings.
+    pub fn with_extra_domains(mut self, domains: &[String]) -> Self {
+        self.extra_domains = domains
+            .iter()
+            .filter(|d| !d.eq_ignore_ascii_case(PRIMARY_DOMAIN))
+            .cloned()
+            .collect();
+        self
+    }
+}
+
+/// Walk the full `std::error::Error::source()` chain so logs reveal DNS/TLS/RST causes
+/// instead of reqwest's opaque `"error sending request"`.
+pub fn format_reqwest_error(e: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut parts = vec![log::redact(&e.to_string())];
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = e.source();
+    let mut depth = 0;
+    while let Some(src) = cur {
+        if depth >= 4 {
+            break;
+        }
+        let s = log::redact(&src.to_string());
+        if !s.is_empty() && parts.last().map(|p| p != &s).unwrap_or(true) {
+            parts.push(s);
+        }
+        cur = src.source();
+        depth += 1;
+    }
+    // Strip any URL query/host leakage via log::redact and remove reqwest URL suffix if present.
+    let joined = parts.join(": ");
+    if let Some(pos) = joined.find(" for url (") {
+        let end = joined[pos..]
+            .find(')')
+            .map(|i| pos + i + 1)
+            .unwrap_or(joined.len());
+        format!("{}{}", &joined[..pos], &joined[end..])
+    } else {
+        joined
+    }
+}
+
+type ClientKey = (Option<SocketAddr>, String, u64);
+
+fn client_pool() -> &'static std::sync::Mutex<std::collections::HashMap<ClientKey, reqwest::Client>>
+{
+    static POOL: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<ClientKey, reqwest::Client>>,
+    > = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+static DIRECT_DOWN_UNTIL: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+    std::sync::OnceLock::new();
+
+fn direct_down_slot() -> &'static std::sync::Mutex<Option<std::time::Instant>> {
+    DIRECT_DOWN_UNTIL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Reset the negative reachability cache (called on network change / reconnect).
+pub fn reset_reachability_cache() {
+    if let Ok(mut g) = direct_down_slot().lock() {
+        *g = None;
+    }
+}
+
+fn note_direct_down(for_secs: u64) {
+    if let Ok(mut g) = direct_down_slot().lock() {
+        *g = Some(std::time::Instant::now() + Duration::from_secs(for_secs));
+    }
+}
+
+fn direct_recently_failed() -> bool {
+    direct_down_slot()
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|until| std::time::Instant::now() < until)
 }
 
 pub fn api_host(domain: &str) -> String {
@@ -1085,15 +1181,29 @@ struct Req<'a> {
 
 impl Api {
     fn client(&self, via: Option<SocketAddr>, version: &str) -> Result<reqwest::Client> {
+        let key: ClientKey = (via, version.to_string(), self.timeout.as_secs());
+        if let Ok(g) = client_pool().lock() {
+            if let Some(c) = g.get(&key) {
+                return Ok(c.clone());
+            }
+        }
         let mut b = reqwest::Client::builder()
             .timeout(self.timeout)
-            .connect_timeout(self.timeout)
+            .connect_timeout(self.timeout.min(Duration::from_secs(8)))
+            .pool_idle_timeout(Duration::from_secs(60))
             .user_agent(format!("Windscribe/{version} ({PLATFORM})"))
             .no_proxy();
         if let Some(a) = via {
             b = b.proxy(reqwest::Proxy::all(format!("socks5h://{a}"))?);
         }
-        Ok(b.build()?)
+        let built = b.build()?;
+        if let Ok(mut g) = client_pool().lock() {
+            if g.len() > 16 {
+                g.clear();
+            }
+            g.insert(key, built.clone());
+        }
+        Ok(built)
     }
 
     /// One HTTP exchange in the given auth mode.
@@ -1120,12 +1230,12 @@ impl Api {
         let resp = rb
             .send()
             .await
-            .map_err(|e| WsError::Network(log::redact(&e.without_url().to_string())))?;
+            .map_err(|e| WsError::Network(format_reqwest_error(&e)))?;
         let status = resp.status();
         let body = resp
             .bytes()
             .await
-            .map_err(|e| WsError::Network(e.without_url().to_string()))?;
+            .map_err(|e| WsError::Network(format_reqwest_error(&e)))?;
         match parse_body(&body) {
             // a Cloudflare / CAPTCHA wall in front of the endpoint
             Err(WsError::Network(_)) if status.as_u16() == 403 => Err(WsError::Captcha),
@@ -1182,24 +1292,36 @@ impl Api {
             version,
         };
         let mut domains = vec![PRIMARY_DOMAIN.to_string()];
-        domains.extend(self.extra_domains.iter().cloned());
+        for d in &self.extra_domains {
+            if !domains.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                domains.push(d.clone());
+            }
+        }
         let mut last = WsError::Network("no route".into());
-        if self.route != Route::Aether {
+        let aether_up = self.route != Route::Direct
+            && crate::socks::greeting_ok(self.aether, Duration::from_millis(500)).await;
+        // Skip direct temporarily when it just failed and Aether is already up (avoids repeated stalls).
+        let skip_direct = self.route == Route::Auto && aether_up && direct_recently_failed();
+        if self.route != Route::Aether && !skip_direct {
             for d in &domains {
                 match self.once(None, &api_host(d), &r).await {
                     Err(e) if e.is_network() => {
                         log::warn(TAG, &format!("direct {path} via {d} failed: {e}"));
                         last = e;
                     }
-                    other => return other,
+                    other => {
+                        reset_reachability_cache();
+                        return other;
+                    }
                 }
             }
+            note_direct_down(60);
             if self.route == Route::Direct {
                 return Err(last);
             }
         }
-        // second line: through the Aether bridge (filtered network)
-        if crate::socks::greeting_ok(self.aether, Duration::from_millis(800)).await {
+        // second line: through the Aether SOCKS5 listener (filtered network)
+        if aether_up {
             for d in &domains {
                 match self.once(Some(self.aether), &api_host(d), &r).await {
                     Err(e) if e.is_network() => {
@@ -1665,10 +1787,10 @@ pub enum SignupStep {
 }
 
 fn urandom(n: usize) -> Vec<u8> {
-    use std::io::Read;
+    use ring::rand::{SecureRandom, SystemRandom};
     let mut b = vec![0u8; n];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
+    if SystemRandom::new().fill(&mut b).is_err() {
+        panic!("OS CSPRNG unavailable");
     }
     b
 }
@@ -2002,16 +2124,9 @@ pub fn ike_server_of(node: &Node) -> Option<Ipv4Addr> {
 }
 
 impl Api {
-    /// IKEv2 parameters for `dc_id` (same account / quota rules as [`Api::wg_config`]).
-    pub async fn ike_config(&self, dc_id: i64) -> Result<IkeConfig> {
-        let st = Stored::load().ok_or(WsError::NotLoggedIn)?;
-        st.info.check_usable()?;
-        let inv = self.inventory(false).await?;
-        let dc_id = inv
-            .pick_dc(dc_id, st.info.is_premium)
-            .ok_or_else(|| anyhow!("no usable Windscribe location for this account"))?;
-        let node = inv.best_node(dc_id).context("no server in this location")?;
-        let server = ike_server_of(node).context("no IKEv2 address for this server")?;
+    /// Fetch and persist IKEv2 credentials (`ServerCredentials?type=ikev2`) for the active account.
+    pub async fn refresh_ike_credentials(&self) -> std::result::Result<(String, String), WsError> {
+        let mut st = Stored::load().ok_or(WsError::NotLoggedIn)?;
         let v = self
             .call(
                 Method::Get,
@@ -2021,6 +2136,55 @@ impl Api {
             )
             .await?;
         let (username, password) = parse_ike_credentials(&v)?;
+        st.ike_user = username.clone();
+        st.ike_pass = password.clone();
+        st.ike_fetched_at = unix_now();
+        let _ = st.save();
+        Ok((username, password))
+    }
+
+    /// IKEv2 parameters for `dc_id` (same account / quota rules as [`Api::wg_config`]).
+    /// Caches `ServerCredentials` on disk (`0600`) so standalone IKEv2 keeps working when
+    /// `api.windscribe.com` is filtered directly.
+    pub async fn ike_config(&self, dc_id: i64) -> Result<IkeConfig> {
+        let mut st = Stored::load().ok_or(WsError::NotLoggedIn)?;
+        st.info.check_usable()?;
+        let inv = self.inventory(false).await?;
+        let dc_id = inv
+            .pick_dc(dc_id, st.info.is_premium)
+            .ok_or_else(|| anyhow!("no usable Windscribe location for this account"))?;
+        let node = inv.best_node(dc_id).context("no server in this location")?;
+        let server = ike_server_of(node).context("no IKEv2 address for this server")?;
+        let (username, password) = match self
+            .call(
+                Method::Get,
+                "ServerCredentials",
+                &[("type", "ikev2")],
+                Some(&st.auth_hash),
+            )
+            .await
+            .and_then(|v| parse_ike_credentials(&v))
+        {
+            Ok((u, p)) => {
+                if st.ike_user != u || st.ike_pass != p || st.ike_fetched_at == 0 {
+                    st.ike_user = u.clone();
+                    st.ike_pass = p.clone();
+                    st.ike_fetched_at = unix_now();
+                    let _ = st.save();
+                }
+                (u, p)
+            }
+            Err(WsError::Network(msg)) if st.has_ike_creds() => {
+                log::warn(
+                    TAG,
+                    &format!(
+                        "ServerCredentials unreachable ({msg}); using cached IKEv2 credentials"
+                    ),
+                );
+                (st.ike_user.clone(), st.ike_pass.clone())
+            }
+            Err(e) => return Err(e.into()),
+        };
         Ok(IkeConfig {
             server,
             remote_id: node.host.clone(),
@@ -2060,6 +2224,8 @@ pub fn public_view() -> Value {
             "exhausted": s.info.exhausted(),
             "disabled": s.info.suspended(),
             "status": s.info.status,
+            "ike_cached": s.has_ike_creds(),
+            "ike_fetched_at": s.ike_fetched_at,
         }),
     }
 }

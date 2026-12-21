@@ -144,6 +144,34 @@ pub fn log_android(err: bool, msg: &str) {
     }
 }
 
+/// Sink for `sepehr_core::log::set_sink` forwarding structured logs to Android logcat.
+pub fn android_log_sink(level: &str, tag: &str, msg: &str) {
+    #[cfg(target_os = "android")]
+    {
+        let prio = match level.chars().next().map(|c| c.to_ascii_uppercase()) {
+            Some('E') => 6, // ANDROID_LOG_ERROR
+            Some('W') => 5, // ANDROID_LOG_WARN
+            Some('D') => 3, // ANDROID_LOG_DEBUG
+            _ => 4,         // ANDROID_LOG_INFO
+        };
+        let full_tag = if tag.is_empty() {
+            "SepehrCore".to_string()
+        } else {
+            format!("Sepehr/{tag}")
+        };
+        let ctag = to_modified_utf8(&full_tag);
+        let cmsg = to_modified_utf8(msg);
+        // SAFETY: `ctag` and `cmsg` are valid NUL-terminated Modified UTF-8 strings.
+        unsafe {
+            let _ = __android_log_write(prio, ctag.as_ptr(), cmsg.as_ptr());
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (level, tag, msg);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -14,11 +14,16 @@ use crate::tunshim::{self, Shim};
 use crate::uplink::Uplink;
 use base64::Engine as _;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+
+const MAX_CONNS: usize = 512;
+const AETHER_FAIL_THRESHOLD: u32 = 2;
+const AETHER_COOLDOWN_MS: u64 = 20_000;
 
 #[derive(Debug, Default)]
 pub struct Stats {
@@ -76,6 +81,26 @@ struct Ctx {
     /// v0.5.5: no upstream proxy; what would go to the egress connects directly instead (the kernel
     /// tunnel of Windscribe-alone mode carries it out). Ads stay blocked, LAN guests stay out of the LAN.
     direct: bool,
+    gate: Arc<Semaphore>,
+    started: Instant,
+    aether_fails: AtomicU32,
+    /// Monotonic ms since `started` (+1; 0 = closed).
+    aether_open_until_ms: AtomicU64,
+}
+
+struct ActiveGuard<'a>(&'a AtomicU64);
+
+impl<'a> ActiveGuard<'a> {
+    fn new(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Bind and serve. Refuses a non-loopback listener without a password.
@@ -101,16 +126,30 @@ async fn start_with(cfg: BridgeConfig, direct: bool) -> anyhow::Result<BridgeHan
     let addr = listener.local_addr()?;
     let (tx, mut rx) = tokio::sync::watch::channel(false);
     let stats = cfg.stats.clone();
-    let ctx = Arc::new(Ctx { cfg, direct });
+    let ctx = Arc::new(Ctx {
+        cfg,
+        direct,
+        gate: Arc::new(Semaphore::new(MAX_CONNS)),
+        started: Instant::now(),
+        aether_fails: AtomicU32::new(0),
+        aether_open_until_ms: AtomicU64::new(0),
+    });
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = rx.changed() => return,
                 r = listener.accept() => {
                     let Ok((s, peer)) = r else { continue };
+                    let Ok(permit) = ctx.gate.clone().try_acquire_owned() else {
+                        drop(s);
+                        continue;
+                    };
                     s.set_nodelay(true).ok();
                     let ctx = ctx.clone();
-                    tokio::spawn(async move { handle(ctx, s, peer).await; });
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        handle(ctx, s, peer).await;
+                    });
                 }
             }
         }
@@ -125,17 +164,33 @@ async fn start_with(cfg: BridgeConfig, direct: bool) -> anyhow::Result<BridgeHan
 fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
-            v.is_private() || v.is_loopback() || v.is_link_local() || v.is_unspecified()
+            let o = v.octets();
+            let cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+            v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || v.is_broadcast()
+                || cgnat
         }
         IpAddr::V6(v) => {
-            v.is_loopback() || v.is_unspecified() || (v.segments()[0] & 0xfe00) == 0xfc00
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return is_private(IpAddr::V4(v4));
+            }
+            let s0 = v.segments()[0];
+            v.is_loopback()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || (s0 & 0xfe00) == 0xfc00
+                || (s0 & 0xffc0) == 0xfe80
         }
     }
 }
 
 async fn handle(ctx: Arc<Ctx>, s: TcpStream, peer: SocketAddr) {
     ctx.cfg.stats.conns.fetch_add(1, Ordering::Relaxed);
-    ctx.cfg.stats.active.fetch_add(1, Ordering::Relaxed);
+    let _active = ActiveGuard::new(&ctx.cfg.stats.active);
     let mut first = [0u8; 1];
     let r = match tokio::time::timeout(Duration::from_secs(10), s.peek(&mut first)).await {
         Ok(Ok(1)) => {
@@ -148,7 +203,6 @@ async fn handle(ctx: Arc<Ctx>, s: TcpStream, peer: SocketAddr) {
         _ => Ok(()),
     };
     let _ = r;
-    ctx.cfg.stats.active.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// SOCKS5 reply codes after which the Aether lane may retry on the clean egress: Aether itself failed
@@ -188,13 +242,22 @@ async fn open(ctx: &Ctx, target: &Target, from_lan: bool) -> Result<TcpStream, u
             let addr = match target {
                 Target::Ip(a) => *a,
                 Target::Domain(d, p) => {
-                    let mut it = tokio::net::lookup_host((d.as_str(), *p))
+                    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((d.as_str(), *p))
                         .await
-                        .map_err(|_| 0x04u8)?;
-                    it.find(|a| a.is_ipv4()).ok_or(0x04u8)?
+                        .map_err(|_| 0x04u8)?
+                        .collect();
+                    // a name that resolves into the LAN must not let a guest reach it (DNS rebinding)
+                    if from_lan && addrs.iter().any(|a| is_private(a.ip())) {
+                        return Err(0x02);
+                    }
+                    addrs
+                        .iter()
+                        .copied()
+                        .find(|a| a.is_ipv4())
+                        .or_else(|| addrs.first().copied())
+                        .ok_or(0x04u8)?
                 }
             };
-            // a name that resolves into the LAN must not let a guest reach it (DNS rebinding)
             if from_lan && is_private(addr.ip()) {
                 return Err(0x02);
             }
@@ -212,8 +275,15 @@ async fn open(ctx: &Ctx, target: &Target, from_lan: bool) -> Result<TcpStream, u
             let Some(a) = aether else {
                 return open_clean(ctx, target).await;
             };
+            let now_ms = ctx.started.elapsed().as_millis() as u64 + 1;
+            let open_until = ctx.aether_open_until_ms.load(Ordering::Relaxed);
+            if open_until != 0 && now_ms < open_until {
+                return open_clean(ctx, target).await;
+            }
             match socks::connect_via(a, target, Duration::from_secs(15)).await {
                 Ok(s) => {
+                    ctx.aether_fails.store(0, Ordering::Relaxed);
+                    ctx.aether_open_until_ms.store(0, Ordering::Relaxed);
                     ctx.cfg.stats.via_aether.fetch_add(1, Ordering::Relaxed);
                     Ok(s)
                 }
@@ -225,6 +295,11 @@ async fn open(ctx: &Ctx, target: &Target, from_lan: bool) -> Result<TcpStream, u
                     };
                     // a lane that cannot be reached never costs the user the connection
                     if lane_failure_is_ours(rep) {
+                        let fails = ctx.aether_fails.fetch_add(1, Ordering::Relaxed) + 1;
+                        if fails >= AETHER_FAIL_THRESHOLD {
+                            ctx.aether_open_until_ms
+                                .store(now_ms + AETHER_COOLDOWN_MS, Ordering::Relaxed);
+                        }
                         open_clean(ctx, target).await
                     } else {
                         Err(rep)
@@ -298,51 +373,66 @@ async fn pipe(ctx: &Ctx, client: TcpStream, upstream: TcpStream) {
 
 async fn socks5(ctx: &Ctx, mut s: TcpStream, peer: SocketAddr) -> std::io::Result<()> {
     let from_lan = !peer.ip().is_loopback();
-    let ver = s.read_u8().await?;
-    let n = s.read_u8().await? as usize;
-    let mut methods = vec![0u8; n];
-    s.read_exact(&mut methods).await?;
-    if ver != 5 {
+    let req = tokio::time::timeout(Duration::from_secs(10), async {
+        let ver = s.read_u8().await?;
+        if ver != 5 {
+            return Ok::<_, std::io::Error>(None);
+        }
+        let n = s.read_u8().await? as usize;
+        let mut methods = vec![0u8; n];
+        s.read_exact(&mut methods).await?;
+        match &ctx.cfg.auth {
+            Some((user, pass)) => {
+                if !methods.contains(&0x02) {
+                    s.write_all(&[5, 0xff]).await?;
+                    return Ok(None);
+                }
+                s.write_all(&[5, 0x02]).await?;
+                let auth_ver = s.read_u8().await?;
+                if auth_ver != 1 {
+                    s.write_all(&[1, 1]).await?;
+                    return Ok(None);
+                }
+                let ul = s.read_u8().await? as usize;
+                let mut u = vec![0u8; ul];
+                s.read_exact(&mut u).await?;
+                let pl = s.read_u8().await? as usize;
+                let mut p = vec![0u8; pl];
+                s.read_exact(&mut p).await?;
+                if u != user.as_bytes() || !ct_eq(&p, pass.as_bytes()) {
+                    s.write_all(&[1, 1]).await?;
+                    return Ok(None);
+                }
+                s.write_all(&[1, 0]).await?;
+            }
+            None => {
+                if !methods.contains(&0x00) {
+                    s.write_all(&[5, 0xff]).await?;
+                    return Ok(None);
+                }
+                s.write_all(&[5, 0x00]).await?;
+            }
+        }
+        let mut h = [0u8; 3];
+        s.read_exact(&mut h).await?;
+        if h[0] != 5 {
+            return Ok(None);
+        }
+        let target = match socks::read_target(&mut s).await {
+            Ok(t) => t,
+            Err(_) => {
+                s.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+                return Ok(None);
+            }
+        };
+        Ok(Some((h[1], target)))
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "socks5 handshake"))??;
+    let Some((cmd, target)) = req else {
         return Ok(());
-    }
-    match &ctx.cfg.auth {
-        Some((user, pass)) => {
-            if !methods.contains(&0x02) {
-                s.write_all(&[5, 0xff]).await?;
-                return Ok(());
-            }
-            s.write_all(&[5, 0x02]).await?;
-            let _v = s.read_u8().await?;
-            let ul = s.read_u8().await? as usize;
-            let mut u = vec![0u8; ul];
-            s.read_exact(&mut u).await?;
-            let pl = s.read_u8().await? as usize;
-            let mut p = vec![0u8; pl];
-            s.read_exact(&mut p).await?;
-            if u != user.as_bytes() || !ct_eq(&p, pass.as_bytes()) {
-                s.write_all(&[1, 1]).await?;
-                return Ok(());
-            }
-            s.write_all(&[1, 0]).await?;
-        }
-        None => {
-            if !methods.contains(&0x00) {
-                s.write_all(&[5, 0xff]).await?;
-                return Ok(());
-            }
-            s.write_all(&[5, 0x00]).await?;
-        }
-    }
-    let mut h = [0u8; 3];
-    s.read_exact(&mut h).await?;
-    let target = match socks::read_target(&mut s).await {
-        Ok(t) => t,
-        Err(_) => {
-            s.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-            return Ok(());
-        }
     };
-    match h[1] {
+    match cmd {
         0x01 => match open(ctx, &target, from_lan).await {
             Ok(up) => {
                 s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
@@ -376,18 +466,20 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 // ------------------------------------------------------------------- http --
 
 async fn read_head(s: &mut TcpStream) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
     loop {
-        let n = tokio::time::timeout(Duration::from_secs(15), s.read(&mut tmp))
+        let n = tokio::time::timeout_at(deadline, s.read(&mut tmp))
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "head"))??;
         if n == 0 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
+        let scan_from = buf.len().saturating_sub(3);
         buf.extend_from_slice(&tmp[..n]);
-        if let Some(i) = find(&buf, b"\r\n\r\n") {
-            let rest = buf.split_off(i + 4);
+        if let Some(rel) = find(&buf[scan_from..], b"\r\n\r\n") {
+            let rest = buf.split_off(scan_from + rel + 4);
             return Ok((buf, rest));
         }
         if buf.len() > 32 * 1024 {
@@ -441,10 +533,16 @@ async fn http(ctx: &Ctx, mut s: TcpStream, peer: SocketAddr) -> std::io::Result<
             .iter()
             .find_map(|h| {
                 let (k, v) = h.split_once(':')?;
-                k.eq_ignore_ascii_case("proxy-authorization")
+                k.trim()
+                    .eq_ignore_ascii_case("proxy-authorization")
                     .then(|| v.trim().to_string())
             })
-            .and_then(|v| v.strip_prefix("Basic ").map(|b| b.trim().to_string()))
+            .and_then(|v| {
+                let (scheme, rest) = v.split_once(' ')?;
+                scheme
+                    .eq_ignore_ascii_case("basic")
+                    .then(|| rest.trim().to_string())
+            })
             .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
             .map(|d| ct_eq(&d, format!("{user}:{pass}").as_bytes()))
             .unwrap_or(false);
@@ -502,19 +600,41 @@ async fn http(ctx: &Ctx, mut s: TcpStream, peer: SocketAddr) -> std::io::Result<
     };
     match open(ctx, &target_of(host, port), from_lan).await {
         Ok(mut up) => {
+            let has_upgrade = headers.iter().any(|h| {
+                h.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("upgrade") && !v.trim().is_empty()
+                })
+            });
+            let conn_has_upgrade = headers.iter().any(|h| {
+                h.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("connection")
+                        && v.split(',')
+                            .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+                })
+            });
+            let preserve_upgrade = has_upgrade && conn_has_upgrade;
             let mut out = format!("{method} {path} {version}\r\n");
             for h in headers {
-                let k = h.split(':').next().unwrap_or("").to_ascii_lowercase();
-                if matches!(
-                    k.as_str(),
-                    "proxy-connection" | "proxy-authorization" | "connection"
-                ) {
+                let k = h
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(k.as_str(), "proxy-connection" | "proxy-authorization") {
+                    continue;
+                }
+                if k == "connection" && !preserve_upgrade {
                     continue;
                 }
                 out.push_str(h);
                 out.push_str("\r\n");
             }
-            out.push_str("Connection: close\r\n\r\n");
+            if preserve_upgrade {
+                out.push_str("\r\n");
+            } else {
+                out.push_str("Connection: close\r\n\r\n");
+            }
             up.write_all(out.as_bytes()).await?;
             if !rest.is_empty() {
                 up.write_all(&rest).await?;
@@ -1011,5 +1131,42 @@ mod tests {
         assert_eq!(got, data);
         assert!(b.stats().tx.load(Ordering::Relaxed) >= data.len() as u64);
         assert!(b.stats().rx.load(Ordering::Relaxed) >= data.len() as u64);
+    }
+
+    #[test]
+    fn is_private_covers_mapped_cgnat_link_local_multicast_broadcast() {
+        for p in [
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "127.0.0.1",
+            "169.254.1.1",
+            "192.168.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "0.0.0.0",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:100.64.1.1",
+            "::ffff:192.168.1.1",
+        ] {
+            assert!(is_private(p.parse().unwrap()), "{p} must be private");
+        }
+        for pub_ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.128.0.1",
+            "2001:4860:4860::8888",
+            "::ffff:1.1.1.1",
+        ] {
+            assert!(
+                !is_private(pub_ip.parse().unwrap()),
+                "{pub_ip} must be public"
+            );
+        }
     }
 }

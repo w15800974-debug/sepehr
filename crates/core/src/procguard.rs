@@ -51,9 +51,11 @@ pub fn configure_std(cmd: &mut std::process::Command) {
 
 pub fn kill_group(pid: u32) {
     if pid > 1 {
-        // SAFETY: plain signal delivery to a process group we created.
+        // SAFETY: plain signal delivery; only signal the process group if `pid` leads it.
         unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
+            if libc::getpgid(pid as i32) == pid as i32 {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
             libc::kill(pid as i32, libc::SIGKILL);
         }
     }
@@ -63,7 +65,11 @@ pub fn terminate_group(pid: u32) {
     if pid > 1 {
         // SAFETY: as above.
         unsafe {
-            libc::kill(-(pid as i32), libc::SIGTERM);
+            if libc::getpgid(pid as i32) == pid as i32 {
+                libc::kill(-(pid as i32), libc::SIGTERM);
+            } else {
+                libc::kill(pid as i32, libc::SIGTERM);
+            }
         }
     }
 }
@@ -93,13 +99,21 @@ pub fn parse_proc_net_tcp(text: &str, port: u16) -> Vec<u64> {
 }
 
 pub fn listener_inodes(port: u16) -> Vec<u64> {
-    let mut v = vec![];
-    for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        if let Ok(t) = std::fs::read_to_string(f) {
-            v.extend(parse_proc_net_tcp(&t, port));
-        }
+    #[cfg(target_os = "android")]
+    {
+        let _ = port;
+        vec![]
     }
-    v
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut v = vec![];
+        for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            if let Ok(t) = std::fs::read_to_string(f) {
+                v.extend(parse_proc_net_tcp(&t, port));
+            }
+        }
+        v
+    }
 }
 
 fn pids_with_inode(inode: u64) -> Vec<u32> {
@@ -127,14 +141,16 @@ fn pids_with_inode(inode: u64) -> Vec<u32> {
     pids
 }
 
+fn strip_deleted_suffix(s: &str) -> &str {
+    s.strip_suffix(" (deleted)").unwrap_or(s)
+}
+
 /// File name of `/proc/<pid>/exe` (None if unreadable).
 pub fn exe_name(pid: u32) -> Option<String> {
     let p = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    let s = p
-        .to_string_lossy()
-        .trim_end_matches(" (deleted)")
-        .to_string();
-    Path::new(&s)
+    let lossy = p.to_string_lossy();
+    let s = strip_deleted_suffix(&lossy);
+    Path::new(s)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
 }
@@ -142,30 +158,47 @@ pub fn exe_name(pid: u32) -> Option<String> {
 /// Kill stale listeners of ours on `port`. Foreign programs are never touched.
 /// Returns the pids that were killed.
 pub fn reclaim_port(port: u16, owned_exes: &[&str]) -> Vec<u32> {
-    let mut killed = vec![];
-    for inode in listener_inodes(port) {
-        for pid in pids_with_inode(inode) {
-            if pid == std::process::id() {
-                continue;
-            }
-            if exe_name(pid)
-                .map(|n| owned_exes.contains(&n.as_str()))
-                .unwrap_or(false)
-            {
-                kill_group(pid);
-                killed.push(pid);
+    #[cfg(target_os = "android")]
+    {
+        let _ = (port, owned_exes);
+        return vec![];
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut killed = vec![];
+        for inode in listener_inodes(port) {
+            for pid in pids_with_inode(inode) {
+                if pid == std::process::id() {
+                    continue;
+                }
+                if exe_name(pid)
+                    .map(|n| owned_exes.contains(&n.as_str()))
+                    .unwrap_or(false)
+                {
+                    kill_group(pid);
+                    killed.push(pid);
+                }
             }
         }
+        if !killed.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        killed
     }
-    if !killed.is_empty() {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-    }
-    killed
 }
 
-/// Is the port free to bind right now?
+/// Is the port free to bind right now on both IPv4 and IPv6 loopback?
 pub fn port_is_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+        return false;
+    }
+    match std::net::TcpListener::bind(("::1", port)) {
+        Ok(_) => true,
+        Err(e) => matches!(
+            e.raw_os_error(),
+            Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT)
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -196,5 +229,23 @@ mod tests {
         // we are the listener, and our exe name is not in the allow-list
         assert!(reclaim_port(port, &["aether"]).is_empty());
         assert!(!port_is_free(port));
+    }
+
+    #[test]
+    fn strip_deleted_preserves_trailing_letters() {
+        assert_eq!(
+            strip_deleted_suffix("/usr/bin/aether (deleted)"),
+            "/usr/bin/aether"
+        );
+        assert_eq!(strip_deleted_suffix("/usr/bin/sepehrd"), "/usr/bin/sepehrd");
+        assert_eq!(strip_deleted_suffix("/usr/bin/held"), "/usr/bin/held");
+    }
+
+    #[test]
+    fn port_is_free_checks_ipv6_loopback_too() {
+        if let Ok(l6) = std::net::TcpListener::bind(("::1", 0)) {
+            let port = l6.local_addr().unwrap().port();
+            assert!(!port_is_free(port));
+        }
     }
 }

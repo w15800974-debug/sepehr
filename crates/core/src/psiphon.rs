@@ -50,8 +50,8 @@ const EXCHANGE_OBFUSCATION_KEY: &str = "DpXzloJk1Hw6aSzmKKky0xcahsEHubch81Mi6K0X
 #[derive(Debug)]
 pub struct Health {
     window: Mutex<VecDeque<Instant>>,
-    last_ok: Mutex<Option<Instant>>,
     pub rep2_total: AtomicU64,
+    generation: AtomicU64,
     pub threshold: usize,
     pub span: Duration,
 }
@@ -66,17 +66,36 @@ impl Health {
     pub fn new(threshold: usize, span: Duration) -> Self {
         Self {
             window: Mutex::new(VecDeque::new()),
-            last_ok: Mutex::new(None),
             rep2_total: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
             threshold,
             span,
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Increment the generation and clear any queued `REP 0x02` timestamps so
+    /// in-flight replies from before rotation cannot condemn the new server.
+    pub fn advance_generation(&self) -> u64 {
+        let mut w = self.window.lock().unwrap_or_else(|e| e.into_inner());
+        w.clear();
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     pub fn on_reply(&self, rep: u8) {
-        if rep == 0x02 {
+        self.on_reply_gen(self.generation(), rep);
+    }
+
+    pub fn on_reply_gen(&self, gen: u64, rep: u8) {
+        if rep == 0x02 && gen == self.generation.load(Ordering::Acquire) {
             self.rep2_total.fetch_add(1, Ordering::Relaxed);
             let mut w = self.window.lock().unwrap_or_else(|e| e.into_inner());
+            if gen != self.generation.load(Ordering::Acquire) {
+                return;
+            }
             let now = Instant::now();
             w.push_back(now);
             while w
@@ -90,11 +109,16 @@ impl Health {
     }
 
     pub fn on_ok(&self) {
-        *self.last_ok.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        self.window
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.on_ok_gen(self.generation());
+    }
+
+    pub fn on_ok_gen(&self, gen: u64) {
+        if gen == self.generation.load(Ordering::Acquire) {
+            self.window
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
     }
 
     /// `true` when enough 0x02 replies piled up inside the window.
@@ -201,23 +225,26 @@ struct Shared {
     socks_port: AtomicU16,
     connected: AtomicBool,
     exiting: AtomicBool,
-    rotation_deadline: AtomicU64,
+    rotation_deadline: Mutex<Option<Instant>>,
     available: Mutex<Vec<String>>,
     connected_region: Mutex<String>,
     config_fault: Mutex<String>,
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(1)
-}
-
 impl Shared {
+    fn set_rotation_grace(&self, grace: Duration) {
+        *self
+            .rotation_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + grace);
+    }
+
     fn rotating(&self) -> bool {
-        let d = self.rotation_deadline.load(Ordering::Relaxed);
-        d != 0 && now_ms() < d
+        let g = self
+            .rotation_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.is_some_and(|d| Instant::now() < d)
     }
 
     fn handle(&self, line: &str) {
@@ -232,7 +259,11 @@ impl Shared {
                 let count = n.data.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
                 if count >= 1 {
                     self.connected.store(true, Ordering::Relaxed);
-                    if self.rotation_deadline.swap(0, Ordering::Relaxed) != 0 {
+                    let mut d = self
+                        .rotation_deadline
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if d.take().is_some() {
                         log::info(TAG, "rotation complete — stage 2 is on a new server");
                     }
                 } else if !self.rotating() {
@@ -301,7 +332,40 @@ pub struct Psiphon {
     child: Option<Child>,
     shared: Arc<Shared>,
     region: String,
+    slot: u8,
     pub health: Arc<Health>,
+}
+
+impl Drop for Psiphon {
+    fn drop(&mut self) {
+        if let Some(c) = self.child.as_mut() {
+            if let Some(pid) = c.id() {
+                procguard::kill_group(pid);
+            }
+        }
+    }
+}
+
+fn slot_paths(slot: u8) -> (PathBuf, PathBuf) {
+    if slot == 0 {
+        (paths::psiphon_data_dir(), paths::psiphon_config_file())
+    } else {
+        let base = paths::data_dir();
+        (base.join("psiphon-alt"), base.join("psiphon-alt.config"))
+    }
+}
+
+fn pick_alt_port(avoid: u16) -> Option<u16> {
+    for _ in 0..8 {
+        if let Ok(l) = std::net::TcpListener::bind("127.0.0.1:0") {
+            if let Ok(a) = l.local_addr() {
+                if a.port() != 0 && a.port() != avoid {
+                    return Some(a.port());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn drain<R: AsyncRead + Unpin + Send + 'static>(r: R, shared: Arc<Shared>) {
@@ -320,6 +384,7 @@ impl Psiphon {
             child: None,
             shared: Arc::new(Shared::default()),
             region: String::new(),
+            slot: 0,
             health: Arc::new(Health::default()),
         }
     }
@@ -357,24 +422,32 @@ impl Psiphon {
         }
     }
 
-    fn write_support_files(&self, cfg: &str) -> Result<(PathBuf, PathBuf)> {
+    fn write_support_files(
+        &self,
+        data: &Path,
+        cfg_path: &Path,
+        cfg: &str,
+    ) -> Result<(PathBuf, PathBuf)> {
         paths::ensure_dir(&paths::data_dir())?;
-        paths::ensure_dir(&paths::psiphon_data_dir())?;
+        paths::ensure_dir(data)?;
+        paths::ensure_dir(&data.join("tmp"))?;
         let server_list = paths::server_entries_file();
-        if std::fs::metadata(&server_list)
-            .map(|m| m.len() as usize != SERVER_ENTRIES.len())
-            .unwrap_or(true)
-        {
-            std::fs::write(&server_list, SERVER_ENTRIES)?;
+        let needs_write = match std::fs::metadata(&server_list) {
+            Ok(m) if m.len() as usize == SERVER_ENTRIES.len() => std::fs::read(&server_list)
+                .map(|b| b.as_slice() != SERVER_ENTRIES)
+                .unwrap_or(true),
+            _ => true,
+        };
+        if needs_write {
+            paths::write_private(&server_list, SERVER_ENTRIES)?;
         }
-        let cfg_path = paths::psiphon_config_file();
-        std::fs::write(&cfg_path, cfg)?;
-        Ok((cfg_path, server_list))
+        paths::write_private(cfg_path, cfg.as_bytes())?;
+        Ok((cfg_path.to_path_buf(), server_list))
     }
 
     async fn spawn(&mut self, egress: &str, avoid_replay: bool) -> Result<()> {
         self.kill().await;
-        let data = paths::psiphon_data_dir();
+        let (data, cfg_path) = slot_paths(self.slot);
         let cfg = build_config(
             &data,
             self.spec.local_port,
@@ -382,13 +455,15 @@ impl Psiphon {
             &self.spec.upstream,
             avoid_replay,
         );
-        let (cfg_path, list) = self.write_support_files(&cfg)?;
+        let (cfg_path, list) = self.write_support_files(&data, &cfg_path, &cfg)?;
+        let tmp_dir = data.join("tmp");
         self.shared = Arc::new(Shared::default());
         let mut cmd = Command::new(&self.spec.bin);
         #[cfg(target_os = "android")]
         paths::apply_android_lib_path(&mut cmd, &self.spec.bin);
         cmd.args(child_args(&cfg_path, &list, &data))
             .current_dir(paths::data_dir())
+            .env("TMPDIR", &tmp_dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -396,9 +471,10 @@ impl Psiphon {
         log::info(
             TAG,
             &format!(
-                "spawn psiphon region={} upstream={}",
+                "spawn psiphon region={} upstream={} port={}",
                 if egress.is_empty() { "auto" } else { egress },
-                self.spec.upstream
+                self.spec.upstream,
+                self.spec.local_port
             ),
         );
         let mut child = cmd
@@ -495,16 +571,92 @@ impl Psiphon {
         self.establish(AUTO_PASS, "").await
     }
 
-    /// Replace only stage 2 with a different server (no replay, no affinity).
-    /// Stage 1 is untouched; `Tunnels: 0` during the swap is not a death.
+    /// Replace only stage 2 with a different server (no replay, no affinity),
+    /// preferring make-before-break on an alternate ephemeral port and datastore
+    /// slot so traffic suffers no outage while the replacement establishes.
+    /// Falls back to stop-then-start if an alternate port cannot be allocated.
     pub async fn rotate(&mut self) -> Result<u16> {
         log::warn(TAG, "PsiphonHealth: REP 0x02 burst — rotating stage 2 only");
         let region = self.region.clone();
+        self.shared
+            .set_rotation_grace(Duration::from_millis(ROTATION_GRACE_MS));
+
+        if let Some(alt_port) = pick_alt_port(self.socks_port()) {
+            let next_slot = 1 - self.slot;
+            let mut next = Psiphon {
+                spec: PsiphonSpec {
+                    bin: self.spec.bin.clone(),
+                    upstream: self.spec.upstream.clone(),
+                    local_port: alt_port,
+                },
+                child: None,
+                shared: Arc::new(Shared::default()),
+                region: region.clone(),
+                slot: next_slot,
+                health: self.health.clone(),
+            };
+            let attempt = async {
+                next.spawn(&region, true).await?;
+                next.establish(Duration::from_millis(ROTATION_GRACE_MS), &region)
+                    .await
+            }
+            .await;
+            let established = match attempt {
+                Ok(p) => Ok(p),
+                Err(e) if !region.is_empty() => {
+                    log::warn(
+                        TAG,
+                        &format!(
+                            "make-before-break rotation in {region} failed ({e}); retrying on Automatic"
+                        ),
+                    );
+                    next.kill().await;
+                    next.reset_datastore();
+                    next.region = String::new();
+                    match next.spawn("", true).await {
+                        Ok(()) => next.establish(AUTO_PASS, "").await,
+                        Err(se) => Err(se),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            match established {
+                Ok(p) => {
+                    self.health.advance_generation();
+                    let old_child = std::mem::replace(&mut self.child, next.child.take());
+                    self.shared = next.shared.clone();
+                    self.region = next.region.clone();
+                    self.slot = next.slot;
+                    self.spec.local_port = next.spec.local_port;
+                    if let Some(mut old) = old_child {
+                        if let Some(pid) = old.id() {
+                            procguard::terminate_group(pid);
+                            if tokio::time::timeout(Duration::from_millis(1500), old.wait())
+                                .await
+                                .is_err()
+                            {
+                                procguard::kill_group(pid);
+                                let _ = old.wait().await;
+                            }
+                        }
+                    }
+                    return Ok(p);
+                }
+                Err(e) => {
+                    next.kill().await;
+                    log::warn(
+                        TAG,
+                        &format!("make-before-break rotation failed ({e}); falling back to stop-then-start"),
+                    );
+                }
+            }
+        }
+
+        // Fallback: stop-then-start on the pinned port.
+        self.health.advance_generation();
         self.spawn(&region, true).await?;
         self.shared
-            .rotation_deadline
-            .store(now_ms() + ROTATION_GRACE_MS, Ordering::Relaxed);
-        self.health.reset();
+            .set_rotation_grace(Duration::from_millis(ROTATION_GRACE_MS));
         let r = self
             .establish(Duration::from_millis(ROTATION_GRACE_MS), &region)
             .await;
@@ -526,8 +678,15 @@ impl Psiphon {
     }
 
     fn reset_datastore(&self) {
-        let _ = std::fs::remove_dir_all(paths::psiphon_data_dir());
-        let _ = paths::ensure_dir(&paths::psiphon_data_dir());
+        let (dir, _) = slot_paths(self.slot);
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn(TAG, &format!("could not remove datastore {dir:?}: {e}"));
+            }
+        }
+        if let Err(e) = paths::ensure_dir(&dir) {
+            log::warn(TAG, &format!("could not recreate datastore {dir:?}: {e}"));
+        }
     }
 
     async fn kill(&mut self) {
@@ -628,15 +787,14 @@ mod tests {
     fn rotation_grace_survives_tunnels_zero() {
         let s = Shared::default();
         s.handle(r#"{"noticeType":"Tunnels","data":{"count":1}}"#);
-        s.rotation_deadline
-            .store(now_ms() + 60_000, Ordering::Relaxed);
+        s.set_rotation_grace(Duration::from_secs(60));
         s.handle(r#"{"noticeType":"Tunnels","data":{"count":0}}"#);
         assert!(
             s.connected.load(Ordering::Relaxed),
             "rotation must not look like death"
         );
         s.handle(r#"{"noticeType":"Tunnels","data":{"count":1}}"#);
-        assert_eq!(s.rotation_deadline.load(Ordering::Relaxed), 0);
+        assert!(!s.rotating());
     }
 
     #[test]
@@ -658,5 +816,23 @@ mod tests {
         assert!(h.should_rotate());
         h.on_ok();
         assert!(!h.should_rotate(), "a success clears the burst");
+    }
+
+    #[test]
+    fn health_ignores_stale_generation_rep2() {
+        let h = Health::new(2, Duration::from_secs(5));
+        let old_gen = h.generation();
+        h.on_reply_gen(old_gen, 0x02);
+        assert_eq!(h.advance_generation(), old_gen + 1);
+        h.on_reply_gen(old_gen, 0x02);
+        h.on_reply_gen(old_gen, 0x02);
+        assert!(
+            !h.should_rotate(),
+            "stale replies must not condemn new server"
+        );
+        let new_gen = h.generation();
+        h.on_reply_gen(new_gen, 0x02);
+        h.on_reply_gen(new_gen, 0x02);
+        assert!(h.should_rotate());
     }
 }

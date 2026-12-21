@@ -28,6 +28,7 @@
 //! the one egress, nothing fails.
 use crate::config::{Mode, Settings};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, RwLock};
@@ -92,20 +93,35 @@ impl DomainSet {
         self.match_labels(host).is_some()
     }
 
-    /// Suffix match that tells how specific the rule is: the number of labels of the longest
-    /// matching rule (`example.ir` = 2, `ir` = 1). Used to let the most specific rule win.
-    pub fn match_labels(&self, host: &str) -> Option<usize> {
+    fn matches_lower(&self, lower: &str) -> bool {
+        self.match_labels_lower(lower).is_some()
+    }
+
+    fn match_labels_lower(&self, lower: &str) -> Option<usize> {
         if self.set.is_empty() {
             return None;
         }
-        let h = host.trim_end_matches('.').to_ascii_lowercase();
-        let mut cur: &str = &h;
+        let mut cur: &str = lower;
         loop {
             if self.set.contains(cur) {
                 return Some(cur.split('.').count());
             }
             let i = cur.find('.')?;
             cur = &cur[i + 1..];
+        }
+    }
+
+    /// Suffix match that tells how specific the rule is: the number of labels of the longest
+    /// matching rule (`example.ir` = 2, `ir` = 1). Used to let the most specific rule win.
+    pub fn match_labels(&self, host: &str) -> Option<usize> {
+        if self.set.is_empty() {
+            return None;
+        }
+        let bare = host.trim_end_matches('.');
+        if bare.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.match_labels_lower(&bare.to_ascii_lowercase())
+        } else {
+            self.match_labels_lower(bare)
         }
     }
 }
@@ -124,7 +140,12 @@ impl CidrSet {
                 continue;
             }
             let (ip, bits) = match l.split_once('/') {
-                Some((a, b)) => (a, b.parse::<u32>().unwrap_or(32)),
+                Some((a, b)) => {
+                    let Ok(bits) = b.trim().parse::<u32>() else {
+                        continue;
+                    };
+                    (a.trim(), bits)
+                }
                 None => (l, 32),
             };
             let Ok(ip) = ip.parse::<Ipv4Addr>() else {
@@ -322,7 +343,14 @@ impl LaneMap {
         if m.len() + ips.len() > LEARNED_MAX {
             m.retain(|_, (_, t)| now.duration_since(*t) < LEARNED_TTL);
             if m.len() + ips.len() > LEARNED_MAX {
-                m.clear();
+                let target_len = LEARNED_MAX.saturating_sub(ips.len()).min(LEARNED_MAX / 2);
+                let mut entries: Vec<(Ipv4Addr, Instant)> =
+                    m.iter().map(|(ip, (_, t))| (*ip, *t)).collect();
+                entries.sort_unstable_by_key(|(_, t)| *t);
+                let drop_n = m.len().saturating_sub(target_len);
+                for (ip, _) in entries.into_iter().take(drop_n) {
+                    m.remove(&ip);
+                }
             }
         }
         for ip in ips {
@@ -378,6 +406,9 @@ pub struct RouteIndex {
     pub default_aether: bool,
     /// v0.6.0: addresses learned from DNS answers (TUN mode), see [`LaneMap`].
     pub learned: LaneMap,
+    /// Addresses explicitly tied to `Verdict::Direct` via DNS answers (e.g. `split_direct_domains`
+    /// and CDN-backed Iranian domains on Android where nftables `@dyn_bypass4` is absent).
+    direct_map: Arc<RwLock<HashMap<Ipv4Addr, Instant>>>,
 }
 
 impl RouteIndex {
@@ -424,24 +455,24 @@ impl RouteIndex {
         CidrSet::parse(IRAN_CIDR).to_cidrs()
     }
 
-    /// The user's own rules for a host: the most specific one wins; on a tie Direct beats
-    /// Clean-IP beats Aether (when a name is in several lists with the same rule).
-    fn user_verdict_detail(&self, host: &str) -> Option<(Verdict, &'static str)> {
+    /// The user's own rules for a pre-lowercased host: the most specific one wins;
+    /// on a tie Direct beats Clean-IP beats Aether.
+    fn user_verdict_detail_lower(&self, lower: &str) -> Option<(Verdict, &'static str)> {
         let hits = [
             (
-                self.user_direct.match_labels(host),
+                self.user_direct.match_labels_lower(lower),
                 3,
                 Verdict::Direct,
                 "user_direct",
             ),
             (
-                self.user_clean.match_labels(host),
+                self.user_clean.match_labels_lower(lower),
                 2,
                 Verdict::Clean,
                 "user_clean",
             ),
             (
-                self.user_aether.match_labels(host),
+                self.user_aether.match_labels_lower(lower),
                 1,
                 Verdict::Aether,
                 "user_aether",
@@ -455,26 +486,32 @@ impl RouteIndex {
 
     /// The rules and matching reason in priority order.
     pub fn judge_host_detail(&self, host: &str) -> (Verdict, &'static str) {
-        if self.user_block.matches(host) {
+        let bare = host.trim_end_matches('.');
+        let lower: Cow<'_, str> = if bare.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(bare.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(bare)
+        };
+        let h = lower.as_ref();
+        if self.user_block.matches_lower(h) {
             return (Verdict::Block, "user_block");
         }
-        if self.block_ads && self.ads.matches(host) {
+        if self.block_ads && self.ads.matches_lower(h) {
             return (Verdict::Block, "ad_block");
         }
-        if let Some(hit) = self.user_verdict_detail(host) {
+        if let Some(hit) = self.user_verdict_detail_lower(h) {
             return hit;
         }
-        let bare = host.trim_end_matches('.');
-        if GATE_HOSTS.iter().any(|g| bare.eq_ignore_ascii_case(g)) {
+        if GATE_HOSTS.contains(&h) {
             return (Verdict::Clean, "gate_host");
         }
-        if self.ai_mode && self.ai.matches(host) {
+        if self.ai_mode && self.ai.matches_lower(h) {
             return (Verdict::Clean, "ai_mode");
         }
-        if self.bypass_iran && self.iran_domains.matches(host) {
+        if self.bypass_iran && self.iran_domains.matches_lower(h) {
             return (Verdict::Direct, "iran_domain");
         }
-        if self.aether_daily && self.daily.matches(host) {
+        if self.aether_daily && self.daily.matches_lower(h) {
             return (Verdict::Aether, "daily_aether");
         }
         (Verdict::Proxy, "default")
@@ -621,43 +658,100 @@ impl RouteIndex {
         aliases.iter().any(|a| self.judge_host(a) == Verdict::Block)
     }
 
+    /// Record a direct IPv4 address (bounded to `LEARNED_MAX`, 30 min TTL).
+    pub fn note_direct_ip(&self, ip: Ipv4Addr) {
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+            return;
+        }
+        let now = Instant::now();
+        let mut m = self.direct_map.write().unwrap_or_else(|e| e.into_inner());
+        if m.len() >= LEARNED_MAX && !m.contains_key(&ip) {
+            m.retain(|_, t| now.duration_since(*t) < LEARNED_TTL);
+            if m.len() >= LEARNED_MAX {
+                let target_len = LEARNED_MAX / 2;
+                let mut entries: Vec<(Ipv4Addr, Instant)> =
+                    m.iter().map(|(k, t)| (*k, *t)).collect();
+                entries.sort_unstable_by_key(|(_, t)| *t);
+                let drop_n = m.len().saturating_sub(target_len);
+                for (k, _) in entries.into_iter().take(drop_n) {
+                    m.remove(&k);
+                }
+            }
+        }
+        m.insert(ip, now);
+    }
+
+    fn is_direct_ip(&self, ip: Ipv4Addr) -> bool {
+        self.direct_map
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ip)
+            .is_some_and(|t| t.elapsed() < LEARNED_TTL)
+    }
+
     /// Record a DNS answer (v0.6.0, TUN mode): when the queried name - or a CNAME target of the
     /// answer - has an Aether / Clean-IP verdict, its addresses take that lane from now on
-    /// ([`judge_ip`](Self::judge_ip)). Direct and blocked names are handled elsewhere (kernel set,
-    /// NXDOMAIN) and never recorded here. Returns the lane learned, if any.
+    /// ([`judge_ip`](Self::judge_ip)). `GATE_HOSTS` are excluded so shared Cloudflare anycast IPs
+    /// are never pinned to Clean-IP. `Verdict::Direct` answers are stored in `direct_map` (checked
+    /// before `learned` in [`judge_ip`](Self::judge_ip)) while still returning `None` so callers
+    /// that only track Aether/Clean lanes are unchanged.
     pub fn learn_answer(
         &self,
         host: &str,
         aliases: &[String],
         ips: &[Ipv4Addr],
     ) -> Option<Verdict> {
-        if !self.ai_mode
-            && !self.aether_daily
-            && self.user_aether.is_empty()
-            && self.user_clean.is_empty()
-        {
-            return None; // no rule can produce a lane: keep the shim free
+        let can_learn_lane = self.ai_mode
+            || self.aether_daily
+            || !self.user_aether.is_empty()
+            || !self.user_clean.is_empty();
+        if !can_learn_lane && !self.bypass_iran && self.user_direct.is_empty() {
+            return None;
         }
         let usable: Vec<Ipv4Addr> = ips
             .iter()
             .copied()
-            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
+            .filter(|ip| {
+                !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast()
+            })
             .collect();
         if usable.is_empty() {
             return None;
         }
-        let mut verdict = self.judge_host(host);
+        let (mut verdict, rule) = self.judge_host_detail(host);
+        if rule == "gate_host" || verdict == Verdict::Block {
+            return None;
+        }
+        if verdict == Verdict::Direct {
+            for ip in usable {
+                self.note_direct_ip(ip);
+            }
+            return None;
+        }
         if verdict == Verdict::Proxy {
-            let alias: Vec<Verdict> = aliases.iter().map(|a| self.judge_host(a)).collect();
-            verdict = if alias.contains(&Verdict::Clean) {
+            let alias_details: Vec<(Verdict, &'static str)> = aliases
+                .iter()
+                .map(|a| self.judge_host_detail(a))
+                .filter(|(_, r)| *r != "gate_host")
+                .collect();
+            if alias_details.iter().any(|(v, _)| *v == Verdict::Direct) {
+                for ip in usable {
+                    self.note_direct_ip(ip);
+                }
+                return None;
+            }
+            verdict = if alias_details.iter().any(|(v, _)| *v == Verdict::Clean) {
                 Verdict::Clean
-            } else if alias.contains(&Verdict::Aether) {
+            } else if alias_details.iter().any(|(v, _)| *v == Verdict::Aether) {
                 Verdict::Aether
             } else {
                 Verdict::Proxy
             };
         }
-        if matches!(verdict, Verdict::Aether | Verdict::Clean) {
+        if can_learn_lane && matches!(verdict, Verdict::Aether | Verdict::Clean) {
             self.learned.note(verdict, &usable);
             Some(verdict)
         } else {
@@ -668,6 +762,9 @@ impl RouteIndex {
     pub fn judge_ip(&self, ip: std::net::IpAddr) -> Verdict {
         if let std::net::IpAddr::V4(v4) = ip {
             if self.bypass_iran && self.iran_cidr.contains(v4) {
+                return Verdict::Direct;
+            }
+            if self.is_direct_ip(v4) {
                 return Verdict::Direct;
             }
             if let Some(v) = self.learned.get(v4) {
@@ -1326,5 +1423,58 @@ mod tests {
         assert!(!single.has_aether_lane);
 
         assert!(r.explain_domain("not a host", Mode::Aether).is_none());
+    }
+
+    #[test]
+    fn gate_hosts_are_excluded_from_learn_answer() {
+        let r = lanes(|s| {
+            s.ai_mode = true;
+            s.route_aether_defaults = true;
+        });
+        let cf: Ipv4Addr = "104.16.132.229".parse().unwrap();
+        assert_eq!(r.learn_answer("cp.cloudflare.com", &[], &[cf]), None);
+        assert_eq!(r.learn_answer("www.cloudflare.com", &[], &[cf]), None);
+        assert_eq!(
+            r.learn_answer("x.example.com", &["www.cloudflare.com".into()], &[cf]),
+            None
+        );
+        assert_eq!(r.judge_ip(cf.into()), Verdict::Proxy);
+    }
+
+    #[test]
+    fn direct_map_overrides_learned_for_cdn_backed_direct_domains() {
+        let r = lanes(|s| {
+            s.ai_mode = true;
+            s.bypass_iran = true;
+            s.split_direct_domains = vec!["bank.example.net".into()];
+        });
+        let cf: Ipv4Addr = "104.21.5.6".parse().unwrap();
+        // Even if another Clean-IP host already mapped this shared CDN IP:
+        assert_eq!(
+            r.learn_answer("chatgpt.com", &[], &[cf]),
+            Some(Verdict::Clean)
+        );
+        assert_eq!(r.judge_ip(cf.into()), Verdict::Clean);
+        // Learning a direct domain or CDN-backed Iranian domain pins it in direct_map:
+        assert_eq!(r.learn_answer("bank.example.net", &[], &[cf]), None);
+        assert_eq!(r.judge_ip(cf.into()), Verdict::Direct);
+
+        let cf2: Ipv4Addr = "172.67.8.9".parse().unwrap();
+        assert_eq!(r.learn_answer("www.digikala.com", &[], &[cf2]), None);
+        assert_eq!(r.judge_ip(cf2.into()), Verdict::Direct);
+        // note_direct_ip also works standalone and ignores loopback.
+        let direct_ip: Ipv4Addr = "198.51.100.7".parse().unwrap();
+        r.note_direct_ip(direct_ip);
+        r.note_direct_ip(Ipv4Addr::LOCALHOST);
+        assert_eq!(r.judge_ip(direct_ip.into()), Verdict::Direct);
+        assert_eq!(r.judge_ip(Ipv4Addr::LOCALHOST.into()), Verdict::Proxy);
+    }
+
+    #[test]
+    fn invalid_cidr_prefix_is_rejected() {
+        let c = CidrSet::parse("1.2.3.4/abc\n5.6.7.8/33\n9.10.11.12/24\n");
+        assert!(!c.contains("1.2.3.4".parse().unwrap()));
+        assert!(!c.contains("5.6.7.8".parse().unwrap()));
+        assert!(c.contains("9.10.11.55".parse().unwrap()));
     }
 }

@@ -40,6 +40,7 @@ pub struct TunCoordinator {
     down_cv: Condvar,
     hev: Mutex<HevRunner>,
     alive: AtomicBool,
+    cancelled: AtomicBool,
 }
 
 impl Default for TunCoordinator {
@@ -60,6 +61,7 @@ impl TunCoordinator {
             down_cv: Condvar::new(),
             hev: Mutex::new(HevRunner::new()),
             alive: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
         }
     }
 
@@ -78,9 +80,32 @@ impl TunCoordinator {
 
     pub fn clear_events(&self) {
         self.alive.store(false, Ordering::SeqCst);
+        self.cancelled.store(false, Ordering::SeqCst);
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.up_result.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.down_done.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+
+    fn wake_waiters_and_clear_queue(&self, up_err: &str, push_exit: bool) {
+        {
+            let mut up = self.up_result.lock().unwrap_or_else(|e| e.into_inner());
+            if up.is_none() {
+                *up = Some(Err(up_err.to_string()));
+            }
+            self.up_cv.notify_all();
+        }
+        {
+            *self.down_done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.down_cv.notify_all();
+        }
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.clear();
+            if push_exit {
+                q.push_back(TunEvent::Exit);
+            }
+            self.queue_cv.notify_all();
+        }
     }
 
     /// Blocks up to `timeout` waiting for the next TUN lifecycle command for `SepehrVpnService`.
@@ -98,11 +123,20 @@ impl TunCoordinator {
 
     /// Request Kotlin `VpnService.Builder.establish()` and launch `hev-socks5-tunnel`.
     pub fn request_up(&self, mtu: u32) -> Result<()> {
-        *self.up_result.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let mut up = self.up_result.lock().unwrap_or_else(|e| e.into_inner());
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Err(anyhow!("TUN session stopped"));
+            }
+            *up = None;
+        }
         self.push_event(TunEvent::Up(mtu));
         let mut guard = self.up_result.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while guard.is_none() {
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Err(anyhow!("TUN session stopped"));
+            }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 return Err(anyhow!("timed out waiting for Android VpnService TUN"));
@@ -113,18 +147,21 @@ impl TunCoordinator {
                 .unwrap_or_else(|e| e.into_inner());
             guard = g;
         }
-        match guard.take().unwrap() {
-            Ok(()) => {
+        match guard.take() {
+            Some(Ok(())) => {
                 self.alive.store(true, Ordering::SeqCst);
                 Ok(())
             }
-            Err(e) => Err(anyhow!(e)),
+            Some(Err(e)) => Err(anyhow!(e)),
+            None => Err(anyhow!("TUN wait interrupted")),
         }
     }
 
     /// Called by Kotlin after `establish()` yields `tun_fd` (`< 0` signals permission/setup failure).
     pub fn attach_tun_fd(&self, mtu: u32, tun_fd: i32, err_msg: &str) -> Result<()> {
-        let res = if tun_fd < 0 {
+        let res = if self.cancelled.load(Ordering::SeqCst) {
+            Err("TUN session stopped".to_string())
+        } else if tun_fd < 0 {
             Err(if err_msg.is_empty() {
                 "VpnService.Builder.establish() returned null".to_string()
             } else {
@@ -150,11 +187,17 @@ impl TunCoordinator {
     pub fn request_down(&self) {
         self.alive.store(false, Ordering::SeqCst);
         self.hev.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        if self.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
         *self.down_done.lock().unwrap_or_else(|e| e.into_inner()) = false;
         self.push_event(TunEvent::Down);
         let mut guard = self.down_done.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !*guard {
+            if self.cancelled.load(Ordering::SeqCst) {
+                break;
+            }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 break;
@@ -172,34 +215,40 @@ impl TunCoordinator {
         self.down_cv.notify_all();
     }
 
+    /// Wake all pending `request_up`/`request_down` waiters and drop queued events
+    /// without pushing a stale `Exit` (used during restart before stopping the old session).
+    pub fn cancel_pending(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.wake_waiters_and_clear_queue("TUN session stopped", false);
+        self.hev.lock().unwrap_or_else(|e| e.into_inner()).stop();
+    }
+
     pub fn signal_exit(&self) {
         self.alive.store(false, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.wake_waiters_and_clear_queue("TUN session stopped", true);
         self.hev.lock().unwrap_or_else(|e| e.into_inner()).stop();
-        {
-            let mut up = self.up_result.lock().unwrap_or_else(|e| e.into_inner());
-            if up.is_none() {
-                *up = Some(Err("TUN session stopped".to_string()));
-            }
-            self.up_cv.notify_all();
-        }
-        *self.down_done.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        self.down_cv.notify_all();
-        {
-            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.clear();
-            q.push_back(TunEvent::Exit);
-            self.queue_cv.notify_all();
+    }
+
+    /// Non-blocking exit signal for Android UI/Binder callbacks (`onRevoke`, `onDestroy`).
+    pub fn signal_exit_fast(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.wake_waiters_and_clear_queue("TUN session stopped", true);
+        if let Ok(hev) = self.hev.try_lock() {
+            hev.request_quit();
         }
     }
 
     pub fn mark_revoked(&self) {
         self.alive.store(false, Ordering::SeqCst);
-        self.hev.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        self.cancelled.store(true, Ordering::SeqCst);
         *self.up_result.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Err("VPN permission was revoked".to_string()));
         self.up_cv.notify_all();
-        *self.down_done.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        self.down_cv.notify_all();
+        self.wake_waiters_and_clear_queue("VPN permission was revoked", false);
+        self.hev.lock().unwrap_or_else(|e| e.into_inner()).stop();
     }
 
     pub fn is_alive(&self) -> bool {
@@ -274,8 +323,31 @@ mod tests {
         coord.signal_exit();
         assert!(waiter.join().unwrap().is_err());
         assert_eq!(
-            coord.await_event(Duration::from_secs(1)),
+            coord.await_event(Duration::from_millis(200)),
             Some(TunEvent::Exit)
         );
+    }
+
+    #[test]
+    fn cancel_pending_unblocks_up_without_pushing_exit() {
+        let coord = Arc::new(TunCoordinator::new());
+        let c2 = coord.clone();
+        let waiter = std::thread::spawn(move || c2.request_up(1280));
+        assert_eq!(
+            coord.await_event(Duration::from_secs(2)),
+            Some(TunEvent::Up(1280))
+        );
+        coord.cancel_pending();
+        assert!(waiter.join().unwrap().is_err());
+        assert!(coord.await_event(Duration::from_millis(100)).is_none());
+        coord.clear_events();
+        let c3 = coord.clone();
+        let waiter2 = std::thread::spawn(move || c3.request_up(1280));
+        assert_eq!(
+            coord.await_event(Duration::from_secs(2)),
+            Some(TunEvent::Up(1280))
+        );
+        coord.attach_tun_fd(1280, 99, "").unwrap();
+        waiter2.join().unwrap().unwrap();
     }
 }

@@ -38,7 +38,11 @@
   let lastUpd = null;
   let chainDirect = null;
   let favOnly = false;
-  let pingMetaManual = "";
+  let manualPing = null; // { meta, ping, jitter, expiresAt }
+  let lastPhase = "idle";
+  let saveSeq = 0;
+  let pollInFlight = false;
+  let logsInFlight = false;
   let ruleDest = "direct";
   let ruleFilter = "all";
   let dnsCurVal = "";
@@ -92,7 +96,13 @@
     [/too many attempts from this network/i, "ویندسکرایب: از این شبکه تلاش‌های زیادی شده؛ کمی صبر کنید و دوباره امتحان کنید."],
     [/only creates accounts from its official apps/i, "ویندسکرایب روی این شبکه حساب جدید را فقط از برنامه‌های رسمی خودش می‌سازد؛ حساب را در سایت ویندسکرایب بسازید و با هَش یا رمز وارد شوید."],
     [/refused the sign-up/i, "ویندسکرایب ساخت حساب را نپذیرفت (محدودیت سرور یا نام تکراری)؛ بعداً دوباره امتحان کنید."],
-    [/the account hash is not valid/i, "ویندسکرایب: هَش حساب معتبر نیست (حداقل ۳۲ حرف و عدد انگلیسی)."],
+    [/the account hash is not valid/i, "ویندسکرایب: هَش حساب معتبر نیست (۱۶ تا ۱۲۸ کاراکتر مجاز)."],
+    [/official hash login wants a CAPTCHA|HashCaptcha|hash login.*CAPTCHA/i, "ویندسکرایب برای ورود با این هَش رسمی کپچا می‌خواهد؛ کپچای داخل برنامه را حل کنید."],
+    [/strongSwan.*userspace IKEv2|pure-Rust IKEv2/i, "strongSwan نصب نیست؛ از موتور داخلی IKEv2 (فضای کاربری) استفاده شد."],
+    [/ServerCredentials unreachable/i, "دریافت اطلاعات IKEv2 از سرور Windscribe ناموفق بود (ServerCredentials در دسترس نیست)."],
+    [/using cached IKEv2 credentials/i, "اطلاعات IKEv2 از حافظهٔ ذخیره‌شدهٔ قبلی استفاده شد."],
+    [/^stage 1: trying (.+)$/i, (m) => "مرحله ۱: آزمایش " + m[1].trim() + "…"],
+    [/^stage 1: racing (.+)$/i, (m) => "مرحله ۱: مسابقه موازی " + m[1].trim() + "…"],
     [/IKEv2 cannot run through Aether/i, "IKEv2 از داخل اتر کار نمی‌کند؛ برای «اتر + ویندسکرایب» از WireGuard استفاده شد."],
     [/IKEv2 needs the full-system tunnel/i, "IKEv2 فقط در حالت تونل کامل (TUN) کار می‌کند؛ در حالت پروکسی از WireGuard استفاده شد."],
     [/IKEv2 needs strongSwan/i, "IKEv2 به strongSwan نیاز دارد که نصب نیست؛ این بسته‌ها را نصب کنید (Debian/Ubuntu: sudo apt install strongswan-swanctl charon-systemd libcharon-extauth-plugins libcharon-extra-plugins · Fedora: sudo dnf install strongswan · Arch: sudo pacman -S strongswan). فعلاً از WireGuard استفاده شد."],
@@ -102,6 +112,8 @@
     [/IKEv2 could not be prepared/i, "آماده‌سازی IKEv2 برای این سرور ممکن نشد؛ از WireGuard استفاده شد."],
     [/^(wireguard|ikev2) failed \(.*\): connected with (wireguard|ikev2)/i, (m) => (m[1].toLowerCase() === "ikev2" ? "IKEv2" : "WireGuard") + " وصل نشد؛ با " + (m[2].toLowerCase() === "ikev2" ? "IKEv2" : "WireGuard") + " متصل شدیم."],
     [/Windscribe account switched automatically to (.+)/i, (m) => "حساب ویندسکرایب به‌صورت خودکار به «" + m[1] + "» تغییر کرد."],
+    [/the Windscribe account is out of data or disabled: switching account/i, "حساب ویندسکرایب بی‌حجم یا غیرفعال شد؛ در حال سوییچ به حساب بعدی…"],
+    [/this account's session expired; log in again/i, "نشست این حساب منقضی شده؛ دوباره وارد شوید."],
     [/the Windscribe account ran out of data/i, "حجم حساب ویندسکرایب تمام شد؛ در حال رفتن به حساب بعدی…"],
     [/no other Windscribe account has data left/i, "هیچ حساب دیگری با حجم باقی‌مانده وجود ندارد."],
     [/^starting$/, "در حال شروع…"],
@@ -123,7 +135,10 @@
     [/^connecting to Windscribe/, "در حال اتصال به ویندسکرایب…"],
     [/Windscribe did not answer on any WireGuard port/, "ویندسکرایب روی هیچ‌کدام از پورت‌های WireGuard (443، 80، 53، 123، 1194، 65142) پاسخ نداد؛ فیلترینگ یا قطعی شبکه."],
     [/Windscribe did not pass the connection gate/, "ویندسکرایب آزمایش اتصال را پاس نکرد."],
-    [/the IKEv2 SA is gone/, "ویندسکرایب پاسخ نمی‌دهد (نشست IKEv2 قطع شد؛ در حال اتصال مجدد)…"],
+    [/the IKEv2 engine stopped unexpectedly/i, "موتور IKEv2 ناگهان متوقف شد؛ اتصال مجدد…"],
+    [/IKEv2 handshake timed out/i, "زمان هندشیک IKEv2 به پایان رسید؛ اتصال مجدد…"],
+    [/IKEv2 authentication failed/i, "احراز هویت IKEv2 ناموفق بود؛ حساب ویندسکرایب را بررسی کنید."],
+    [/IKEv2 SA is stale|the IKEv2 SA is gone|stopped answering.*IKEv2/i, "ویندسکرایب پاسخ نمی‌دهد (نشست IKEv2 قطع یا کهنه شد؛ در حال اتصال مجدد)…"],
     [/Windscribe stopped answering/, "ویندسکرایب پاسخ نمی‌دهد (هندشیک WireGuard کهنه شد)؛ اتصال مجدد…"],
     [/WireGuard engine stopped unexpectedly/, "موتور WireGuard ناگهان متوقف شد؛ اتصال مجدد…"],
     [/live switch failed, reconnecting/, "سوییچ زنده ناموفق بود؛ اتصال مجدد…"],
@@ -158,7 +173,7 @@
     [/Windscribe: no login is waiting for a CAPTCHA/i, "ورودی در انتظار کپچا نیست؛ دوباره وارد شوید."],
     [/Windscribe: WireGuard key limit/i, "ویندسکرایب: سقف کلیدهای WireGuard حساب پر است."],
     [/Windscribe: free data quota used up/i, "ویندسکرایب: حجم رایگان این ماه تمام شده؛ تا تاریخ ریست صبر کنید یا به Pro ارتقا دهید."],
-    [/Windscribe: network error/i, "ویندسکرایب: خطای شبکه؛ اتصال اینترنت یا فیلترینگ را بررسی کنید (گزینه «ورود از طریق اتر» کمک می‌کند)."],
+    [/Windscribe: network error(?:[:—-]\s*(.+))?/i, (m) => "ویندسکرایب: خطای شبکه؛ اتصال اینترنت یا فیلترینگ را بررسی کنید (گزینه «ورود از طریق اتر» کمک می‌کند)." + (m[1] ? " [" + m[1].trim() + "]" : "")],
     [/Windscribe: not logged in/i, "ابتدا وارد حساب ویندسکرایب شوید."],
     [/Windscribe: API error 500: Missing client authentication/i, "ویندسکرایب: سرور هویت کلاینت را نپذیرفت (خطای ۵۰۰: مقادیر احراز هویت کلاینت وجود ندارد). برنامه را به آخرین نسخه به‌روز کنید."],
     [/Windscribe: API error 1337/i, "ویندسکرایب: نسخهٔ کلاینت پذیرفته نشد (خطای ۱۳۳۷)؛ سپهر را به آخرین نسخه به‌روز کنید."],
@@ -182,7 +197,7 @@
   function msgFa(m) {
     if (!m) return m;
     if (lang !== "fa") {
-      for (const [re, to] of MSG_EN) if (re.test(m)) return to;
+      for (const [re, to] of MSG_EN) if (re.test(m)) return m.replace(re, to);
       return m;
     }
     for (const [re, to] of MSG_FA) {
@@ -190,6 +205,10 @@
       if (x) return typeof to === "function" ? to(x) : to;
     }
     return m;
+  }
+
+  function isInfoNotice(m) {
+    return /switched automatically|Direct Windscribe was unreachable|using cached IKEv2|using WireGuard|userspace IKEv2|connected with (wireguard|ikev2)/i.test(String(m || ""));
   }
 
   // ---- DOM & formatting helpers ----
@@ -227,13 +246,14 @@
   }
 
   let toastTimer = 0;
-  function toast(msg, bad) {
+  function toast(msg, kind) {
     const e = $("toast");
     e.textContent = msgFa(String(msg));
-    e.className = "toast" + (bad ? " bad" : "");
+    const cls = kind === "info" ? " info" : kind ? " bad" : "";
+    e.className = "toast" + cls;
     e.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => (e.hidden = true), 3200);
+    toastTimer = setTimeout(() => (e.hidden = true), 3400);
   }
 
   async function copyText(text) {
@@ -297,6 +317,7 @@
   const MAIN = [
     { k: "kill_switch", i: "o_ks" },
     { k: "anti_webrtc", i: "o_webrtc" },
+    { k: "set_system_proxy", i: "o_sysproxy" },
     { k: "lan_share", i: "o_lan" },
     { k: "auto_reconnect", i: "o_auto" },
     { k: "_bg", i: "o_bg", locked: true },
@@ -453,8 +474,13 @@
   }
 
   function dnsCustom() {
-    const list = $("dns-custom").value.split(/[\s,;]+/).filter(Boolean);
-    if ((list.length && !list.every(validIp)) || list.some((x) => x.includes("/"))) return toast(t("dns_bad"), true);
+    const input = $("dns-custom");
+    const list = input.value.split(/[\s,;]+/).filter(Boolean);
+    if ((list.length && !list.every(validIp)) || list.some((x) => x.includes("/"))) {
+      input.classList.add("bad");
+      return toast(t("dns_bad"), true);
+    }
+    input.classList.remove("bad");
     S.dns_servers = list.slice(0, 4);
     persist();
   }
@@ -648,6 +674,62 @@
     setSeg("ws-clean-path", S.windscribe_direct_clean === false ? "aether" : "direct");
   }
 
+  function exportRulesText() {
+    return JSON.stringify({
+      split_direct_domains: laneList(S, "split_direct_domains"),
+      split_bypass_cidrs: laneList(S, "split_bypass_cidrs"),
+      route_aether_domains: laneList(S, "route_aether_domains"),
+      route_clean_domains: laneList(S, "route_clean_domains"),
+      split_block_domains: laneList(S, "split_block_domains"),
+    }, null, 2);
+  }
+
+  function applyImportedRules(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return 0;
+    const next = {
+      split_direct_domains: [...laneList(S, "split_direct_domains")],
+      split_bypass_cidrs: [...laneList(S, "split_bypass_cidrs")],
+      route_aether_domains: [...laneList(S, "route_aether_domains")],
+      route_clean_domains: [...laneList(S, "route_clean_domains")],
+      split_block_domains: [...laneList(S, "split_block_domains")],
+    };
+    let count = 0;
+    if (text.startsWith("{")) {
+      const obj = JSON.parse(text);
+      const map = [
+        ["split_direct_domains", "direct"],
+        ["split_bypass_cidrs", "direct"],
+        ["route_aether_domains", "aether"],
+        ["route_clean_domains", "clean"],
+        ["split_block_domains", "block"],
+      ];
+      for (const [k, dest] of map) {
+        if (Array.isArray(obj[k])) {
+          for (const v of obj[k]) {
+            const res = applyUnifiedRule(next, String(v), dest);
+            if (res.ok) count++;
+          }
+        }
+      }
+    } else {
+      for (const line of text.split(/\r?\n/)) {
+        const clean = line.trim();
+        if (!clean || clean.startsWith("#")) continue;
+        const m = /^(direct|aether|clean|block|cidr)\s*:\s*(.+)$/i.exec(clean);
+        if (!m) continue;
+        const dest = m[1].toLowerCase() === "cidr" ? "direct" : m[1].toLowerCase();
+        const res = applyUnifiedRule(next, m[2].trim(), dest);
+        if (res.ok) count++;
+      }
+    }
+    if (!count) throw new Error(t("rules_import_bad"));
+    Object.assign(S, next);
+    persist();
+    renderUnifiedRules();
+    return count;
+  }
+
   // ---- Live Updater ----
   const UPD_STAGES = ["checking", "downloading", "verifying", "installing", "ready"];
   const mb = (n) => (n / 1048576).toFixed(1);
@@ -799,8 +881,39 @@
     } catch (e) { toast(String(e), true); }
   }
 
+  function syncWsDnsHint() {
+    const inp = $("in-wsdns");
+    const note = $("ws-dns-warn");
+    if (!inp || !note) return;
+    const v = inp.value.trim();
+    const isVirt = v === "198.18.0.2";
+    note.textContent = t(isVirt ? "ws_dns_warn_virt" : "ws_dns_hint");
+    note.classList.toggle("warn-note", isVirt);
+    inp.classList.toggle("bad", !!(v && !(validIp(v) && !v.includes("/"))));
+  }
+
+  function syncSanitizedInputs(skipFocused) {
+    const setIfIdle = (id, val) => {
+      const e = $(id);
+      if (!e) return;
+      if (skipFocused && document.activeElement === e) return;
+      if (e.value !== val) e.value = val;
+    };
+    setIfIdle("in-port", String(S.bridge_port || 18180));
+    setIfIdle("in-lanpw", S.lan_password || "");
+    setIfIdle("in-ech", S.ech && S.ech !== "auto" ? S.ech : "");
+    setIfIdle("in-wsdns", S.windscribe_dns || "");
+    setIfIdle("in-ws-api-domains", (S.windscribe_api_domains || []).join(", "));
+    const curDns = (S.dns_servers || []).join(",");
+    const opts = [...document.querySelectorAll("#dns-dd-menu .dd-opt")];
+    const known = opts.some((o) => o.dataset.v === curDns && o.dataset.v !== "custom");
+    if (curDns !== "" && !known) setIfIdle("dns-custom", curDns);
+    syncWsDnsHint();
+    refreshEnv();
+  }
+
   // ---- Settings Persistence & Banners ----
-  function writeAll() {
+  function writeAll(skipFocused) {
     document.documentElement.dataset.theme = S.theme || "dark";
     setSeg("seg-mode", S.mode);
     setSeg("seg-routing", S.routing);
@@ -809,9 +922,7 @@
     setSeg("seg-lang", lang);
     renderToggles();
     buildSmart();
-    $("in-port").value = String(S.bridge_port || 18180);
-    $("in-lanpw").value = S.lan_password || "";
-    $("in-ech").value = S.ech && S.ech !== "auto" ? S.ech : "";
+    syncSanitizedInputs(!!skipFocused);
     syncVisibility();
     renderUnifiedRules();
     renderSmart();
@@ -819,7 +930,6 @@
     renderChip();
     $("routing-hint").textContent = S.routing === "tun" ? t("hint_tun") : t("hint_proxy");
     syncRegionTexts();
-    $("in-wsdns").value = S.windscribe_dns || "";
     renderRegions();
     renderWsAccount();
     renderWsLocations();
@@ -836,7 +946,7 @@
     $("region-hint").textContent = w ? t("ws_loc_hint") : S.mode === "chain" ? t("region_hint_chain") : t("region_hint_aether");
   }
 
-  const SNAP_KEYS = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "lan_share", "race", "fragment", "ech", "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "windscribe_location", "windscribe_port", "windscribe_dns", "windscribe_protocol", "dns_servers", "ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains", "windscribe_direct_clean"];
+  const SNAP_KEYS = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "set_system_proxy", "lan_share", "race", "fragment", "ech", "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "windscribe_location", "windscribe_port", "windscribe_dns", "windscribe_protocol", "windscribe_api_domains", "dns_servers", "ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains", "windscribe_direct_clean"];
   function snapshot() {
     return JSON.stringify(SNAP_KEYS.map((k) => S[k]));
   }
@@ -852,9 +962,12 @@
   async function flushSave(skipRouteRefresh) {
     clearTimeout(saveTimer);
     saveTimer = 0;
+    const seq = ++saveSeq;
     try {
       const saved = await invoke("save_settings", { settings: S });
+      if (seq !== saveSeq) return;
       S = saved;
+      syncSanitizedInputs(true);
       refreshLan();
       renderUnifiedRules();
       renderSmart();
@@ -886,6 +999,7 @@
       $("banner-text").textContent = t("reconnect_to_apply");
       $("banner-btn").textContent = t("reconnect");
       $("banner-btn").hidden = false;
+      $("banner-btn").disabled = busy;
       b.hidden = false;
     } else {
       b.hidden = true;
@@ -918,12 +1032,18 @@
     const badge = $("ws-plan");
     setT("ws-plan", pro ? t("ws_plan_pro") : t("ws_plan_free"));
     badge.className = "badge " + (pro ? "pro" : "free");
+    const isDisabled = !!ws.disabled || ws.status === 2 || ws.status === 3;
     const unl = !!ws.unlimited, used = ws.traffic_used || 0, max = ws.traffic_max || 0;
-    $("ws-bar").style.width = unl ? "100%" : max > 0 ? Math.min(100, (used / max) * 100).toFixed(1) + "%" : "0%";
-    $("ws-barwrap").classList.toggle("unl", unl);
-    $("ws-barwrap").classList.toggle("full", !unl && max > 0 && used >= max);
+    $("ws-bar").style.width = isDisabled ? "100%" : unl ? "100%" : max > 0 ? Math.min(100, (used / max) * 100).toFixed(1) + "%" : "0%";
+    $("ws-barwrap").classList.toggle("unl", unl && !isDisabled);
+    $("ws-barwrap").classList.toggle("full", isDisabled || (!unl && max > 0 && used >= max));
     setT("ws-usage", unl ? fmtGB(used) + " / " + t("ws_unlimited") : fmtGB(used) + " / " + fmtGB(max));
-    setT("ws-reset", ws.last_reset ? t("ws_reset") + ": " + ws.last_reset : ws.exhausted ? t("ws_exhausted") : "");
+    setT("ws-reset", isDisabled ? t("ws_disabled") : ws.last_reset ? t("ws_reset") + ": " + ws.last_reset : ws.exhausted ? t("ws_exhausted") : "");
+    const ikeBadge = $("ws-ike-cache");
+    if (ikeBadge) {
+      ikeBadge.hidden = typeof ws.ike_cached !== "boolean";
+      if (!ikeBadge.hidden) ikeBadge.textContent = t(ws.ike_cached ? "ws_ike_cached" : "ws_ike_uncached");
+    }
   }
 
   function wsLoginResult(r) {
@@ -972,12 +1092,15 @@
   function renderWsAccounts() {
     const box = $("ws-accounts");
     box.replaceChildren(...wsAccts.map((a) => {
+      const isDisabled = !!a.disabled || a.status === 2 || a.status === 3;
       const unl = !!a.unlimited, used = a.traffic_used || 0, max = a.traffic_max || 0;
-      const usage = a.invalid ? t("wsa_expired")
+      const usage = isDisabled ? t("wsa_disabled") : a.invalid ? t("wsa_expired")
         : (unl ? fmtGB(used) + " / " + t("ws_unlimited") : fmtGB(used) + " / " + fmtGB(max)) + (a.exhausted ? " · " + t("ws_exhausted") : "");
+      const ikeTag = typeof a.ike_cached === "boolean" ? " · " + t(a.ike_cached ? "ws_ike_cached" : "ws_ike_uncached") : "";
       const meta = el("small", {},
         el("span", { text: [a.plan === "pro" ? t("ws_plan_pro") : t("ws_plan_free"), a.kind === "hashed" ? t("wsa_hashed") : t("wsa_password")].join(" · ") + " · " }),
-        el("bdi", { dir: "ltr", text: usage }));
+        el("bdi", { dir: "ltr", text: usage }),
+        ikeTag ? el("span", { text: ikeTag }) : null);
       const btns = el("div", { class: "acct-btns" },
         a.active ? el("span", { class: "badge pro", text: t("wsa_active") })
           : el("button", { type: "button", class: "btn small", text: t("wsa_use"), onclick: () => wsAccountUse(a.id) }),
@@ -1015,7 +1138,13 @@
   async function wsAccountsRefresh() {
     const b = $("btn-wsa-refresh");
     b.disabled = true;
-    try { const v = await invoke("ws_accounts_refresh"); wsAccts = v.accounts || []; renderWsAccount(); if (v.failed) toast(t("wsa_refresh_failed"), true); }
+    try {
+      const v = await invoke("ws_accounts_refresh");
+      wsAccts = v.accounts || [];
+      if (v.account) wsSet(v.account);
+      renderWsAccount();
+      if (v.failed) toast(t("wsa_refresh_failed"), true);
+    }
     catch (e) { toast(String(e), true); }
     b.disabled = false;
   }
@@ -1025,6 +1154,8 @@
     if (!hash) return toast(t("wsh_fill"), true);
     const via = $("ws-via").checked;
     if (via && !(last && last.stage1 && last.phase === "connected")) return toast(t("ws_via_need"), true);
+    wsFlow = "login";
+    wsNeed2fa = false;
     const btn = $("btn-ws-hash-login");
     btn.disabled = true;
     try { wsLoginResult(await invoke("ws_login_hash", { hash, viaAether: via })); }
@@ -1069,7 +1200,8 @@
   }
 
   // ---- Windscribe CAPTCHA (ASCII digits & slider puzzle) ----
-  const CS_W = 274, CS_KNOB = 32;
+  let csW = 274;
+  const CS_KNOB = 32;
   let csDrag = null;
 
   function wsShowCaptcha(c) {
@@ -1081,6 +1213,7 @@
     setT("ws-captcha-hint", t(ascii ? "ws_captcha_hint" : "ws_captcha_slide"));
     $("ws-captcha-answer").hidden = !ascii;
     $("ws-captcha-answer").value = "";
+    $("ws-captcha-2fa").hidden = wsFlow === "signup" || !wsNeed2fa;
     $("ws-captcha-2fa").value = $("ws-2fa").value;
     $("btn-ws-captcha-ok").hidden = !ascii;
     if (ascii) {
@@ -1136,19 +1269,27 @@
 
   function wsSliderSetup(c) {
     csDrag = null;
+    const wrap = $("ws-captcha");
+    csW = Math.min(274, Math.max(200, ((wrap && wrap.clientWidth) || 300) - 26));
+    $("ws-cs").style.width = csW + "px";
     const bg = $("ws-cs-bg"), pc = $("ws-cs-piece");
     const ready = () => {
-      const k = CS_W / (bg.naturalWidth || CS_W);
-      bg.style.width = CS_W + "px";
+      const k = csW / (bg.naturalWidth || csW);
+      bg.style.width = csW + "px";
       $("ws-cs-pic").style.height = Math.round(bg.naturalHeight * k) + "px";
       pc.style.width = Math.round(pc.naturalWidth * k) + "px";
       pc.style.top = Math.round((c.top || 0) * k) + "px";
       csDrag = { k, left: 0, x0: 0, trail: { x: [], y: [] }, down: false };
       wsSliderReset();
     };
+    const onErr = () => {
+      csDrag = null;
+      toast(t("err_generic"), true);
+    };
     let n = 0;
     const one = () => { if (++n === 2) ready(); };
     bg.onload = one; pc.onload = one;
+    bg.onerror = onErr; pc.onerror = onErr;
     bg.src = "data:image/png;base64," + c.background;
     pc.src = "data:image/png;base64," + c.slider;
   }
@@ -1179,7 +1320,7 @@
     const move = (e) => {
       if (!csDrag || !csDrag.down) return;
       const [x, y] = pos(e), tr = csDrag.trail, n = tr.x.length;
-      wsSliderMove(Math.max(0, Math.min(CS_W - 2 * (CS_KNOB / 2), x - csDrag.x0)));
+      wsSliderMove(Math.max(0, Math.min(csW - CS_KNOB, x - csDrag.x0)));
       if (!n || Math.abs(tr.x[n - 1] - x) > 0.49 || Math.abs(tr.y[n - 1] - y) > 0.49) {
         tr.x.push(x); tr.y.push(y);
         if (tr.x.length > 50) { tr.x.shift(); tr.y.shift(); }
@@ -1248,18 +1389,26 @@
       renderWsLocations();
     });
     const cc = (loc.cc || "").toUpperCase();
-    const row = el("div", { class: "region" + (S.windscribe_location === dc.id ? " sel" : "") + (dc.locked ? " locked" : ""), role: "option" },
+    const sel = S.windscribe_location === dc.id;
+    const loadVal = typeof dc.net_load === "number" && dc.net_load >= 0 ? dc.net_load : null;
+    const loadCls = loadVal == null ? "" : loadVal < 40 ? "low" : loadVal < 75 ? "mid" : "high";
+    const row = el("div", { class: "region" + (sel ? " sel" : "") + (dc.locked ? " locked" : ""), role: "option", tabindex: "0", "aria-selected": sel ? "true" : "false" },
       flagEl(cc),
       el("div", { class: "nm" }, el("span", { text: wsCity(dc) }), el("small", { text: wsCountry(loc) })),
+      loadVal != null ? el("span", { class: "net-load " + loadCls, dir: "ltr", text: t("ws_load_lbl").replace("{n}", String(loadVal)) }) : null,
       dc.pro ? el("span", { class: "pro", text: dc.locked ? "🔒 " + t("ws_pro") : t("ws_pro") }) : null,
       star,
       icon("check", "tick"));
-    row.addEventListener("click", () => {
+    const pick = () => {
       if (dc.locked) return toast(t("ws_locked"), true);
       S.windscribe_location = dc.id;
       persist();
       renderWsLocations();
       renderChip();
+    };
+    row.addEventListener("click", pick);
+    row.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(); }
     });
     return row;
   }
@@ -1279,10 +1428,19 @@
     if (!S) return;
     const ports = (wsInv && wsInv.ports) || WS_PORTS;
     renderWsPorts(ports);
-    setSeg("ws-proto", S.windscribe_protocol || "auto");
-    const canInstall = !!(wsInfo.ike && wsInfo.ike.can_install);
-    setT("ws-proto-hint", (S.windscribe_protocol === "ikev2" || S.windscribe_protocol === "auto") && !wsInfo.strongswan
-      ? (canInstall ? t("wsp_ike_missing_btn") : (wsInfo.install_hint ? t("wsp_ike_missing") + " " + wsInfo.install_hint : t("wsp_ike_missing_nohint"))) : t("wsp_hint"));
+    const proto = S.windscribe_protocol || "auto";
+    setSeg("ws-proto", proto);
+    const ikeReady = !!(wsInfo.ike && wsInfo.ike.ready);
+    setT("ws-proto-hint", (proto === "ikev2" || proto === "auto") && !ikeReady
+      ? t("wsp_ike_fallback_note") : t("wsp_hint"));
+    $("ws-port").classList.toggle("dimmed", proto === "ikev2");
+    setT("ws-port-note", t(proto === "ikev2" ? "ws_port_ikev2_note" : "ws_port_hint"));
+    const modeNote = $("ws-proto-mode-note");
+    if (modeNote) {
+      const mNote = proto !== "ikev2" ? "" : S.mode === "aether_windscribe" ? "wsp_ike_aether_note" : S.routing === "proxy" ? "wsp_ike_proxy_note" : "";
+      modeNote.hidden = !mNote;
+      if (mNote) modeNote.textContent = t(mNote);
+    }
     renderIkeBox();
     const list = $("ws-list"), favBox = $("ws-fav-list");
     if (!isWs(S.mode)) return;
@@ -1304,9 +1462,12 @@
         rows.push(wsRow(loc, dc));
       }
     }
-    const auto = el("div", { class: "region" + (!S.windscribe_location ? " sel" : ""), role: "option" },
+    const autoSel = !S.windscribe_location;
+    const auto = el("div", { class: "region" + (autoSel ? " sel" : ""), role: "option", tabindex: "0", "aria-selected": autoSel ? "true" : "false" },
       flagEl(""), el("div", { class: "nm" }, el("span", { text: t("ws_auto") })), icon("check", "tick"));
-    auto.addEventListener("click", () => { S.windscribe_location = 0; persist(); renderWsLocations(); renderChip(); });
+    const pickAuto = () => { S.windscribe_location = 0; persist(); renderWsLocations(); renderChip(); };
+    auto.addEventListener("click", pickAuto);
+    auto.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pickAuto(); } });
     $("ws-fav-card").hidden = favs.length === 0;
     favBox.replaceChildren(...favs);
     list.replaceChildren(auto, ...(rows.length ? rows : [el("div", { class: "empty", text: "—" })]));
@@ -1325,18 +1486,21 @@
       persist();
       renderRegions();
     });
-    const row = el("div", { class: "region" + (S.region === r.code ? " sel" : ""), role: "option" },
+    const sel = S.region === r.code;
+    const row = el("div", { class: "region" + (sel ? " sel" : ""), role: "option", tabindex: "0", "aria-selected": sel ? "true" : "false" },
       flagEl(r.code),
       el("div", { class: "nm" }, el("span", { text: r.code ? primary : t("auto") }), secondary ? el("small", { text: secondary }) : null),
       r.code ? el("span", { class: "code", text: r.code }) : null,
       r.code ? star : null,
       icon("check", "tick"));
-    row.addEventListener("click", () => {
+    const pick = () => {
       S.region = r.code;
       persist();
       renderRegions();
       renderChip();
-    });
+    };
+    row.addEventListener("click", pick);
+    row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(); } });
     return row;
   }
 
@@ -1369,8 +1533,9 @@
 
   function renderLiveLanes(st) {
     const phase = st ? st.phase : "idle";
+    const isLive = phase !== "idle" && phase !== "error";
     const connected = phase === "connected";
-    const activeMode = st && st.mode ? st.mode : (S && S.mode ? S.mode : "aether");
+    const activeMode = isLive && st && st.mode ? st.mode : (S && S.mode ? S.mode : "aether");
     const hasAether = activeMode !== "windscribe";
     const hasClean = activeMode === "chain" || isWs(activeMode);
     const threeLane = connected
@@ -1439,33 +1604,39 @@
   function renderStatus(st) {
     renderSmart();
     const phase = st ? st.phase : "idle";
+    const isLive = phase !== "idle" && phase !== "error";
+    if (phase !== lastPhase) {
+      lastPhase = phase;
+      manualPing = null;
+    }
     $("hero-cockpit").dataset.phase = phase;
     $("pill").dataset.phase = phase;
     const label = t("st_" + phase);
     setT("state", label);
     setT("pill-text", label);
-    const sw = st && st.switching ? t("sw_" + st.switching) : "";
+    const sw = isLive && st && st.switching ? t("sw_" + st.switching) : "";
     setT("msg", sw || (st && st.message && !["disconnected", "connected"].includes(st.message) ? msgFa(st.message) : ""));
-    if (st && st.notice_seq && st.notice_seq !== lastNoticeSeq) {
-      if (lastNoticeSeq !== 0 || st.notice) toast(st.notice, true);
+    if (st && st.notice_seq && st.notice_seq > lastNoticeSeq) {
+      if (st.notice) toast(st.notice, isInfoNotice(st.notice) ? "info" : true);
       lastNoticeSeq = st.notice_seq;
+      invoke("ack_notice", { seq: st.notice_seq }).catch(() => {});
     }
     const rb = $("btn-rotate");
     rb.hidden = !(st && st.phase === "connected" && st.stage2 && st.mode === "chain");
     rb.disabled = !!(st && st.switching);
     $("sw-row").hidden = $("chip-region").hidden && rb.hidden;
 
-    const on = phase !== "idle" && phase !== "error";
+    const on = isLive;
     setT("btn-connect-label", on ? t("btn_disconnect") : t("btn_connect"));
     $("btn-connect").setAttribute("aria-label", on ? t("btn_disconnect") : t("btn_connect"));
     $("btn-connect").title = on ? t("btn_disconnect") : t("btn_connect");
-    $("seg-routing").classList.toggle("disabled", !!(st && st.attached));
-    const memLocked = on || !!(st && st.attached);
+    $("seg-routing").classList.toggle("disabled", !!(isLive && st && st.attached));
+    const memLocked = on || !!(isLive && st && st.attached);
     $("btn-mem").disabled = memLocked;
     $("btn-mem-warp").disabled = memLocked;
 
     // Topology capsule bar
-    const mode = st && st.mode ? st.mode : (S && S.mode) || "aether";
+    const mode = isLive && st && st.mode ? st.mode : (S && S.mode) || "aether";
     const chain = mode === "chain" || isWs(mode);
     const direct = mode === "windscribe";
     layoutChain(direct);
@@ -1474,23 +1645,23 @@
     const connected = phase === "connected";
     const working = ["connecting", "reconnecting"].includes(phase);
     setNode("n-you", on ? "on" : "");
-    setNode("n-s1", direct ? "off" : connected || (st && st.stage1) ? "on" : working ? "busy" : "");
-    setNode("n-s2", !chain ? "off" : connected || (st && st.stage2) ? "on" : working && st && st.stage1 ? "busy" : "");
+    setNode("n-s1", direct ? "off" : connected || (isLive && st && st.stage1) ? "on" : working ? "busy" : "");
+    setNode("n-s2", !chain ? "off" : connected || (isLive && st && st.stage2) ? "on" : working && st && st.stage1 ? "busy" : "");
     setNode("n-net", connected ? "on" : "");
     setFlow("f-1", connected ? "ok" : working ? "warn" : "");
     setFlow("f-2", connected ? "ok" : working && st && st.stage1 ? "warn" : "");
     setFlow("f-3", connected ? "ok" : "");
     setT("t-you", t("you"));
     setT("t-net", lang === "fa" ? "وب" : "Web");
-    setT("c-you", st && st.tun ? "TUN" : on ? "Proxy" : (S && S.routing === "tun" ? "TUN" : "Proxy"));
-    setT("c-s1", st && st.tactic ? st.tactic : direct ? "—" : "Aether");
+    setT("c-you", isLive ? (st.tun ? "TUN" : "Proxy") : (S && S.routing === "tun" ? "TUN" : "Proxy"));
+    setT("c-s1", isLive && st && st.tactic ? st.tactic : direct ? "—" : "Aether");
     setT("c-s2", isWs(mode)
-      ? (st && st.ws_proto === "ikev2" ? "IKEv2 · " + wsEngineLabel(st) : st && st.ws_port ? "WG " + st.ws_port + " · " + wsEngineLabel(st) : "Windscribe")
-      : chain ? (st && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : "Psiphon") : "—");
+      ? (isLive && st && st.ws_proto === "ikev2" ? "IKEv2 · " + wsEngineLabel(st) : isLive && st && st.ws_port ? "WG " + st.ws_port + " · " + wsEngineLabel(st) : "Windscribe")
+      : chain ? (isLive && st && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : "Psiphon") : "—");
     setT("c-net", connected && st.exit_country ? st.exit_country : "—");
 
     const modeTitle = t("mode_" + mode);
-    const tunLabel = (st ? st.tun : S && S.routing === "tun") ? "TUN" : "Proxy";
+    const tunLabel = (isLive ? st.tun : S && S.routing === "tun") ? "TUN" : "Proxy";
     setT("topo-summary", modeTitle + " · " + tunLabel);
     setT("s-proto-badge", connected && st.ws_proto === "ikev2" ? "IKEv2" : connected && st.ws_port ? "WG :" + st.ws_port : tunLabel);
 
@@ -1508,7 +1679,11 @@
     }
     setT("s-cc-t", code ? (lang === "fa" ? faName(code) : code) : dash);
     cc.title = code;
-    setT("s-ping", connected && st.ping_ms ? st.ping_ms.toFixed(0) + " ms / " + st.jitter_ms.toFixed(0) + " ms" : dash);
+    const mpActive = manualPing && Date.now() < manualPing.expiresAt ? manualPing : null;
+    if (!mpActive) manualPing = null;
+    setT("s-ping", mpActive && mpActive.ping != null
+      ? mpActive.ping.toFixed(0) + " ms / " + (mpActive.jitter || 0).toFixed(0) + " ms"
+      : connected && st.ping_ms ? st.ping_ms.toFixed(0) + " ms / " + st.jitter_ms.toFixed(0) + " ms" : dash);
     setT("s-up-t", connected ? fmtTime(st.uptime_s) : dash);
     setT("s-tactic", connected && st.tactic ? st.tactic : connected && st.ws_engine ? (st.ws_proto === "ikev2" ? "IKEv2" : st.ws_proto === "wireguard" ? "WireGuard" : dash) : dash);
     setT("s-down", connected ? fmtRate(st.down_bps) : dash);
@@ -1516,7 +1691,7 @@
     setT("s-rx", connected ? "Σ " + fmtBytes(st.rx_total) : "");
     setT("s-tx", connected ? "Σ " + fmtBytes(st.tx_total) : "");
     const shim = $("shim");
-    shim.hidden = !(connected && st.tun && st.ws_engine !== "kernel" && st.ws_engine !== "ikev2");
+    shim.hidden = !(connected && st.tun);
     if (!shim.hidden) {
       setT("sh-dns", st.dns_answered);
       setT("sh-ads", st.ads_blocked);
@@ -1526,13 +1701,13 @@
       hist.down.push(st.down_bps); hist.up.push(st.up_bps);
       if (st.ping_ms > 0) hist.ping.push(st.ping_ms);
     } else {
-      hist.down.length = 0; hist.up.length = 0; hist.ping.length = 0; pingMetaManual = "";
+      hist.down.length = 0; hist.up.length = 0; hist.ping.length = 0;
     }
     hist.down = hist.down.slice(-SPARK_N); hist.up = hist.up.slice(-SPARK_N); hist.ping = hist.ping.slice(-SPARK_N);
     drawSpark("sp-down", hist.down);
     drawSpark("sp-up", hist.up);
     drawSpark("sp-ping", hist.ping, 80);
-    if (pingMetaManual) setT("s-ping-meta", pingMetaManual);
+    if (mpActive) setT("s-ping-meta", mpActive.meta);
     else if (hist.ping.length) {
       const avg = hist.ping.reduce((a, b) => a + b, 0) / hist.ping.length;
       const best = Math.min(...hist.ping);
@@ -1544,6 +1719,8 @@
   }
 
   async function poll() {
+    if (pollInFlight) return;
+    pollInFlight = true;
     try {
       last = await invoke("status");
       if (last.phase === "connected" && applied === null) applied = snapshot();
@@ -1551,10 +1728,13 @@
       renderStatus(last);
       if (busy && ["connecting", "connected", "error"].includes(last.phase)) busy = false;
       $("btn-connect").disabled = busy && last.phase === "idle";
+      $("banner-btn").disabled = busy;
     } catch (_) {}
+    finally { pollInFlight = false; }
   }
 
   async function doConnect() {
+    if (busy) return;
     if (isWs(S.mode) && !ws.logged_in) {
       showTab("home");
       renderWsAccount();
@@ -1562,17 +1742,20 @@
     }
     busy = true;
     $("btn-connect").disabled = true;
+    $("banner-btn").disabled = true;
     applied = snapshot();
     clearTimeout(saveTimer);
     saveTimer = 0;
     try {
-      await invoke("connect", { settings: S });
+      const sanitized = await invoke("connect", { settings: S });
+      if (sanitized && typeof sanitized === "object") S = sanitized;
     } catch (e) {
       busy = false;
       applied = null;
       toast(String(e), true);
     }
     $("btn-connect").disabled = false;
+    $("banner-btn").disabled = false;
     await poll();
   }
 
@@ -1618,8 +1801,10 @@
   const LV = { I: "INFO", W: "WARN", E: "ERROR", D: "DEBUG" };
   let logLines = [];
   async function refreshLogs() {
-    try { logLines = await invoke("logs"); } catch (_) { return; }
-    renderLogs();
+    if (logsInFlight) return;
+    logsInFlight = true;
+    try { logLines = await invoke("logs"); renderLogs(); } catch (_) {}
+    finally { logsInFlight = false; }
   }
 
   function renderLogs() {
@@ -1671,12 +1856,15 @@
         const a = r.avg_ms.toFixed(0);
         const b = (r.best_ms != null ? r.best_ms : r.avg_ms).toFixed(0);
         const l = Math.round(r.loss_pct || 0);
-        pingMetaManual = t("ping_meta").replace("{a}", a).replace("{b}", b).replace("{l}", l);
+        const viaKey = r.via === "tunnel" ? "ping_via_tunnel" : r.via === "kernel" ? "ping_via_kernel" : "ping_via_direct";
+        const meta = t("ping_meta_via").replace("{v}", t(viaKey)).replace("{a}", a).replace("{b}", b).replace("{l}", l);
+        manualPing = { meta, ping: r.avg_ms, jitter: r.jitter_ms || 0, expiresAt: Date.now() + 20000 };
         setT("s-ping", a + " ms / " + j + " ms");
-        setT("s-ping-meta", pingMetaManual);
+        setT("s-ping-meta", meta);
       } else {
-        pingMetaManual = t("ping_none");
-        setT("s-ping-meta", pingMetaManual);
+        const meta = t("ping_none");
+        manualPing = { meta, ping: null, jitter: 0, expiresAt: Date.now() + 15000 };
+        setT("s-ping-meta", meta);
       }
     } catch (e) { toast(String(e), true); }
     setT("btn-quick-ping-t", t("ping_quick"));
@@ -1790,10 +1978,28 @@
     $("rule-add").addEventListener("click", addUnifiedRule);
     $("rule-in").addEventListener("keydown", (e) => { if (e.key === "Enter") addUnifiedRule(); });
     $("rule-in").addEventListener("input", () => $("rule-in").classList.remove("bad"));
+    $("btn-rules-export").addEventListener("click", () => {
+      $("rules-io-box").hidden = false;
+      $("rules-io-text").value = exportRulesText();
+      $("rules-io-text").focus();
+    });
+    $("btn-rules-import").addEventListener("click", () => {
+      $("rules-io-box").hidden = false;
+      $("rules-io-text").value = "";
+      $("rules-io-text").focus();
+    });
+    $("btn-rules-copy").addEventListener("click", () => copyText($("rules-io-text").value));
+    $("btn-rules-close").addEventListener("click", () => { $("rules-io-box").hidden = true; });
+    $("btn-rules-apply").addEventListener("click", () => {
+      try {
+        const n = applyImportedRules($("rules-io-text").value);
+        $("rules-io-box").hidden = true;
+        toast(t("rules_imported").replace("{n}", String(n)));
+      } catch (e) { toast(String(e.message || e), true); }
+    });
 
     // Custom accessible DNS dropdown (zero native <select>)
-    $("dns-dd-btn").addEventListener("click", (e) => {
-      e.stopPropagation();
+    const toggleDnsMenu = () => {
       const dd = $("dns-dd"), menu = $("dns-dd-menu");
       const open = menu.hidden;
       menu.hidden = !open;
@@ -1801,12 +2007,40 @@
       if (open) {
         const rect = dd.getBoundingClientRect();
         const menuH = menu.offsetHeight || 220;
-        const flipUp = rect.bottom + menuH + 12 > window.innerHeight && rect.top > menuH + 12;
+        const dockH = window.innerWidth < 780 ? 64 : 0;
+        const flipUp = rect.bottom + menuH + 12 > window.innerHeight - dockH && rect.top > menuH + 12;
         dd.classList.toggle("up", flipUp);
       } else {
         dd.classList.remove("up");
       }
       $("dns-dd-btn").setAttribute("aria-expanded", open ? "true" : "false");
+    };
+    const moveDnsFocus = (dir) => {
+      const opts = [...document.querySelectorAll("#dns-dd-menu .dd-opt")];
+      if (!opts.length) return;
+      const idx = opts.indexOf(document.activeElement);
+      const next = idx < 0 ? (dir > 0 ? 0 : opts.length - 1) : (idx + dir + opts.length) % opts.length;
+      opts[next].focus();
+    };
+    $("dns-dd-btn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleDnsMenu();
+    });
+    $("dns-dd-btn").addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if ($("dns-dd-menu").hidden) toggleDnsMenu();
+        moveDnsFocus(e.key === "ArrowDown" ? 1 : -1);
+      }
+    });
+    $("dns-dd-menu").addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") { e.preventDefault(); moveDnsFocus(1); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); moveDnsFocus(-1); }
+      else if (e.key === "Escape") { e.preventDefault(); closeDnsMenu(); $("dns-dd-btn").focus(); }
+      else if (e.key === "Enter" || e.key === " ") {
+        const opt = e.target.closest(".dd-opt[data-v]");
+        if (opt) { e.preventDefault(); dnsSelectOpt(opt.dataset.v); $("dns-dd-btn").focus(); }
+      }
     });
     $("dns-dd-menu").addEventListener("click", (e) => {
       const opt = e.target.closest(".dd-opt[data-v]");
@@ -1941,24 +2175,56 @@
       setSeg("ws-port", String(S.windscribe_port));
       persist();
     });
+    $("ws-user").addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      if (!$("ws-pass").value) $("ws-pass").focus();
+      else wsLogin();
+    });
     $("ws-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") wsLogin(); });
     $("ws-2fa").addEventListener("keydown", (e) => { if (e.key === "Enter") wsLogin(); });
     $("btn-ws-captcha-ok").addEventListener("click", wsCaptchaOk);
     $("btn-ws-captcha-new").addEventListener("click", wsCaptchaNew);
     $("btn-ws-captcha-cancel").addEventListener("click", wsCaptchaCancel);
     $("ws-captcha-answer").addEventListener("keydown", (e) => { if (e.key === "Enter") wsCaptchaOk(); });
+    $("ws-captcha-2fa").addEventListener("keydown", (e) => { if (e.key === "Enter") wsCaptchaOk(); });
     wsSliderBind();
     $("btn-ws-refresh").addEventListener("click", wsRefresh);
     $("btn-ws-logout").addEventListener("click", wsLogout);
     $("btn-ws-locs").addEventListener("click", () => loadWsLocations(true));
+    $("in-wsdns").addEventListener("input", syncWsDnsHint);
     $("in-wsdns").addEventListener("change", () => {
       const v = $("in-wsdns").value.trim();
+      syncWsDnsHint();
       if (v && !(validIp(v) && !v.includes("/"))) return toast(t("dns_bad"), true);
       S.windscribe_dns = v;
       persist();
     });
+    $("in-ws-api-domains").addEventListener("change", () => {
+      const inp = $("in-ws-api-domains");
+      const raw = inp.value.split(/[\s,;]+/).filter(Boolean);
+      const clean = raw.map(normDomain);
+      if (clean.some((d) => !validLaneDomain(d))) {
+        inp.classList.add("bad");
+        return toast(t("ws_api_domains_bad"), true);
+      }
+      inp.classList.remove("bad");
+      S.windscribe_api_domains = [...new Set(clean)];
+      inp.value = S.windscribe_api_domains.join(", ");
+      persist();
+    });
     $("in-port").addEventListener("input", refreshEnv);
-    $("in-port").addEventListener("change", () => { S.bridge_port = parseInt($("in-port").value, 10) || 18180; persist(); refreshEnv(); });
+    $("in-port").addEventListener("change", () => {
+      const inp = $("in-port");
+      const p = parseInt(inp.value, 10);
+      if (!Number.isInteger(p) || p < 1024 || p > 65535 || String(p) !== inp.value.trim()) {
+        inp.classList.add("bad");
+        return toast(t("port_bad"), true);
+      }
+      inp.classList.remove("bad");
+      S.bridge_port = p;
+      persist();
+      refreshEnv();
+    });
     $("in-lanpw").addEventListener("change", () => { S.lan_password = $("in-lanpw").value; persist(); });
     $("in-ech").addEventListener("change", () => { const v = $("in-ech").value.trim(); S.ech = v === "" ? "auto" : v; persist(); });
     $("btn-copy-env").addEventListener("click", () => copyText(envText));
@@ -1989,9 +2255,10 @@
     wire();
     const boot = await invoke("bootstrap");
     S = boot.settings;
-    ["favorites", "windscribe_favorites", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "dns_servers", "route_aether_domains", "route_clean_domains"].forEach((k) => { if (!Array.isArray(S[k])) S[k] = []; });
+    ["favorites", "windscribe_favorites", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "dns_servers", "route_aether_domains", "route_clean_domains", "windscribe_api_domains"].forEach((k) => { if (!Array.isArray(S[k])) S[k] = []; });
     regions = boot.regions;
     wsSet(boot.windscribe);
+    if (typeof boot.last_notice_seq === "number") lastNoticeSeq = boot.last_notice_seq;
     wsStatusAt = Date.now();
     wsLoadAccounts();
     lang = S.lang === "en" ? "en" : "fa";
@@ -2002,7 +2269,8 @@
     $("env-box").textContent = envText;
     applyLang();
     $("upd-ver").textContent = "v" + boot.version;
-    if (boot.update_busy) { updLock(true); showUpdProgress({ stage: "downloading", percent: 0, downloaded: 0, total: 0, speed_bps: 0 }); }
+    if (boot.update_ready) showUpdProgress({ stage: "ready", percent: 100, downloaded: 0, total: 0, speed_bps: 0 });
+    else if (boot.update_busy) { updLock(true); showUpdProgress({ stage: "downloading", percent: 0, downloaded: 0, total: 0, speed_bps: 0 }); }
     await poll();
     startTimers();
     document.addEventListener("visibilitychange", () => {
@@ -2023,13 +2291,14 @@
         renderIkeBox();
       });
       TAURI.event.listen("settings-changed", async () => {
+        if (saveTimer) return;
         const b = await invoke("bootstrap");
         S = b.settings;
         if (!Array.isArray(S.favorites)) S.favorites = [];
         if (!Array.isArray(S.windscribe_favorites)) S.windscribe_favorites = [];
-        ["split_bypass_cidrs", "split_direct_domains", "split_block_domains", "route_aether_domains", "route_clean_domains", "dns_servers"].forEach((k) => { if (!Array.isArray(S[k])) S[k] = []; });
+        ["split_bypass_cidrs", "split_direct_domains", "split_block_domains", "route_aether_domains", "route_clean_domains", "dns_servers", "windscribe_api_domains"].forEach((k) => { if (!Array.isArray(S[k])) S[k] = []; });
         if (b.windscribe) wsSet(b.windscribe);
-        writeAll();
+        writeAll(true);
         await poll();
       });
     }
@@ -2039,10 +2308,13 @@
   if (window.__SEPEHR_TEST__) {
     window.__SEPEHR_TEST__.api = {
       msgFa,
+      isInfoNotice,
       normDomain,
       validLaneDomain,
       applyUnifiedRule,
       wsEngineLabel,
+      renderStatus,
+      setState: (s) => { S = s; },
       setLang: (l) => { lang = l; },
     };
   }

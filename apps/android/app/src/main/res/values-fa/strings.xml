@@ -11,4 +11,7 @@
     <string name="notif_disconnecting">در حال قطع…</string>
     <string name="notif_error">خطای اتصال</string>
     <string name="notif_idle">قطع</string>
+    <string name="tile_error">خطای اتصال</string>
+    <string name="tile_retrying">خطا · تلاش مجدد…</string>
+    <string name="share_chooser_title">اشتراک‌گذاری با…</string>
 </resources>

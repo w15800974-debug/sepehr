@@ -128,7 +128,7 @@ runs:
       run: |
         KS_FILE="$RUNNER_TEMP/sepehr-release.jks"
         if [ -n "$SEPEHR_KEYSTORE_B64" ] && [ -n "$SEPEHR_KEYSTORE_PASS" ] && [ -n "$SEPEHR_KEY_ALIAS" ]; then
-          printf '%s' "$SEPEHR_KEYSTORE_B64" | base64 -d > "$KS_FILE"
+          printf '%s' "$SEPEHR_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KS_FILE"
           PASS="$SEPEHR_KEYSTORE_PASS"
           ALIAS="$SEPEHR_KEY_ALIAS"
           KPASS="${SEPEHR_KEY_PASS:-$SEPEHR_KEYSTORE_PASS}"
@@ -150,6 +150,7 @@ runs:
         echo "SEPEHR_KEYSTORE_PASS=$PASS" >> "$GITHUB_ENV"
         echo "SEPEHR_KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
         echo "SEPEHR_KEY_PASS=$KPASS" >> "$GITHUB_ENV"
+        echo "SEPEHR_REQUIRE_SIGNING=$REQUIRE_SIGNING" >> "$GITHUB_ENV"
 
     - name: Assemble signed Android APKs
       shell: bash
@@ -175,6 +176,10 @@ runs:
             exit 1
           fi
         done
-        rm -f "${SEPEHR_KEYSTORE_PATH:-}"
         ( cd "$OUT" && sha256sum *.apk > SHA256SUMS-android.txt )
         ls -lh "$OUT"
+
+    - name: Remove temporary signing keystore
+      if: always()
+      shell: bash
+      run: rm -f "$RUNNER_TEMP/sepehr-release.jks"

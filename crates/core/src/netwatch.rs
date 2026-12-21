@@ -54,10 +54,37 @@ enum Poke {
     Resume,
 }
 
-/// `ip -4 monitor route link`: every line is a kernel (rtnetlink) notification.
+/// `ip -4 monitor route link`: ignore empty lines and irrelevant noise (Sepehr TUN, loopback,
+/// multicast/broadcast/local/link-local lines).
 #[cfg(not(target_os = "android"))]
 fn classify_ip_monitor(_state: &mut bool, line: &str) -> Option<Poke> {
-    (!line.trim().is_empty()).then_some(Poke::Net)
+    let t = line.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("local ")
+        || lower.starts_with("deleted local ")
+        || lower.starts_with("broadcast ")
+        || lower.starts_with("deleted broadcast ")
+        || lower.starts_with("multicast ")
+        || lower.starts_with("deleted multicast ")
+        || lower.contains(" table 7777")
+        || lower.contains(" dev lo ")
+        || lower.ends_with(" dev lo")
+        || lower.contains(": lo:")
+        || crate::TUN_IFACES.iter().any(|iface| {
+            lower.contains(&format!(" dev {iface} "))
+                || lower.ends_with(&format!(" dev {iface}"))
+                || lower.contains(&format!(": {iface}:"))
+                || lower.contains(&format!(": {iface}@"))
+        })
+        || lower.contains("fe80::")
+        || lower.contains("ff00::")
+    {
+        return None;
+    }
+    Some(Poke::Net)
 }
 
 /// `busctl monitor` output for logind's `PrepareForSleep(b)`: the header line
@@ -160,7 +187,8 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
         Duration::from_secs(5)
     };
 
-    let mut last_fp = fingerprint();
+    let mut emitted_fp = fingerprint();
+    let mut last_fp = emitted_fp.clone();
     let mut last_wall = SystemTime::now();
     let mut last_mono = Instant::now();
     let mut stable_since = Instant::now();
@@ -183,11 +211,14 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
         last_wall = SystemTime::now();
         last_mono = Instant::now();
         // CLOCK_MONOTONIC stops during suspend on Linux, so wall >> monotonic after a wake.
-        if poke == Some(Poke::Resume) || wall_gap > mono_gap + Duration::from_secs(10) {
+        // Use a 30 s margin so small NTP forward adjustments are ignored.
+        if poke == Some(Poke::Resume) || wall_gap > mono_gap + Duration::from_secs(30) {
+            crate::windscribe::reset_reachability_cache();
             if tx.send(Event::Resumed).await.is_err() {
                 return;
             }
-            last_fp = fingerprint();
+            emitted_fp = fingerprint();
+            last_fp = emitted_fp.clone();
             pending = false;
             continue;
         }
@@ -195,9 +226,12 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
         if fp != last_fp {
             last_fp = fp;
             stable_since = Instant::now();
-            pending = true;
+            // A -> B -> A flap back to the already-emitted fingerprint cancels the pending event.
+            pending = last_fp != emitted_fp;
         } else if pending && stable_since.elapsed() >= Duration::from_secs(3) {
             pending = false;
+            emitted_fp = last_fp.clone();
+            crate::windscribe::reset_reachability_cache();
             if tx.send(Event::NetworkChanged).await.is_err() {
                 return;
             }
@@ -208,6 +242,7 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
 /// Android network/resume watcher driven by `ConnectivityManager` callbacks + sleep detection.
 #[cfg(target_os = "android")]
 pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
+    use tokio::sync::broadcast::error::RecvError;
     let mut rx = android_poke_tx().subscribe();
     let mut last_wall = SystemTime::now();
     let mut last_mono = Instant::now();
@@ -222,8 +257,9 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
             r = rx.recv() => {
-                if r.is_ok() {
-                    net_poked = true;
+                match r {
+                    Ok(()) | Err(RecvError::Lagged(_)) => net_poked = true,
+                    Err(RecvError::Closed) => return,
                 }
             }
         }
@@ -233,18 +269,21 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
         let mono_gap = last_mono.elapsed();
         last_wall = SystemTime::now();
         last_mono = Instant::now();
-        if wall_gap > mono_gap + Duration::from_secs(10) {
+        if wall_gap > mono_gap + Duration::from_secs(30) {
+            crate::windscribe::reset_reachability_cache();
             if tx.send(Event::Resumed).await.is_err() {
                 return;
             }
             pending_since = None;
             continue;
         }
-        if net_poked {
+        if net_poked && pending_since.is_none() {
+            // Debounce from the first callback in a burst.
             pending_since = Some(Instant::now());
         } else if let Some(since) = pending_since {
             if since.elapsed() >= Duration::from_secs(2) {
                 pending_since = None;
+                crate::windscribe::reset_reachability_cache();
                 if tx.send(Event::NetworkChanged).await.is_err() {
                     return;
                 }
@@ -270,6 +309,22 @@ mod tests {
             Some(Poke::Net)
         );
         assert_eq!(classify_ip_monitor(&mut st, "   "), None);
+        assert_eq!(
+            classify_ip_monitor(&mut st, "local 127.0.0.1 dev lo table local"),
+            None
+        );
+        assert_eq!(
+            classify_ip_monitor(&mut st, "default dev sepehr0 table 7777 scope link"),
+            None
+        );
+        assert_eq!(
+            classify_ip_monitor(&mut st, "224.0.0.0/4 dev wlan0"),
+            Some(Poke::Net)
+        );
+        assert_eq!(
+            classify_ip_monitor(&mut st, "multicast ff02::1 dev wlan0"),
+            None
+        );
     }
 
     #[test]

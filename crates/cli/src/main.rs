@@ -25,7 +25,12 @@ USAGE:
   sepehr reset-memory [--warp] wipe the smart memory (memory.json); --warp also resets the WARP identity
   sepehr regions [FILTER]      list the 56 Psiphon exit choices (Automatic + 55 countries)
   sepehr diagnose              run the built-in troubleshooting checks
-  sepehr logs [N]              last N sanitised log lines of the running session
+  sepehr route-test DOMAIN     explain which lane handles DOMAIN with current settings
+  sepehr ping                  run a quick 3-probe latency test (tunnel or direct)
+  sepehr ike-status            show strongSwan / IKEv2 readiness and built-in fallback
+  sepehr install-ike           install strongSwan IKEv2 prerequisites (helper / pkexec)
+  sepehr lan                   show LAN sharing URL, credentials, and QR code
+  sepehr logs [N] [-f]         last N sanitised log lines (-f follows live)
   sepehr env                   print `export` lines for terminals / XFCE
   sepehr bypass CMD [ARGS…]    run one program outside the tunnel (TUN: group 'sepehr'; proxy: no proxy env)
   sepehr settings              print the saved settings
@@ -57,19 +62,26 @@ CONNECT OPTIONS:
   --kill-switch                nftables kill switch (TUN mode)
   --anti-webrtc                refuse STUN/TURN for your user (proxy mode, needs helper)
   --no-iran-bypass             send Iranian sites through the tunnel as well
+  --no-lan-share               disable LAN sharing
   --block-ads                  block ad/tracker domains
+  --no-block-ads               disable ad/tracker blocking
+  --no-kill-switch             disable nftables kill switch
   --fragment                   force TLS ClientHello fragmentation from the start
   --ech [auto|BASE64]          enable Encrypted Client Hello (manual choice only)
+  --no-ech                     disable Encrypted Client Hello
   --split-uid N                (TUN) let this uid bypass the tunnel (repeatable)
   --split-cidr CIDR            (TUN) let this destination bypass the tunnel (repeatable)
   --direct-domain DOMAIN       always connect to this domain (and subdomains) directly (repeatable)
   --block-domain DOMAIN        always refuse this domain (and subdomains) (repeatable)
+  --clear-rules                clear saved custom domain/CIDR/UID split-tunnel rules
   --ai-mode                    AI Mode (v0.6.0): OpenAI, Claude, Gemini, Perplexity, Cursor, Copilot, Grok,
                                Midjourney... use the Clean-IP lane; with two engines everything else
                                leaves through Aether, so the Windscribe/Psiphon quota is kept for them
+  --no-ai-mode                 disable AI Mode
   --aether-defaults            YouTube, Telegram and other heavy daily traffic always leave through Aether
   --aether-domain DOMAIN       always use the fast Aether lane for this domain (repeatable)
   --clean-domain DOMAIN        always use the Clean-IP lane (Windscribe / Psiphon) for this domain (repeatable)
+  --ws-api-domain DOMAIN       extra fallback Windscribe API domain (repeatable, max 16)
   --dns IPV4                   (TUN) resolver for the virtual DNS, e.g. 1.1.1.1 (repeatable, max 4)
   --no-race                    try tactics one by one instead of the parallel race
   --no-reconnect               do not reconnect automatically
@@ -86,7 +98,8 @@ Windscribe account (v0.4.2):
   sepehr windscribe signup [--via-aether]
                                create a hashed (anonymous) account online; shows the CAPTCHA as text and
                                prints the user name, password and hash once
-  sepehr windscribe accounts   saved accounts with plan and data usage (* = active)
+  sepehr windscribe accounts [--refresh]
+                               saved accounts with plan and data usage (* = active; --refresh queries API)
   sepehr windscribe use ID     make a saved account the active one
   sepehr windscribe remove ID  delete a saved account
   sepehr windscribe status     plan, data used / quota, reset date (refreshes from the API)
@@ -127,7 +140,12 @@ async fn real_main() -> Result<i32> {
             Ok(0)
         }
         "diagnose" => diagnose_cmd().await,
-        "logs" => logs(rest.first().and_then(|n| n.parse().ok()).unwrap_or(100)).await,
+        "route-test" => route_test_cmd(rest.first().map(|s| s.as_str())).await,
+        "ping" => ping_cmd().await,
+        "ike-status" => ike_status_cmd(),
+        "install-ike" => install_ike_cmd().await,
+        "lan" => lan_cmd().await,
+        "logs" => logs(rest).await,
         "bypass" => bypass_cmd(rest),
         "env" => {
             let port = Settings::load().bridge_port;
@@ -169,7 +187,9 @@ fn bypass_cmd(args: &[String]) -> Result<i32> {
     if args.is_empty() {
         bail!("usage: sepehr bypass <command> [arguments…]");
     }
-    let tun = std::path::Path::new("/sys/class/net/sepehr0").exists();
+    let tun = sepehr_core::TUN_IFACES
+        .iter()
+        .any(|i| std::path::Path::new(&format!("/sys/class/net/{i}")).exists());
     let mut cmd = if tun {
         let line = format!(
             "exec {}",
@@ -211,7 +231,10 @@ fn bypass_cmd(args: &[String]) -> Result<i32> {
 }
 
 fn parse_connect(args: &[String]) -> Result<(Settings, bool, bool)> {
-    let mut s = Settings::load();
+    parse_connect_from(Settings::load(), args)
+}
+
+fn parse_connect_from(mut s: Settings, args: &[String]) -> Result<(Settings, bool, bool)> {
     let (mut detach, mut save) = (false, false);
     let mut i = 0;
     let val = |i: &mut usize, name: &str| -> Result<String> {
@@ -236,9 +259,13 @@ fn parse_connect(args: &[String]) -> Result<(Settings, bool, bool)> {
                 }
             }
             "--ws-location" => {
-                s.windscribe_location = val(&mut i, "--ws-location")?
+                let id: i64 = val(&mut i, "--ws-location")?
                     .parse()
-                    .map_err(|_| anyhow!("bad location id"))?
+                    .map_err(|_| anyhow!("bad location id"))?;
+                if id < 0 {
+                    bail!("--ws-location must be 0 or positive");
+                }
+                s.windscribe_location = id;
             }
             "--ws-port" => {
                 let p: u16 = val(&mut i, "--ws-port")?
@@ -249,7 +276,25 @@ fn parse_connect(args: &[String]) -> Result<(Settings, bool, bool)> {
                 }
                 s.windscribe_port = p;
             }
-            "--ws-dns" => s.windscribe_dns = val(&mut i, "--ws-dns")?,
+            "--ws-dns" => {
+                let v = val(&mut i, "--ws-dns")?;
+                let ip: std::net::Ipv4Addr = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow!("--ws-dns must be a valid IPv4 address"))?;
+                if ip == std::net::Ipv4Addr::new(198, 18, 0, 2) {
+                    bail!("--ws-dns cannot be 198.18.0.2 (the tunnel's internal virtual resolver)");
+                }
+                s.windscribe_dns = ip.to_string();
+            }
+            "--ws-api-domain" => {
+                let raw = val(&mut i, "--ws-api-domain")?;
+                let d = sepehr_core::config::normalize_domain(&raw);
+                if !sepehr_core::config::valid_domain_rule(&d) {
+                    bail!("--ws-api-domain '{raw}' is not a valid domain");
+                }
+                s.windscribe_api_domains.push(d);
+            }
             "--ws-protocol" => {
                 let v = val(&mut i, "--ws-protocol")?.to_lowercase();
                 if !["auto", "wireguard", "ikev2"].contains(&v.as_str()) {
@@ -287,17 +332,24 @@ fn parse_connect(args: &[String]) -> Result<(Settings, bool, bool)> {
             "--tun" => s.routing = Routing::Tun,
             "--proxy" => s.routing = Routing::Proxy,
             "--port" => {
-                s.bridge_port = val(&mut i, "--port")?
+                let p: u16 = val(&mut i, "--port")?
                     .parse()
-                    .map_err(|_| anyhow!("bad port"))?
+                    .map_err(|_| anyhow!("bad port"))?;
+                if p < 1024 {
+                    bail!("--port must be between 1024 and 65535");
+                }
+                s.bridge_port = p;
             }
             "--no-system-proxy" => s.set_system_proxy = false,
             "--lan-share" => s.lan_share = true,
+            "--no-lan-share" => s.lan_share = false,
             "--lan-password" => s.lan_password = val(&mut i, "--lan-password")?,
             "--kill-switch" => s.kill_switch = true,
+            "--no-kill-switch" => s.kill_switch = false,
             "--anti-webrtc" => s.anti_webrtc = true,
             "--no-iran-bypass" => s.bypass_iran = false,
             "--block-ads" => s.block_ads = true,
+            "--no-block-ads" => s.block_ads = false,
             "--fragment" => s.fragment = true,
             "--ech" => {
                 let next = args.get(i + 1).filter(|a| !a.starts_with("--")).cloned();
@@ -306,19 +358,46 @@ fn parse_connect(args: &[String]) -> Result<(Settings, bool, bool)> {
                 }
                 s.ech = Some(next.unwrap_or_else(|| "auto".into()));
             }
+            "--no-ech" => s.ech = None,
             "--split-uid" => s.split_bypass_uids.push(
                 val(&mut i, "--split-uid")?
                     .parse()
                     .map_err(|_| anyhow!("bad uid"))?,
             ),
-            "--split-cidr" => s.split_bypass_cidrs.push(val(&mut i, "--split-cidr")?),
+            "--split-cidr" => {
+                let c = val(&mut i, "--split-cidr")?;
+                let c = c.trim().to_string();
+                if !sepehr_core::config::valid_cidr(&c) {
+                    bail!("--split-cidr '{c}' is not a valid IPv4 CIDR");
+                }
+                s.split_bypass_cidrs.push(c);
+            }
             "--direct-domain" => s.split_direct_domains.push(val(&mut i, "--direct-domain")?),
             "--block-domain" => s.split_block_domains.push(val(&mut i, "--block-domain")?),
+            "--clear-rules" => {
+                s.split_bypass_uids.clear();
+                s.split_bypass_cidrs.clear();
+                s.split_direct_domains.clear();
+                s.split_block_domains.clear();
+                s.route_aether_domains.clear();
+                s.route_clean_domains.clear();
+            }
             "--ai-mode" => s.ai_mode = true,
+            "--no-ai-mode" => s.ai_mode = false,
             "--aether-defaults" => s.route_aether_defaults = true,
             "--aether-domain" => s.route_aether_domains.push(val(&mut i, "--aether-domain")?),
             "--clean-domain" => s.route_clean_domains.push(val(&mut i, "--clean-domain")?),
-            "--dns" => s.dns_servers.push(val(&mut i, "--dns")?),
+            "--dns" => {
+                let v = val(&mut i, "--dns")?;
+                let ip: std::net::Ipv4Addr = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow!("--dns must be a valid IPv4 address"))?;
+                if s.dns_servers.len() >= 4 {
+                    bail!("--dns accepts at most 4 resolvers");
+                }
+                s.dns_servers.push(ip.to_string());
+            }
             "--no-race" => s.race = false,
             "--no-reconnect" => s.auto_reconnect = false,
             "--detach" => detach = true,
@@ -359,7 +438,7 @@ async fn connect(args: &[String]) -> Result<i32> {
         settings.save()?;
     }
     if detach {
-        return detach_and_wait(args).await;
+        return detach_and_wait(args, &settings).await;
     }
     println!(
         "sepehr {} — mode {:?}, routing {:?}, exit {}",
@@ -424,15 +503,40 @@ async fn connect(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-async fn detach_and_wait(args: &[String]) -> Result<i32> {
+async fn detach_and_wait(args: &[String], settings: &Settings) -> Result<i32> {
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe()?;
     let mut child_args: Vec<String> = vec!["connect".into()];
-    child_args.extend(args.iter().filter(|a| *a != "--detach").cloned());
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--detach" {
+            continue;
+        }
+        if a == "--lan-password" && settings.lan_share {
+            skip_next = true;
+            continue;
+        }
+        child_args.push(a.clone());
+    }
+    if settings.lan_share {
+        child_args.push("--lan-password".into());
+        child_args.push(settings.lan_password.clone());
+        println!(
+            "LAN share password: {}  (user: sepehr, port {})",
+            settings.lan_password,
+            settings.bridge_port.saturating_add(1)
+        );
+    }
     paths::ensure_dir(&paths::data_dir())?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(paths::log_file())?;
     let log2 = log.try_clone()?;
     let mut cmd = std::process::Command::new(exe);
@@ -465,7 +569,7 @@ async fn detach_and_wait(args: &[String]) -> Result<i32> {
                 }
                 match st.phase {
                     Phase::Connected => return Ok(0),
-                    Phase::Error => return Ok(1),
+                    Phase::Error if !settings.auto_reconnect => return Ok(1),
                     _ => {}
                 }
             }
@@ -484,6 +588,15 @@ async fn status(json_out: bool) -> Result<i32> {
             let st: Status = serde_json::from_value(v["status"].clone())?;
             println!("state      : {:?} — {}", st.phase, st.message);
             println!("mode       : {:?} / {:?}", st.mode, st.routing);
+            if st.attached {
+                println!("attached   : yes (pid {})", st.pid);
+            }
+            if !st.switching.is_empty() {
+                println!("switching  : {}", st.switching);
+            }
+            if !st.notice.is_empty() {
+                println!("notice     : {}", st.notice);
+            }
             if st.phase == Phase::Connected {
                 println!(
                     "chain      : stage1 {}{}",
@@ -494,6 +607,17 @@ async fn status(json_out: bool) -> Result<i32> {
                         String::new()
                     }
                 );
+                if !st.smart.is_empty() {
+                    println!(
+                        "lanes      : {}  (direct {} · aether {} · clean {})",
+                        st.smart, st.lane_direct, st.lane_aether, st.lane_clean
+                    );
+                } else {
+                    println!(
+                        "lanes      : direct {} · aether {} · clean {}",
+                        st.lane_direct, st.lane_aether, st.lane_clean
+                    );
+                }
                 println!("tactic     : {}", st.tactic);
                 println!(
                     "exit       : {} ({}) {}",
@@ -515,8 +639,12 @@ async fn status(json_out: bool) -> Result<i32> {
                     );
                 }
                 if st.mode.uses_windscribe() {
+                    let ike_cached = sepehr_core::windscribe::public_view()["ike_cached"]
+                        .as_bool()
+                        .map(|c| if c { "cached" } else { "uncached" })
+                        .unwrap_or("unknown");
                     println!(
-                        "windscribe : {} — {} ({}) on UDP {}",
+                        "windscribe : {} — {} ({}) on UDP {} [{}] (IKEv2 creds: {})",
                         st.ws_location,
                         if st.ws_proto == "ikev2" {
                             "IKEv2"
@@ -524,7 +652,19 @@ async fn status(json_out: bool) -> Result<i32> {
                             "WireGuard"
                         },
                         st.ws_engine,
-                        st.ws_port
+                        st.ws_port,
+                        if st.ws_via_aether {
+                            "via Aether"
+                        } else {
+                            "direct"
+                        },
+                        ike_cached
+                    );
+                }
+                if st.tun {
+                    println!(
+                        "tun shim   : dns {} · ads blocked {} · quic rejected {}",
+                        st.dns_answered, st.ads_blocked, st.quic_rejected
                     );
                 }
                 println!("ping/jitter: {:.0} ms / {:.0} ms", st.ping_ms, st.jitter_ms);
@@ -582,9 +722,17 @@ async fn mode_cmd(m: Option<&str>) -> Result<i32> {
     let mode = m
         .and_then(Mode::parse)
         .ok_or_else(|| anyhow!("usage: sepehr mode aether|chain|windscribe|aether-windscribe"))?;
+    if mode.uses_windscribe() && sepehr_core::windscribe::Stored::load().is_none() {
+        bail!("this mode needs a Windscribe account — run `sepehr windscribe login --user NAME` first");
+    }
     let m = mode.id();
     let r = control::request(json!({"cmd": "mode", "mode": m})).await?;
     if r["ok"] == true {
+        let mut s = Settings::load();
+        s.mode = mode;
+        if let Err(e) = s.save() {
+            eprintln!("warning: could not save mode to settings: {e}");
+        }
         println!("switching to {m} (live) - watch it with `sepehr status`");
         Ok(0)
     } else {
@@ -592,20 +740,59 @@ async fn mode_cmd(m: Option<&str>) -> Result<i32> {
     }
 }
 
+struct TermiosGuard {
+    fd: libc::c_int,
+    orig: libc::termios,
+}
+
+impl TermiosGuard {
+    fn disable_echo() -> Option<Self> {
+        let fd = libc::STDIN_FILENO;
+        let mut orig = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `fd` is stdin and `orig` is a valid buffer for `termios`.
+        let orig = unsafe {
+            if libc::tcgetattr(fd, orig.as_mut_ptr()) != 0 {
+                return None;
+            }
+            orig.assume_init()
+        };
+        let mut raw = orig;
+        raw.c_lflag &= !libc::ECHO;
+        // SAFETY: `raw` was initialized by `tcgetattr`.
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+            return None;
+        }
+        Some(Self { fd, orig })
+    }
+}
+
+impl Drop for TermiosGuard {
+    fn drop(&mut self) {
+        // SAFETY: restores the original terminal attributes captured on construction.
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+        }
+    }
+}
+
 fn read_secret(prompt: &str, hide: bool) -> Result<String> {
     use std::io::{BufRead, IsTerminal, Write};
     let tty = std::io::stdin().is_terminal();
-    if tty {
+    let _guard = if tty {
         eprint!("{prompt}");
         let _ = std::io::stderr().flush();
         if hide {
-            let _ = std::process::Command::new("stty").arg("-echo").status();
+            TermiosGuard::disable_echo()
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     let mut line = String::new();
     let r = std::io::stdin().lock().read_line(&mut line);
+    drop(_guard);
     if tty && hide {
-        let _ = std::process::Command::new("stty").arg("echo").status();
         eprintln!();
     }
     r?;
@@ -613,11 +800,13 @@ fn read_secret(prompt: &str, hide: bool) -> Result<String> {
 }
 
 async fn ws_api_for(via_aether: bool) -> sepehr_core::windscribe::Api {
-    let bridge = sepehr_core::control::attached_status()
+    let settings = Settings::load();
+    let stage1 = sepehr_core::control::attached_status()
         .await
-        .filter(|st| st.phase == Phase::Connected)
-        .and_then(|st| st.bridge.parse::<std::net::SocketAddr>().ok());
-    sepehr_core::windscribe::Api::for_bridge(via_aether, bridge)
+        .filter(|st| st.phase == Phase::Connected && st.stage1 && st.mode != Mode::Windscribe)
+        .and_then(|st| st.stage1_addr.parse::<std::net::SocketAddr>().ok());
+    sepehr_core::windscribe::Api::for_bridge(via_aether, stage1)
+        .with_extra_domains(&settings.windscribe_api_domains)
 }
 
 fn print_ws_status() {
@@ -649,6 +838,7 @@ async fn windscribe_cmd(args: &[String]) -> Result<i32> {
         rest.iter()
             .position(|a| a == f)
             .and_then(|i| rest.get(i + 1))
+            .filter(|v| !v.starts_with("--"))
             .cloned()
     };
     match sub {
@@ -739,14 +929,18 @@ async fn windscribe_cmd(args: &[String]) -> Result<i32> {
                 .map(|s| s.info.is_premium)
                 .unwrap_or(false);
             for l in &inv.locations {
-                if let Some(q) = &q {
-                    if !l.name.to_lowercase().contains(q)
-                        && !l.country_code.to_lowercase().contains(q)
-                    {
-                        continue;
-                    }
-                }
+                let loc_match = q.as_ref().map(|q| {
+                    l.name.to_lowercase().contains(q) || l.country_code.to_lowercase().contains(q)
+                });
                 for d in l.datacenters.iter().filter(|d| d.status != 0) {
+                    if let Some(q) = &q {
+                        if !loc_match.unwrap_or(false)
+                            && !d.city.to_lowercase().contains(q)
+                            && !d.nick.to_lowercase().contains(q)
+                        {
+                            continue;
+                        }
+                    }
                     println!(
                         "{:>5}  {:<2}  {:<22} {} ({}){}",
                         d.id,
@@ -769,17 +963,59 @@ async fn windscribe_cmd(args: &[String]) -> Result<i32> {
             Ok(0)
         }
         "login-hash" => {
-            let hash = match std::env::var("SEPEHR_WS_HASH") {
+            let raw_hash = match std::env::var("SEPEHR_WS_HASH") {
                 Ok(h) if !h.is_empty() => h,
                 _ => read_secret("Account hash: ", true)?,
             };
-            ws_api_for(flag("--via-aether"))
-                .await
-                .login_hash(&hash)
-                .await
-                .map_err(|e| anyhow!("{e}"))?;
-            print_ws_status();
-            Ok(0)
+            let hash = ws::normalize_account_hash(&raw_hash);
+            if !ws::valid_account_hash(&hash) {
+                bail!("Windscribe: the account hash is not valid (16 to 128 allowed characters)");
+            }
+            let official = ws::official_hash(&hash).unwrap_or_else(|| hash.clone());
+            let api = ws_api_for(flag("--via-aether")).await;
+            let mut preset_answer = std::env::var("SEPEHR_WS_CAPTCHA")
+                .ok()
+                .filter(|a| !a.is_empty());
+            let mut step = api.login_hash_begin(&hash).await;
+            let mut captchas = 0;
+            loop {
+                match step {
+                    Ok(ws::LoginStep::Done(_)) => {
+                        print_ws_status();
+                        return Ok(0);
+                    }
+                    Ok(ws::LoginStep::Captcha { ticket, wrong }) => {
+                        captchas += 1;
+                        if captchas > 5 {
+                            bail!("Windscribe: too many CAPTCHA attempts, try again later");
+                        }
+                        let ws::Challenge::Ascii { art } = &ticket.challenge else {
+                            bail!("{}", ws::WsError::HashCaptcha);
+                        };
+                        if wrong {
+                            eprintln!("The CAPTCHA answer was wrong; here is a new one.");
+                        }
+                        let answer = match preset_answer.take() {
+                            Some(a) => a,
+                            None => {
+                                eprintln!("\nWindscribe wants a CAPTCHA:\n\n{art}\n");
+                                read_secret("Type the digits above: ", false)?
+                            }
+                        };
+                        if answer.trim().is_empty() {
+                            bail!("no CAPTCHA answer entered");
+                        }
+                        let sol = ws::Solution {
+                            answer,
+                            ..Default::default()
+                        };
+                        step = api
+                            .login_solve((&official, &official, ""), &ticket, &sol)
+                            .await;
+                    }
+                    Err(e) => bail!("{e}"),
+                }
+            }
         }
         "signup" => {
             let api = ws_api_for(flag("--via-aether")).await;
@@ -825,6 +1061,12 @@ async fn windscribe_cmd(args: &[String]) -> Result<i32> {
             }
         }
         "accounts" => {
+            if flag("--refresh") {
+                let failed = sepehr_core::wsaccounts::refresh_all(&ws_api_for(false).await).await;
+                if failed > 0 {
+                    eprintln!("warning: could not refresh {failed} account(s)");
+                }
+            }
             let v = sepehr_core::wsaccounts::public_list();
             let list = v["accounts"].as_array().cloned().unwrap_or_default();
             if list.is_empty() {
@@ -844,6 +1086,17 @@ async fn windscribe_cmd(args: &[String]) -> Result<i32> {
                         gb(a["traffic_max"].as_i64().unwrap_or(0))
                     )
                 };
+                let disabled = a["disabled"].as_bool().unwrap_or(false)
+                    || matches!(a["status"].as_i64(), Some(2 | 3));
+                let tag = if disabled {
+                    "  [disabled]"
+                } else if a["invalid"].as_bool().unwrap_or(false) {
+                    "  [session expired]"
+                } else if a["exhausted"].as_bool().unwrap_or(false) {
+                    "  [no data left]"
+                } else {
+                    ""
+                };
                 println!(
                     "{} {}  {:<20} {:<7} {:<6} {}{}",
                     if a["active"].as_bool().unwrap_or(false) {
@@ -856,13 +1109,7 @@ async fn windscribe_cmd(args: &[String]) -> Result<i32> {
                     a["kind"].as_str().unwrap_or(""),
                     a["plan"].as_str().unwrap_or(""),
                     usage,
-                    if a["invalid"].as_bool().unwrap_or(false) {
-                        "  [session expired]"
-                    } else if a["exhausted"].as_bool().unwrap_or(false) {
-                        "  [no data left]"
-                    } else {
-                        ""
-                    }
+                    tag
                 );
             }
             Ok(0)
@@ -1000,21 +1247,323 @@ async fn disconnect() -> Result<i32> {
     Ok(0)
 }
 
+fn fa_country_name(code: &str) -> &'static str {
+    match code {
+        "" => "خودکار",
+        "AL" => "آلبانی",
+        "AM" => "ارمنستان",
+        "BA" => "بوسنی و هرزگوین",
+        "BY" => "بلاروس",
+        "GE" => "گرجستان",
+        "ID" => "اندونزی",
+        "KZ" => "قزاقستان",
+        "MK" => "مقدونیه شمالی",
+        "RU" => "روسیه",
+        "SI" => "اسلوونی",
+        "AE" => "امارات",
+        "AR" => "آرژانتین",
+        "AT" => "اتریش",
+        "AU" => "استرالیا",
+        "BE" => "بلژیک",
+        "BG" => "بلغارستان",
+        "BR" => "برزیل",
+        "CA" => "کانادا",
+        "CH" => "سوئیس",
+        "CL" => "شیلی",
+        "CO" => "کلمبیا",
+        "CY" => "قبرس",
+        "CZ" => "چک",
+        "DE" => "آلمان",
+        "DK" => "دانمارک",
+        "EE" => "استونی",
+        "ES" => "اسپانیا",
+        "FI" => "فنلاند",
+        "FR" => "فرانسه",
+        "GB" => "بریتانیا",
+        "GR" => "یونان",
+        "HK" => "هنگ‌کنگ",
+        "HR" => "کرواسی",
+        "HU" => "مجارستان",
+        "IE" => "ایرلند",
+        "IL" => "فلسطین اشغالی",
+        "IN" => "هند",
+        "IS" => "ایسلند",
+        "IT" => "ایتالیا",
+        "JP" => "ژاپن",
+        "KR" => "کره جنوبی",
+        "LT" => "لیتوانی",
+        "LU" => "لوکزامبورگ",
+        "LV" => "لتونی",
+        "MD" => "مولداوی",
+        "MX" => "مکزیک",
+        "MY" => "مالزی",
+        "NL" => "هلند",
+        "NO" => "نروژ",
+        "NZ" => "نیوزیلند",
+        "PH" => "فیلیپین",
+        "PL" => "لهستان",
+        "PT" => "پرتغال",
+        "RO" => "رومانی",
+        "RS" => "صربستان",
+        "SE" => "سوئد",
+        "SG" => "سنگاپور",
+        "SK" => "اسلواکی",
+        "TH" => "تایلند",
+        "TR" => "ترکیه",
+        "TW" => "تایوان",
+        "UA" => "اوکراین",
+        "US" => "آمریکا",
+        "VN" => "ویتنام",
+        "ZA" => "آفریقای جنوبی",
+        _ => "",
+    }
+}
+
+fn norm_search(s: &str) -> String {
+    s.to_lowercase()
+        .replace('ي', "ی")
+        .replace('ك', "ک")
+        .replace(['\u{200c}', '\u{200f}'], "")
+}
+
 fn regions_cmd(filter: Option<&str>) {
-    let f = filter.map(|s| s.to_ascii_lowercase());
+    let f = filter.map(norm_search);
     for (code, name, flag) in regions::all() {
+        let display_code = if code.is_empty() { "auto" } else { code };
+        let fa = fa_country_name(code);
         if let Some(f) = &f {
-            if !code.to_ascii_lowercase().contains(f) && !name.to_ascii_lowercase().contains(f) {
+            if !display_code.to_ascii_lowercase().contains(f)
+                && !norm_search(name).contains(f)
+                && !norm_search(fa).contains(f)
+            {
                 continue;
             }
         }
-        println!(
-            "{:<5}{} {}",
-            if code.is_empty() { "auto" } else { code },
-            flag,
-            name
-        );
+        println!("{:<5}{} {}", display_code, flag, name);
     }
+}
+
+async fn route_test_cmd(domain: Option<&str>) -> Result<i32> {
+    let dom = domain.ok_or_else(|| anyhow!("usage: sepehr route-test <domain>"))?;
+    let s = Settings::load();
+    let mode = control::attached_status()
+        .await
+        .filter(|st| st.phase == Phase::Connected)
+        .map(|st| st.mode)
+        .unwrap_or(s.mode);
+    let exp = sepehr_core::routes::RouteIndex::from_settings(&s)
+        .explain_domain(dom, mode)
+        .ok_or_else(|| anyhow!("invalid domain '{dom}'"))?;
+    println!("domain : {}", exp.domain);
+    println!("mode   : {}", mode.id());
+    println!("lane   : {}", exp.lane);
+    println!("verdict: {}", exp.verdict);
+    println!("rule   : {}", exp.rule);
+    if !exp.has_aether_lane {
+        println!("note   : single-engine mode; Aether/Clean rules share the active engine");
+    }
+    Ok(0)
+}
+
+async fn ping_cmd() -> Result<i32> {
+    let bridge: Option<std::net::SocketAddr> = control::attached_status()
+        .await
+        .filter(|st| st.phase == Phase::Connected)
+        .and_then(|st| st.bridge.parse().ok());
+    let via = if bridge.is_some() { "tunnel" } else { "direct" };
+    let mut samples: Vec<Option<f64>> = Vec::with_capacity(3);
+    for i in 0..3 {
+        let s = match bridge {
+            Some(addr) => sepehr_core::engine::ping_ms(addr).await,
+            None => sepehr_core::engine::ping_direct().await,
+        };
+        samples.push(s);
+        match s {
+            Some(ms) => println!("probe {} ({via}): {ms:.1} ms", i + 1),
+            None => println!("probe {} ({via}): timeout", i + 1),
+        }
+        if i < 2 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+    if let Some((avg, jitter, loss)) = diagnose::summarize_pings(&samples) {
+        let ok = samples.iter().any(|x| x.is_some());
+        if ok {
+            let best = samples
+                .iter()
+                .flatten()
+                .copied()
+                .reduce(f64::min)
+                .unwrap_or(avg);
+            println!(
+                "summary: avg {avg:.1} ms · best {best:.1} ms · jitter {jitter:.1} ms · loss {loss:.0}%"
+            );
+            Ok(0)
+        } else {
+            println!("summary: no reply (loss {loss:.0}%)");
+            Ok(1)
+        }
+    } else {
+        Ok(1)
+    }
+}
+
+fn ike_status_cmd() -> Result<i32> {
+    let r = sepehr_core::ikesetup::readiness();
+    let userspace = sepehr_core::wsproto::ike_engine_available();
+    println!(
+        "strongswan installed : {}",
+        if r.installed { "yes" } else { "no" }
+    );
+    println!(
+        "strongswan ready     : {}",
+        if r.ready { "yes" } else { "no" }
+    );
+    if !r.missing.is_empty() {
+        println!("missing              : {}", r.missing.join(", "));
+    }
+    println!(
+        "package manager      : {}",
+        r.manager.map(|m| m.id()).unwrap_or("none")
+    );
+    println!(
+        "can auto-install     : {}",
+        if r.can_install { "yes" } else { "no" }
+    );
+    println!(
+        "userspace fallback   : {}",
+        if userspace { "yes" } else { "no" }
+    );
+    Ok(0)
+}
+
+async fn install_ike_cmd() -> Result<i32> {
+    println!("installing strongSwan IKEv2 prerequisites…");
+    let via = sepehr_core::ikesetup::install().await?;
+    println!("installed via {via}");
+    Ok(0)
+}
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a.max(1)
+}
+
+/// Decode `qrcode` crate SVG (`viewBox="0 0 W H"` + `M{x} {y}h{w}v{h}`) into a compact Unicode QR.
+fn qr_svg_to_ascii(svg: &str) -> Option<String> {
+    let vb_pos = svg.find("viewBox=\"")?;
+    let vb_rest = &svg[vb_pos + 9..];
+    let vb_end = vb_rest.find('"')?;
+    let nums: Vec<usize> = vb_rest[..vb_end]
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    if nums.len() != 4 || nums[2] == 0 || nums[3] == 0 {
+        return None;
+    }
+    let (w, h) = (nums[2], nums[3]);
+    let d_pos = svg.find(" d=\"")?;
+    let d_rest = &svg[d_pos + 4..];
+    let d_end = d_rest.find('"')?;
+    let path = &d_rest[..d_end];
+
+    let mut rects: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut step = gcd_usize(w, h);
+    let mut rest = path;
+    while let Some(m) = rest.find('M') {
+        rest = &rest[m + 1..];
+        let sp = rest.find(' ')?;
+        let x: usize = rest[..sp].parse().ok()?;
+        rest = &rest[sp + 1..];
+        let hp = rest.find('h')?;
+        let y: usize = rest[..hp].parse().ok()?;
+        rest = &rest[hp + 1..];
+        let vp = rest.find('v')?;
+        let rw: usize = rest[..vp].parse().ok()?;
+        rest = &rest[vp + 1..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let rh: usize = rest[..end].parse().ok()?;
+        rest = &rest[end..];
+        if rw > 0 && rh > 0 {
+            step = gcd_usize(step, rw);
+            step = gcd_usize(step, rh);
+            rects.push((x, y, rw, rh));
+        }
+    }
+    if rects.is_empty() {
+        return None;
+    }
+    let gw = w / step;
+    let gh = h / step;
+    if gw > 200 || gh > 200 {
+        return None;
+    }
+    let mut grid = vec![vec![false; gw]; gh];
+    for (x, y, rw, rh) in rects {
+        let (x0, y0) = (x / step, y / step);
+        let (x1, y1) = (((x + rw) / step).min(gw), ((y + rh) / step).min(gh));
+        for row in grid.iter_mut().take(y1).skip(y0) {
+            for cell in row.iter_mut().take(x1).skip(x0) {
+                *cell = true;
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut y = 0;
+    while y < gh {
+        for x in 0..gw {
+            let top = grid[y][x];
+            let bot = if y + 1 < gh { grid[y + 1][x] } else { false };
+            out.push(match (top, bot) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+        out.push('\n');
+        y += 2;
+    }
+    Some(out)
+}
+
+async fn lan_cmd() -> Result<i32> {
+    let s = Settings::load();
+    let active_pw = if !s.lan_password.trim().is_empty() {
+        s.lan_password.clone()
+    } else {
+        String::new()
+    };
+    let info = sepehr_core::lan::info(s.bridge_port, &active_pw);
+    if info.ip.is_empty() {
+        bail!("no LAN IPv4 address found; connect to a local network or hotspot");
+    }
+    println!(
+        "LAN sharing : {}",
+        if s.lan_share {
+            "enabled"
+        } else {
+            "disabled (run with --lan-share)"
+        }
+    );
+    println!("address     : {}:{}", info.ip, info.port);
+    println!("user        : {}", info.user);
+    if active_pw.is_empty() {
+        println!("password    : (not saved; generated on `sepehr connect --lan-share`)");
+        return Ok(0);
+    }
+    println!("password    : {}", info.password);
+    println!("url         : {}", info.url);
+    if let Some(qr) = qr_svg_to_ascii(&info.qr_svg) {
+        println!("\n{qr}");
+    }
+    Ok(0)
 }
 
 async fn diagnose_cmd() -> Result<i32> {
@@ -1037,15 +1586,47 @@ async fn diagnose_cmd() -> Result<i32> {
     Ok(if r.all_ok() { 0 } else { 1 })
 }
 
-async fn logs(n: usize) -> Result<i32> {
-    let v = control::request(json!({"cmd": "logs", "n": n})).await?;
-    for l in v["logs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|l| l.as_str())
-    {
+async fn logs(args: &[String]) -> Result<i32> {
+    let follow = args.iter().any(|a| a == "-f" || a == "--follow");
+    let n = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100usize);
+    let fetch = |limit: usize| async move {
+        let v = control::request(json!({"cmd": "logs", "n": limit})).await?;
+        let lines: Vec<String> = v["logs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.as_str().map(String::from))
+            .collect();
+        Ok::<Vec<String>, anyhow::Error>(lines)
+    };
+    let mut prev = fetch(n).await?;
+    for l in &prev {
         println!("{l}");
+    }
+    if !follow {
+        return Ok(0);
+    }
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    loop {
+        tokio::select! {
+            _ = sigint.recv() => break,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                if let Ok(cur) = fetch(n.max(200)).await {
+                    let overlap = (0..=prev.len().min(cur.len()))
+                        .rev()
+                        .find(|&k| prev[prev.len() - k..] == cur[..k])
+                        .unwrap_or(0);
+                    for l in &cur[overlap..] {
+                        println!("{l}");
+                    }
+                    prev = cur;
+                }
+            }
+        }
     }
     Ok(0)
 }
@@ -1056,6 +1637,10 @@ mod tests {
 
     fn a(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn parse_connect(args: &[String]) -> Result<(Settings, bool, bool)> {
+        super::parse_connect_from(Settings::default(), args)
     }
 
     #[test]
@@ -1162,5 +1747,36 @@ mod tests {
         let (c, _, _) = parse_connect(&a(&["--ws-clean-path", "aether"])).unwrap();
         assert!(!c.windscribe_direct_clean);
         assert!(parse_connect(&a(&["--ws-clean-path", "bogus"])).is_err());
+    }
+
+    #[test]
+    fn v0110_new_flags_and_validation() {
+        let (s, _, _) = parse_connect(&a(&[
+            "--ai-mode",
+            "--no-ai-mode",
+            "--block-ads",
+            "--no-block-ads",
+            "--kill-switch",
+            "--no-kill-switch",
+            "--ech",
+            "--no-ech",
+            "--lan-share",
+            "--no-lan-share",
+            "--ws-api-domain",
+            "Mirror.Example.COM",
+        ]))
+        .unwrap();
+        assert!(!s.ai_mode && !s.block_ads && !s.kill_switch && s.ech.is_none() && !s.lan_share);
+        assert_eq!(s.windscribe_api_domains, vec!["mirror.example.com"]);
+        assert!(parse_connect(&a(&["--ws-dns", "not-an-ip"])).is_err());
+        assert!(parse_connect(&a(&["--ws-dns", "198.18.0.2"])).is_err());
+        assert!(parse_connect(&a(&["--dns", "999.1.1.1"])).is_err());
+        assert!(parse_connect(&a(&["--port", "80"])).is_err());
+        assert!(parse_connect(&a(&["--split-cidr", "bad-cidr"])).is_err());
+        assert!(parse_connect(&a(&["--ws-location", "-1"])).is_err());
+        assert!(qr_svg_to_ascii(
+            r##"<svg viewBox="0 0 2 2"><rect x="0" y="0" width="2" height="2" fill="#fff"/><path fill="#000" d="M0 0h1v1H0V0M1 1h1v1H1V1"/></svg>"##
+        )
+        .is_some());
     }
 }

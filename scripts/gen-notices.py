@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """THIRD_PARTY_NOTICES.md: engines (pinned commits) + every Rust crate with its license (cargo metadata)."""
-import json, subprocess, sys, pathlib
+import json, os, subprocess, sys, pathlib
 inp = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path("dist-in")
+aether_ver = os.environ.get("AETHER_TAG", "v2.4.0").lstrip("v")
 def commit(n):
     p = inp / n
     return p.read_text().strip() if p.exists() else "unknown"
@@ -12,7 +13,7 @@ out = ["# Third-party notices", "",
  "Sepehr itself is MIT licensed. It bundles and runs the following programs, built from source in CI, and links the Rust crates listed below.", "",
  "## Bundled engines", "",
  "| Component | License | Source (pinned) |", "|---|---|---|",
- f"| Aether 2.4.0 (CluvexStudio) | MIT | https://github.com/CluvexStudio/Aether @ `{commit('aether.commit')}` (includes vendored quiche, BSD-2-Clause) |",
+ f"| Aether {aether_ver} (CluvexStudio) | MIT | https://github.com/CluvexStudio/Aether @ `{commit('aether.commit')}` (includes vendored quiche, BSD-2-Clause) |",
  f"| psiphon-tunnel-core, ConsoleClient (CluvexStudio fork, branch `shirokhorshid`) | GPL-3.0 | https://github.com/CluvexStudio/psiphon-tunnel-core @ `{commit('psiphon.commit')}` |",
  f"| hev-socks5-tunnel (heiher) | MIT | https://github.com/heiher/hev-socks5-tunnel @ `{commit('hev.commit')}` |", "",
  "psiphon-tunnel-core is GPL-3.0: it runs as a separate process (`/usr/libexec/sepehr/psiphon-tunnel-core`) and its complete corresponding source is the repository and commit above.", "",

@@ -52,11 +52,12 @@ pub struct UpdateInfo {
 
 // ------------------------------------------------------------- versions --
 
-/// `v1.2.3`, `1.2.3-rc1` -> `(1, 2, 3, is_prerelease)`.
+/// `v1.2.3`, `1.2.3-rc1`, `1.2.3+build-1` -> `(1, 2, 3, is_prerelease)`.
 pub fn parse_version(v: &str) -> Option<(u64, u64, u64, bool)> {
     let v = v.trim().trim_start_matches(['v', 'V']);
-    let pre = v.contains('-');
-    let core = v.split(['-', '+']).next().unwrap_or("");
+    let no_build = v.split('+').next().unwrap_or("");
+    let pre = no_build.contains('-');
+    let core = no_build.split('-').next().unwrap_or("");
     let mut it = core.split('.');
     let a = it.next()?.parse().ok()?;
     let b = it.next().unwrap_or("0").parse().ok()?;
@@ -124,19 +125,23 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-pub fn sha256_file(path: &Path) -> Result<String> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
+/// Compute the SHA-256 hex digest of any reader (used to hash an already-open file descriptor).
+pub fn sha256_reader(mut r: impl std::io::Read) -> Result<String> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     loop {
-        let n = f.read(&mut buf)?;
+        let n = r.read(&mut buf)?;
         if n == 0 {
             break;
         }
         h.update(&buf[..n]);
     }
     Ok(hex(&h.finalize()))
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let f = std::fs::File::open(path)?;
+    sha256_reader(f)
 }
 
 /// `sha256sum` output: `<hex>  <name>` or `<hex> *<name>` (a leading `./` is ignored).
@@ -435,15 +440,22 @@ pub fn open_package(path: &str, name: &str, caller_uid: u32) -> Result<std::fs::
         bail!("the file name does not match the package name");
     }
     let parent = p.parent().ok_or_else(|| anyhow!("no parent directory"))?;
-    let pm = std::fs::symlink_metadata(parent).context("cannot inspect the package directory")?;
-    if !pm.file_type().is_dir() {
-        bail!("the package directory is not a real directory (symbolic link?)");
-    }
-    if pm.uid() != caller_uid && pm.uid() != 0 {
-        bail!("the package directory belongs to another user");
-    }
-    if pm.mode() & 0o022 != 0 {
-        bail!("the package directory is writable by other users");
+    let mut cur = Some(parent);
+    let mut immediate = true;
+    while let Some(dir) = cur {
+        let pm = std::fs::symlink_metadata(dir).context("cannot inspect the package directory")?;
+        if !pm.file_type().is_dir() {
+            bail!("the package directory is not a real directory (symbolic link?)");
+        }
+        if pm.uid() != caller_uid && pm.uid() != 0 {
+            bail!("the package directory belongs to another user");
+        }
+        let sticky_root_dir = !immediate && pm.uid() == 0 && (pm.mode() & 0o1000) != 0;
+        if pm.mode() & 0o022 != 0 && !sticky_root_dir {
+            bail!("the package directory is writable by other users");
+        }
+        immediate = false;
+        cur = dir.parent();
     }
     let f = std::fs::OpenOptions::new()
         .read(true)
@@ -562,16 +574,22 @@ pub fn parse_release(v: &serde_json::Value, kind: InstallKind) -> UpdateInfo {
 /// Ask GitHub for the latest release. `proxy` = the local bridge when connected.
 pub async fn check(proxy: Option<SocketAddr>) -> Result<UpdateInfo> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let r = client(proxy)?
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .context("cannot reach GitHub (check your internet connection)")?;
-    if !r.status().is_success() {
-        bail!("GitHub answered {}", r.status());
-    }
-    let v: serde_json::Value = serde_json::from_slice(&r.bytes().await?)?;
+    let c = client(proxy)?;
+    let bytes = tokio::time::timeout(Duration::from_secs(30), async {
+        let r = c
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .context("cannot reach GitHub (check your internet connection)")?;
+        if !r.status().is_success() {
+            bail!("GitHub answered {}", r.status());
+        }
+        r.bytes().await.context("cannot read release metadata")
+    })
+    .await
+    .map_err(|_| anyhow!("GitHub release check timed out after 30 s"))??;
+    let v: serde_json::Value = serde_json::from_slice(&bytes)?;
     Ok(parse_release(&v, detect_install_kind()))
 }
 
@@ -671,21 +689,25 @@ async fn fetch_text(c: &reqwest::Client, url: &str, limit: u64) -> Result<String
     if !trusted_url(url) {
         bail!("refusing to download from an untrusted address: {url}");
     }
-    let mut r = c
-        .get(url)
-        .send()
-        .await
-        .context("cannot reach GitHub (check your internet connection)")?
-        .error_for_status()
-        .context("GitHub refused the download of SHA256SUMS.txt")?;
-    let mut out = Vec::new();
-    while let Some(chunk) = r.chunk().await.context("cannot reach GitHub")? {
-        if (out.len() + chunk.len()) as u64 > limit {
-            bail!("SHA256SUMS.txt is larger than {limit} bytes");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut r = c
+            .get(url)
+            .send()
+            .await
+            .context("cannot reach GitHub (check your internet connection)")?
+            .error_for_status()
+            .context("GitHub refused the download of SHA256SUMS.txt")?;
+        let mut out = Vec::new();
+        while let Some(chunk) = r.chunk().await.context("cannot reach GitHub")? {
+            if (out.len() + chunk.len()) as u64 > limit {
+                bail!("SHA256SUMS.txt is larger than {limit} bytes");
+            }
+            out.extend_from_slice(&chunk);
         }
-        out.extend_from_slice(&chunk);
-    }
-    String::from_utf8(out).context("SHA256SUMS.txt is not text")
+        String::from_utf8(out).context("SHA256SUMS.txt is not text")
+    })
+    .await
+    .map_err(|_| anyhow!("fetching SHA256SUMS.txt timed out after 30 s"))?
 }
 
 /// The checksums of release `tag` from the official repository (used by the helper, which
@@ -808,23 +830,31 @@ async fn install_via_helper(pkg: &Path, info: &UpdateInfo, proxy: Option<SocketA
 
 /// The old way: one `pkexec` (password prompt) per run.
 fn install_via_pkexec(kind: InstallKind, p: &str) -> Result<()> {
-    let run = |args: &[&str]| {
+    let run_code = |args: &[&str]| {
         std::process::Command::new("pkexec")
             .args(args)
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+            .ok()
+            .and_then(|s| s.code())
     };
     match kind {
         InstallKind::Deb => {
-            if !(run(&["apt-get", "install", "-y", "--allow-downgrades", p])
-                || run(&["dpkg", "-i", p]))
-            {
-                bail!("installation was cancelled or failed (pkexec)");
+            let apt_available = crate::paths::find_binary("apt-get").is_some();
+            if apt_available {
+                match run_code(&["apt-get", "install", "-y", "--allow-downgrades", p]) {
+                    Some(0) => return Ok(()),
+                    Some(126) | Some(127) => {
+                        bail!("installation was cancelled or refused (pkexec)")
+                    }
+                    _ => bail!("installation failed (pkexec apt-get)"),
+                }
+            }
+            if run_code(&["dpkg", "-i", p]) != Some(0) {
+                bail!("installation was cancelled or failed (pkexec dpkg)");
             }
         }
         InstallKind::Rpm => {
-            if !run(&["rpm", "-U", "--replacepkgs", p]) {
+            if run_code(&["rpm", "-U", "--replacepkgs", p]) != Some(0) {
                 bail!("installation was cancelled or failed (pkexec rpm)");
             }
         }
@@ -906,18 +936,37 @@ async fn install_inner(
         e.file = file.clone();
         e
     };
+    // AppImage: check target directory writability before downloading, and stage next to it so `rename` is atomic
+    let target_app = if kind == InstallKind::AppImage {
+        let target = std::env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow!("APPIMAGE is not set"))?;
+        let parent = target
+            .parent()
+            .ok_or_else(|| anyhow!("AppImage path has no parent directory"))?;
+        let probe = parent.join(format!(".sepehr-write-probe-{}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&probe);
+            }
+            Err(e) => bail!(
+                "the AppImage directory {} is not writable ({e})",
+                parent.display()
+            ),
+        }
+        Some(target)
+    } else {
+        None
+    };
     report(ev(Stage::Downloading));
     let dir = cache_dir();
     prepare_cache_dir(&dir)?;
     let c = client(proxy)?;
     let sums = parse_sha256sums(&fetch_text(&c, &info.sums_url, MAX_SUMS_BYTES).await?);
-
-    // AppImage: download next to the running file so `rename` is atomic
-    let target_app = if kind == InstallKind::AppImage {
-        std::env::var_os("APPIMAGE").map(PathBuf::from)
-    } else {
-        None
-    };
     let pkg = match &target_app {
         Some(t) => t.with_file_name(format!(".{}.new", info.asset_name)),
         None => dir.join(&info.asset_name),
@@ -1020,6 +1069,9 @@ mod tests {
         );
         assert!(!is_newer("0.3.0", "0.3.0-rc1"));
         assert!(!is_newer("0.10.0", "0.9.0"), "numeric, not lexical");
+        assert_eq!(parse_version("1.2.3+build-4"), Some((1, 2, 3, false)));
+        assert_eq!(parse_version("1.2.3-rc1+build-4"), Some((1, 2, 3, true)));
+        assert!(!is_newer("1.2.3+build-4", "1.2.3"));
     }
 
     #[test]
@@ -1520,6 +1572,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("updates");
         std::fs::create_dir_all(&dir).unwrap();
+        // Keep the test's stand-in `$HOME` root private; only the cache subdir simulates umask 0002.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Simulate a directory & existing file created under desktop Linux's umask 0002 (0775 / 0664).
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
         prepare_cache_dir(&dir).unwrap();

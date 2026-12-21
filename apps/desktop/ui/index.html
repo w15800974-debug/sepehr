@@ -156,8 +156,8 @@
                     </div>
                     <div class="hero-readout">
                       <div class="hero-kicker" data-i18n="hero_kicker">وضعیت هسته و نشست</div>
-                      <div class="state" id="state">—</div>
-                      <div class="msg" id="msg"></div>
+                      <div class="state" id="state" aria-live="polite">—</div>
+                      <div class="msg" id="msg" aria-live="polite"></div>
                     </div>
                   </div>
                   <button type="button" id="btn-connect" class="power-capsule" aria-label="connect">
@@ -180,15 +180,15 @@
               <div class="cockpit-deck">
                 <div class="deck-label" data-i18n="deck_mode_label">معماری اتصال</div>
                 <div class="mode-grid" id="seg-mode" role="radiogroup">
-                  <button type="button" data-v="aether" data-i18n="mode_aether">اتر خالی</button>
-                  <button type="button" data-v="chain" data-i18n="mode_chain">اتر + سایفون</button>
-                  <button type="button" data-v="windscribe" data-i18n="mode_windscribe">ویندسکرایب خالی</button>
-                  <button type="button" data-v="aether_windscribe" data-i18n="mode_aether_windscribe">اتر + ویندسکرایب</button>
+                  <button type="button" role="radio" data-v="aether" data-i18n="mode_aether">اتر خالی</button>
+                  <button type="button" role="radio" data-v="chain" data-i18n="mode_chain">اتر + سایفون</button>
+                  <button type="button" role="radio" data-v="windscribe" data-i18n="mode_windscribe">ویندسکرایب خالی</button>
+                  <button type="button" role="radio" data-v="aether_windscribe" data-i18n="mode_aether_windscribe">اتر + ویندسکرایب</button>
                 </div>
                 <div class="tunnel-bar">
                   <div class="seg routing-seg" id="seg-routing" role="radiogroup">
-                    <button type="button" data-v="proxy" data-i18n="routing_proxy">پروکسی سیستم</button>
-                    <button type="button" data-v="tun" data-i18n="routing_tun">تونل کامل (TUN)</button>
+                    <button type="button" role="radio" data-v="proxy" data-i18n="routing_proxy">پروکسی سیستم</button>
+                    <button type="button" role="radio" data-v="tun" data-i18n="routing_tun">تونل کامل (TUN)</button>
                   </div>
                   <p class="hint" id="routing-hint"></p>
                 </div>
@@ -439,15 +439,15 @@
                 </button>
               </div>
               <div class="row col">
-                <div class="row-t"><b data-i18n="ws_port">پورت WireGuard</b><small data-i18n="ws_port_hint">...</small></div>
+                <div class="row-t"><b data-i18n="ws_port">پورت WireGuard</b><small id="ws-port-note" data-i18n="ws_port_hint">...</small></div>
                 <div class="pill-group" id="ws-port" role="radiogroup" dir="ltr"></div>
               </div>
               <div class="row col">
-                <div class="row-t"><b data-i18n="wsp_title">پروتکل</b><small id="ws-proto-hint" data-i18n="wsp_hint">...</small></div>
+                <div class="row-t"><b data-i18n="wsp_title">پروتکل</b><small id="ws-proto-hint" data-i18n="wsp_hint">...</small><small id="ws-proto-mode-note" class="warn-note" hidden></small></div>
                 <div class="seg" id="ws-proto" role="radiogroup" dir="ltr">
-                  <button type="button" data-v="auto" data-i18n="wsp_auto">خودکار</button>
-                  <button type="button" data-v="wireguard">WireGuard</button>
-                  <button type="button" data-v="ikev2">IKEv2</button>
+                  <button type="button" role="radio" data-v="auto" data-i18n="wsp_auto">خودکار</button>
+                  <button type="button" role="radio" data-v="wireguard">WireGuard</button>
+                  <button type="button" role="radio" data-v="ikev2">IKEv2</button>
                 </div>
               </div>
               <div class="ike-box" id="ike-box" data-state="idle" hidden>
@@ -493,8 +493,8 @@
                     <small data-i18n="ws_clean_path_d">...</small>
                   </div>
                   <div class="seg" id="ws-clean-path" role="radiogroup">
-                    <button type="button" data-v="direct" data-i18n="ws_clean_direct">ویندسکرایب مستقیم</button>
-                    <button type="button" data-v="aether" data-i18n="ws_clean_aether">از داخل اتر (اتر + ویندسکرایب)</button>
+                    <button type="button" role="radio" data-v="direct" data-i18n="ws_clean_direct">ویندسکرایب مستقیم</button>
+                    <button type="button" role="radio" data-v="aether" data-i18n="ws_clean_aether">از داخل اتر (اتر + ویندسکرایب)</button>
                   </div>
                 </div>
               </div>
@@ -530,10 +530,10 @@
                 <p class="hint" data-i18n="rules_hint">...</p>
 
                 <div class="seg four rule-dest" id="rule-dest" role="radiogroup">
-                  <button type="button" data-dest="direct" class="on"><span class="ldot direct"></span><span data-i18n="rule_dest_direct">مستقیم</span></button>
-                  <button type="button" data-dest="aether"><span class="ldot aether"></span><span data-i18n="rule_dest_aether">اتر</span></button>
-                  <button type="button" data-dest="clean"><span class="ldot clean"></span><span data-i18n="rule_dest_clean">آی‌پی تمیز</span></button>
-                  <button type="button" data-dest="block"><span class="ldot block"></span><span data-i18n="rule_dest_block">مسدود</span></button>
+                  <button type="button" role="radio" data-dest="direct" class="on"><span class="ldot direct"></span><span data-i18n="rule_dest_direct">مستقیم</span></button>
+                  <button type="button" role="radio" data-dest="aether"><span class="ldot aether"></span><span data-i18n="rule_dest_aether">اتر</span></button>
+                  <button type="button" role="radio" data-dest="clean"><span class="ldot clean"></span><span data-i18n="rule_dest_clean">آی‌پی تمیز</span></button>
+                  <button type="button" role="radio" data-dest="block"><span class="ldot block"></span><span data-i18n="rule_dest_block">مسدود</span></button>
                 </div>
 
                 <div class="add-row">
@@ -551,6 +551,18 @@
                 </div>
 
                 <div class="tags" id="rules-list"></div>
+                <div class="sw-row start rules-io-bar">
+                  <button type="button" class="btn small ghost" id="btn-rules-export" data-i18n="rules_export">خروجی قوانین</button>
+                  <button type="button" class="btn small ghost" id="btn-rules-import" data-i18n="rules_import">ورودی قوانین</button>
+                </div>
+                <div class="rules-io-box" id="rules-io-box" hidden>
+                  <textarea id="rules-io-text" class="input rules-io-ta" dir="ltr" rows="5" spellcheck="false" data-i18n-ph="rules_io_ph" placeholder="JSON or direct:example.com lines"></textarea>
+                  <div class="sw-row start">
+                    <button type="button" class="btn small" id="btn-rules-apply" data-i18n="rules_apply">اعمال</button>
+                    <button type="button" class="btn small ghost" id="btn-rules-copy" data-i18n="copy">کپی</button>
+                    <button type="button" class="btn small ghost" id="btn-rules-close" data-i18n="ws_captcha_cancel">انصراف</button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -622,7 +634,7 @@
                     <div class="usage">
                       <div class="bar" id="ws-barwrap"><i id="ws-bar"></i></div>
                       <div class="usage-t"><span data-i18n="ws_usage">حجم مصرفی</span><b id="ws-usage" dir="ltr"></b></div>
-                      <small class="sub" id="ws-reset"></small>
+                      <div class="ws-meta-row"><small class="sub" id="ws-reset"></small><span class="badge small" id="ws-ike-cache" hidden></span></div>
                     </div>
                     <div class="sw-row start">
                       <button type="button" class="btn small" id="btn-ws-refresh" data-i18n="ws_refresh">بروزرسانی وضعیت</button>
@@ -648,15 +660,15 @@
                 <div class="row">
                   <div class="row-t"><b data-i18n="theme">تم</b></div>
                   <div class="seg small" id="seg-theme" role="radiogroup">
-                    <button type="button" data-v="dark"><svg class="mini"><use href="#i-moon" /></svg> <span data-i18n="dark">تاریک</span></button>
-                    <button type="button" data-v="light"><svg class="mini"><use href="#i-sun" /></svg> <span data-i18n="light">روشن</span></button>
+                    <button type="button" role="radio" data-v="dark"><svg class="mini"><use href="#i-moon" /></svg> <span data-i18n="dark">تاریک</span></button>
+                    <button type="button" role="radio" data-v="light"><svg class="mini"><use href="#i-sun" /></svg> <span data-i18n="light">روشن</span></button>
                   </div>
                 </div>
                 <div class="row">
                   <div class="row-t"><b data-i18n="language">زبان</b></div>
                   <div class="seg small" id="seg-lang" role="radiogroup">
-                    <button type="button" data-v="fa">فارسی</button>
-                    <button type="button" data-v="en">English</button>
+                    <button type="button" role="radio" data-v="fa">فارسی</button>
+                    <button type="button" role="radio" data-v="en">English</button>
                   </div>
                 </div>
               </div>
@@ -711,9 +723,13 @@
                   <div class="row-t"><b data-i18n="lan_password">گذرواژه اشتراک LAN</b><small data-i18n="lan_user">نام کاربری: sepehr</small></div>
                   <input id="in-lanpw" class="input" dir="ltr" />
                 </div>
-                <div class="row">
-                  <div class="row-t"><b data-i18n="ws_dns">DNS ویندسکرایب</b><small data-i18n="ws_dns_hint">...</small></div>
+                <div class="row col">
+                  <div class="row-t"><b data-i18n="ws_dns">DNS ویندسکرایب</b><small id="ws-dns-warn" data-i18n="ws_dns_hint">...</small></div>
                   <input id="in-wsdns" class="input" dir="ltr" placeholder="10.255.255.1" />
+                </div>
+                <div class="row col">
+                  <div class="row-t"><b data-i18n="ws_api_domains">دامنه‌های جایگزین API ویندسکرایب</b><small data-i18n="ws_api_domains_hint">...</small></div>
+                  <input id="in-ws-api-domains" class="input" dir="ltr" spellcheck="false" autocomplete="off" data-i18n-ph="ws_api_domains_ph" placeholder="mirror.example.com" />
                 </div>
                 <div class="row col" id="row-dns">
                   <div class="row-t"><b data-i18n="dns_title">سرور DNS (حالت TUN)</b><small data-i18n="dns_hint">ریزالور مجازی تونل از این سرورها (از مسیر امن) می‌پرسد.</small></div>
@@ -773,10 +789,10 @@
             </div>
             <div class="log-tools">
               <div class="seg small" id="seg-level" role="radiogroup">
-                <button type="button" data-v="ALL" class="on" data-i18n="all">همه</button>
-                <button type="button" data-v="I">INFO</button>
-                <button type="button" data-v="W">WARN</button>
-                <button type="button" data-v="E">ERROR</button>
+                <button type="button" role="radio" data-v="ALL" class="on" data-i18n="all">همه</button>
+                <button type="button" role="radio" data-v="I">INFO</button>
+                <button type="button" role="radio" data-v="W">WARN</button>
+                <button type="button" role="radio" data-v="E">ERROR</button>
               </div>
               <label class="search compact"><svg><use href="#i-search" /></svg>
                 <input id="log-search" type="search" data-i18n-ph="filter" placeholder="فیلتر…" autocomplete="off" /></label>
@@ -787,7 +803,7 @@
       </main>
     </div>
 
-    <div class="toast" id="toast" hidden></div>
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
     <script src="i18n.js"></script>
     <script src="app.js"></script>

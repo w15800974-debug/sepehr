@@ -137,14 +137,104 @@ fn helper_access() -> (bool, String) {
     }
 }
 
+/// Context passed to [`run_with_context`] so diagnostics accurately reflect the active session.
+#[derive(Debug, Clone, Default)]
+pub struct DiagContext {
+    pub bridge: Option<SocketAddr>,
+    pub kernel_tun: bool,
+    pub tun_mode: bool,
+    pub private_dns: Option<String>,
+}
+
+fn looks_like_valid_toml(text: &str) -> bool {
+    if text.trim().is_empty() || text.contains('\0') {
+        return false;
+    }
+    let mut saw_kv = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') && t.len() >= 3 {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            if k.trim().is_empty() || v.trim().is_empty() {
+                return false;
+            }
+            saw_kv = true;
+            continue;
+        }
+        return false;
+    }
+    saw_kv
+}
+
+#[cfg(target_os = "linux")]
+fn find_getcap() -> Option<std::path::PathBuf> {
+    if let Some(p) = paths::find_binary("getcap") {
+        return Some(p);
+    }
+    for cand in ["/sbin/getcap", "/usr/sbin/getcap"] {
+        let p = std::path::PathBuf::from(cand);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+async fn helper_ping_check() -> (bool, String) {
+    let sock = std::path::Path::new(crate::ipc::HELPER_SOCKET);
+    if !sock.exists() {
+        return (
+            false,
+            "not active — run: sudo systemctl enable --now sepehr-helper.socket".into(),
+        );
+    }
+    let Ok(mut c) = crate::ipc::Client::connect_to(sock).await else {
+        return (false, "socket exists but connection was refused".into());
+    };
+    match c
+        .request_timeout(&crate::ipc::Request::Ping, Duration::from_secs(3))
+        .await
+    {
+        Ok(resp) if resp.ok => match crate::ipc::check_version(resp.data.as_ref()) {
+            Some(warn) => (false, warn),
+            None => {
+                let ver = resp
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("version"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(crate::VERSION);
+                (true, format!("listening (v{ver})"))
+            }
+        },
+        Ok(resp) => (
+            false,
+            resp.error.unwrap_or_else(|| "helper rejected Ping".into()),
+        ),
+        Err(e) => (false, format!("helper did not answer Ping: {e}")),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn aether_has_cap() -> (bool, String) {
+    let Some(getcap) = find_getcap() else {
+        return (
+            false,
+            "getcap not found (install libcap2-bin / libcap)".into(),
+        );
+    };
     let Some(bin) = paths::find_binary(engine::EXE_NAME) else {
         return (false, "aether not found".into());
     };
     let user_copy = paths::data_dir().join("bin").join(engine::EXE_NAME);
     for p in [bin, user_copy] {
-        if let Ok(o) = std::process::Command::new("getcap").arg(&p).output() {
+        if let Ok(o) = std::process::Command::new(&getcap).arg(&p).output() {
             if String::from_utf8_lossy(&o.stdout).contains("cap_net_admin") {
                 return (true, format!("cap_net_admin on {}", p.display()));
             }
@@ -170,7 +260,10 @@ fn virtual_resolver_answers() -> bool {
         return false;
     }
     let mut b = [0u8; 1500];
-    matches!(s.recv_from(&mut b), Ok((n, _)) if n >= 12 && b[3] & 0x0F == 0)
+    matches!(
+        s.recv_from(&mut b),
+        Ok((n, _)) if crate::dns::reply_matches(&q, &b[..n]) && (b[3] & 0x0F) == 0
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -212,8 +305,9 @@ fn system_dns_points_at_tunnel(iface: &str) -> (bool, bool) {
     )
 }
 
-/// Run every check. `bridge` is the local proxy address when a session is up.
-pub async fn run(bridge: Option<SocketAddr>) -> Report {
+/// Run every check with caller-provided session context.
+pub async fn run_with_context(ctx: &DiagContext) -> Report {
+    let bridge = ctx.bridge;
     let mut r = Report::default();
     let data = paths::data_dir();
     r.add(
@@ -237,6 +331,8 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
         (crate::ipc::HELPER_BIN, false),
         ("ip", false),
         ("nft", false),
+        ("wg", false),
+        ("swanctl", false),
         ("pkexec", false),
     ];
     for (bin, need) in bins {
@@ -248,28 +344,31 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
                 if need {
                     "MISSING".into()
                 } else {
-                    "not found (needed for TUN mode only)".into()
+                    "not found (optional)".into()
                 }
             }),
         );
     }
 
-    // identity files
+    // identity files (UTF-8 + basic TOML sanity)
     let mut bad = vec![];
     if let Ok(rd) = std::fs::read_dir(paths::aether_dir()) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.extension().map(|x| x == "toml").unwrap_or(false)
-                && std::fs::read(&p)
-                    .map(|b| std::str::from_utf8(&b).is_err())
-                    .unwrap_or(false)
-            {
-                bad.push(
-                    p.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                );
+            if p.extension().map(|x| x == "toml").unwrap_or(false) {
+                let valid = std::fs::read(&p)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .map(|t| looks_like_valid_toml(&t))
+                    .unwrap_or(false);
+                if !valid {
+                    bad.push(
+                        p.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
             }
         }
     }
@@ -283,37 +382,77 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
         },
     );
 
-    // DNS
-    let dns_ok = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host(("cloudflare.com", 443)),
-    )
-    .await
-    .map(|x| x.map(|mut a| a.next().is_some()).unwrap_or(false))
-    .unwrap_or(false);
+    // Run independent network/blocking checks concurrently.
+    let dns_fut = async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host(("cloudflare.com", 443)),
+        )
+        .await
+        .map(|x| x.map(|mut a| a.next().is_some()).unwrap_or(false))
+        .unwrap_or(false)
+    };
+    let direct_fut = direct_trace();
+    let gate_fut = async {
+        match bridge {
+            Some(b) => Some(engine::connection_gate(b, Duration::from_secs(15)).await),
+            None => None,
+        }
+    };
+    let ping_fut = async {
+        let b = bridge?;
+        let mut samples = Vec::with_capacity(8);
+        for _ in 0..8 {
+            samples.push(engine::ping_ms(b).await);
+        }
+        summarize_pings(&samples)
+    };
+    #[cfg(not(target_os = "android"))]
+    let stun_fut = tokio::task::spawn_blocking(stun_reachable_directly);
+    #[cfg(target_os = "linux")]
+    let helper_fut = helper_ping_check();
+    #[cfg(target_os = "linux")]
+    let cap_fut = tokio::task::spawn_blocking(aether_has_cap);
+
+    #[cfg(target_os = "linux")]
+    let (dns_ok, direct, via, ping_summary, stun_res, helper_res, cap_res) =
+        tokio::join!(dns_fut, direct_fut, gate_fut, ping_fut, stun_fut, helper_fut, cap_fut);
+    #[cfg(all(not(target_os = "linux"), not(target_os = "android")))]
+    let (dns_ok, direct, via, ping_summary, stun_res) =
+        tokio::join!(dns_fut, direct_fut, gate_fut, ping_fut, stun_fut);
+    #[cfg(target_os = "android")]
+    let (dns_ok, direct, via, ping_summary) = tokio::join!(dns_fut, direct_fut, gate_fut, ping_fut);
+
     r.add("system DNS resolves", dns_ok, "cloudflare.com");
 
+    #[cfg(target_os = "linux")]
+    let tun_if = active_tun_iface();
+    #[cfg(target_os = "linux")]
+    let tun_active = ctx.tun_mode || ctx.kernel_tun || tun_if.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let tun_active = ctx.tun_mode || ctx.kernel_tun;
+
     // exit IP comparison
-    let direct = direct_trace().await;
-    if let Some(b) = bridge {
-        let via = engine::connection_gate(b, Duration::from_secs(15)).await;
-        match (via, &direct) {
+    if let Some(via_res) = via {
+        match (via_res, &direct) {
             (Ok(v), Some(d)) => {
                 let same = v.ip == d.ip;
+                let (ok, note) = if same && tun_active {
+                    (true, " — identical: TUN/system-wide tunnel is active")
+                } else if same {
+                    (
+                        false,
+                        " — identical to direct route while TUN is off; check proxy bypass",
+                    )
+                } else {
+                    (true, "")
+                };
                 r.add(
                     "traffic is tunnelled",
-                    true,
+                    ok,
                     format!(
-                        "proxy exit {} ({}), direct route shows {} ({}){}",
-                        v.ip,
-                        v.loc,
-                        d.ip,
-                        d.loc,
-                        if same {
-                            " — identical: TUN/system-wide tunnel is active"
-                        } else {
-                            ""
-                        }
+                        "proxy exit {} ({}), direct route shows {} ({}){note}",
+                        v.ip, v.loc, d.ip, d.loc
                     ),
                 );
             }
@@ -331,6 +470,19 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
                 format!("proxy test failed: {e:#}"),
             ),
         }
+    } else if ctx.kernel_tun {
+        match &direct {
+            Some(d) => r.add(
+                "traffic is tunnelled",
+                true,
+                format!("kernel TUN active; exit {} ({})", d.ip, d.loc),
+            ),
+            None => r.add(
+                "traffic is tunnelled",
+                false,
+                "kernel TUN is active but exit probe failed",
+            ),
+        }
     } else {
         r.add(
             "session",
@@ -340,24 +492,18 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
     }
 
     // real latency / jitter / packet loss through the proxy
-    if let Some(b) = bridge {
-        let mut samples = Vec::new();
-        for _ in 0..8 {
-            samples.push(engine::ping_ms(b).await);
-        }
-        if let Some((avg, jitter, loss)) = summarize_pings(&samples) {
-            r.add(
-                "latency / jitter / loss",
-                loss < 50.0,
-                format!("{avg:.0} ms average, {jitter:.0} ms jitter, {loss:.0}% loss (8 probes)"),
-            );
-        }
+    if let Some((avg, jitter, loss)) = ping_summary {
+        r.add(
+            "latency / jitter / loss",
+            loss < 50.0,
+            format!("{avg:.0} ms average, {jitter:.0} ms jitter, {loss:.0}% loss (8 probes)"),
+        );
     }
 
     // DNS leak test + helper / capability state
     #[cfg(target_os = "linux")]
     {
-        if let Some(tun_if) = active_tun_iface() {
+        if let Some(tun_if) = tun_if {
             let (points, uses_virtual) = system_dns_points_at_tunnel(tun_if);
             if uses_virtual || tun_if == crate::TUN_NAME {
                 let answers = tokio::task::spawn_blocking(virtual_resolver_answers)
@@ -391,18 +537,70 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
         }
         let (acc_ok, acc) = helper_access();
         r.add("helper access (group sepehr)", acc_ok, acc);
-        let socket_ok = std::path::Path::new(crate::ipc::HELPER_SOCKET).exists();
+        let (socket_ok, socket_detail) = helper_res;
+        r.add("sepehr-helper.socket", socket_ok, socket_detail);
+        let (cap_ok, cap) = cap_res.unwrap_or_else(|_| (false, "check failed".into()));
+        r.add("setcap (aether --mark)", cap_ok, cap);
+
+        let ike = crate::ikesetup::readiness();
+        let ike_detail = if ike.ready {
+            match ike.md4_provider {
+                Some(ref p) => format!("ready (MD4/DES provider: {p})"),
+                None => "ready".into(),
+            }
+        } else {
+            format!("missing: {}", ike.missing.join(", "))
+        };
+        r.add("IKEv2 readiness (strongSwan)", ike.ready, ike_detail);
+
+        let wg_loaded = std::path::Path::new("/sys/module/wireguard").exists();
+        let xfrm_loaded = std::path::Path::new("/sys/module/xfrm_interface").exists();
         r.add(
-            "sepehr-helper.socket",
-            socket_ok,
-            if socket_ok {
-                "listening"
+            "kernel modules",
+            true,
+            format!(
+                "wireguard: {}, xfrm_interface: {}",
+                if wg_loaded {
+                    "loaded"
+                } else {
+                    "not loaded (loaded on demand)"
+                },
+                if xfrm_loaded {
+                    "loaded"
+                } else {
+                    "not loaded (loaded on demand)"
+                }
+            ),
+        );
+
+        let aa_enabled = std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
+            .map(|s| s.trim() == "Y")
+            .unwrap_or(false);
+        let aa_wg = std::path::Path::new("/etc/apparmor.d/wg").exists();
+        r.add(
+            "AppArmor",
+            true,
+            if aa_enabled {
+                format!(
+                    "enabled{} (helper uses stdin pipes and safe fallbacks)",
+                    if aa_wg { " (wg profile present)" } else { "" }
+                )
             } else {
-                "not active — run: sudo systemctl enable --now sepehr-helper.socket"
+                "disabled".into()
             },
         );
-        let (cap_ok, cap) = aether_has_cap();
-        r.add("setcap (aether --mark)", cap_ok, cap);
+
+        let stale_state =
+            std::path::Path::new("/run/sepehr/state.json").exists() && tun_if.is_none();
+        r.add(
+            "stale helper state",
+            !stale_state,
+            if stale_state {
+                "stale /run/sepehr/state.json found with no active TUN — run: sudo sepehr-helper cleanup"
+            } else {
+                "clean"
+            },
+        );
     }
 
     #[cfg(target_os = "android")]
@@ -416,6 +614,24 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
                 "connect to establish Android VpnService TUN"
             },
         );
+        if let Some(pdns) = ctx
+            .private_dns
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let lower = pdns.to_ascii_lowercase();
+            let off = matches!(lower.as_str(), "off" | "none" | "disabled");
+            r.add(
+                "Android Private DNS",
+                off,
+                if off {
+                    format!("off ({pdns})")
+                } else {
+                    format!("set to '{pdns}' — Private DNS (DoT) can bypass Sepehr's virtual DNS filtering and direct-route learning")
+                },
+            );
+        }
     }
 
     // WebRTC / STUN
@@ -431,14 +647,33 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
     );
     #[cfg(not(target_os = "android"))]
     {
-        let leaks = tokio::task::spawn_blocking(stun_reachable_directly)
-            .await
-            .unwrap_or(false);
-        r.add(
-            "WebRTC / STUN exposure",
-            !leaks || bridge.is_none(),
-            if leaks { "UDP to a STUN server leaves directly — a browser's WebRTC can reveal your real IP. Enable the anti-WebRTC option (blocks STUN/TURN for your user) or use TUN mode." } else { "no direct UDP STUN reply (WebRTC cannot learn your real address)" },
-        );
+        let leaks = stun_res.unwrap_or(false);
+        let (ok, msg) = if tun_active {
+            (
+                true,
+                if leaks {
+                    "TUN mode is active — STUN UDP is routed through the tunnel (your real IP is not exposed directly)"
+                } else {
+                    "TUN mode is active and direct UDP STUN got no reply"
+                },
+            )
+        } else if leaks && bridge.is_some() {
+            (
+                false,
+                "UDP to a STUN server leaves outside the proxy — a browser's WebRTC can reveal your real IP. Enable the anti-WebRTC option (blocks STUN/TURN for your user) or use TUN mode.",
+            )
+        } else if leaks {
+            (
+                true,
+                "no active session — STUN UDP is reachable directly while disconnected",
+            )
+        } else {
+            (
+                true,
+                "no direct UDP STUN reply (WebRTC cannot learn your real address)",
+            )
+        };
+        r.add("WebRTC / STUN exposure", ok, msg);
     }
     #[cfg(target_os = "linux")]
     r.add(
@@ -452,6 +687,15 @@ pub async fn run(bridge: Option<SocketAddr>) -> Report {
     );
     r.log = log::tail(60);
     r
+}
+
+/// Run every check. `bridge` is the local proxy address when a session is up.
+pub async fn run(bridge: Option<SocketAddr>) -> Report {
+    run_with_context(&DiagContext {
+        bridge,
+        ..Default::default()
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -506,5 +750,13 @@ mod tests {
             "nameserver 1.1.1.1\n",
             "Link 3 (wlp3s0): 1.1.1.1"
         ));
+    }
+
+    #[test]
+    fn toml_sanity_catches_garbage_and_truncation() {
+        assert!(looks_like_valid_toml("[wg]\nprivate_key = \"abc\"\n"));
+        assert!(!looks_like_valid_toml(""));
+        assert!(!looks_like_valid_toml("corrupted garbage without equals"));
+        assert!(!looks_like_valid_toml("key = \n"));
     }
 }

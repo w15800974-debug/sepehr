@@ -23,7 +23,7 @@ impl Target {
             Target::Domain(_, p) => *p,
         }
     }
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub fn try_encode(&self, out: &mut Vec<u8>) -> Result<(), SocksError> {
         match self {
             Target::Ip(SocketAddr::V4(a)) => {
                 out.push(0x01);
@@ -36,12 +36,30 @@ impl Target {
                 out.extend_from_slice(&a.port().to_be_bytes());
             }
             Target::Domain(d, p) => {
+                if d.is_empty() {
+                    return Err(SocksError::Protocol("empty domain"));
+                }
+                if d.len() > 255 {
+                    return Err(SocksError::Protocol("domain too long"));
+                }
                 out.push(0x03);
-                out.push(d.len().min(255) as u8);
-                out.extend_from_slice(&d.as_bytes()[..d.len().min(255)]);
+                out.push(d.len() as u8);
+                out.extend_from_slice(d.as_bytes());
                 out.extend_from_slice(&p.to_be_bytes());
             }
         }
+        Ok(())
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        if let Target::Domain(d, _) = self {
+            assert!(
+                d.len() <= 255,
+                "SOCKS5 domain exceeds 255 bytes ({})",
+                d.len()
+            );
+        }
+        self.try_encode(out).expect("invalid SOCKS5 target");
     }
 }
 
@@ -95,6 +113,9 @@ pub async fn read_target<R: AsyncReadExt + Unpin>(r: &mut R) -> Result<Target, S
         }
         0x03 => {
             let n = r.read_u8().await? as usize;
+            if n == 0 {
+                return Err(SocksError::Protocol("empty domain"));
+            }
             let mut b = vec![0u8; n];
             r.read_exact(&mut b).await?;
             let port = r.read_u16().await?;
@@ -126,7 +147,7 @@ pub fn parse_target(b: &[u8]) -> Option<(Target, usize)> {
         }
         0x03 => {
             let n = *b.get(1)? as usize;
-            if b.len() < 2 + n + 2 {
+            if n == 0 || b.len() < 2 + n + 2 {
                 return None;
             }
             let d = String::from_utf8_lossy(&b[2..2 + n]).into_owned();
@@ -165,18 +186,18 @@ pub async fn connect_via(
             return Err(SocksError::Protocol("method refused"));
         }
         let mut req = vec![0x05, 0x01, 0x00];
-        target.encode(&mut req);
+        target.try_encode(&mut req)?;
         s.write_all(&req).await?;
         let mut h = [0u8; 3];
         s.read_exact(&mut h).await?;
         if h[0] != 0x05 {
             return Err(SocksError::Protocol("bad version"));
         }
-        // consume BND.ADDR
-        let _ = read_target(&mut s).await?;
         if h[1] != 0 {
             return Err(SocksError::Rep(h[1]));
         }
+        // consume BND.ADDR
+        let _ = read_target(&mut s).await?;
         Ok(s)
     };
     match tokio::time::timeout(timeout, fut).await {
@@ -226,6 +247,50 @@ mod tests {
         )
         .await;
         assert!(matches!(r, Err(SocksError::Rep(2))));
+    }
+
+    #[tokio::test]
+    async fn connect_via_preserves_rep_on_truncated_error_reply() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut b = [0u8; 3];
+            s.read_exact(&mut b).await.unwrap();
+            s.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            // Truncated reply: only VER, REP, RSV (no BND.ADDR).
+            s.write_all(&[5, 2, 0]).await.unwrap();
+        });
+        let r = connect_via(
+            addr,
+            &Target::Ip("1.1.1.1:80".parse().unwrap()),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(matches!(r, Err(SocksError::Rep(2))));
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_and_overlong_domains() {
+        let mut out = Vec::new();
+        let long = Target::Domain("a".repeat(256), 80);
+        assert!(matches!(
+            long.try_encode(&mut out),
+            Err(SocksError::Protocol("domain too long"))
+        ));
+        let empty = Target::Domain(String::new(), 80);
+        assert!(matches!(
+            empty.try_encode(&mut out),
+            Err(SocksError::Protocol("empty domain"))
+        ));
+        let mut cur = std::io::Cursor::new(vec![0x03u8, 0x00, 0x00, 0x50]);
+        assert!(matches!(
+            read_target(&mut cur).await,
+            Err(SocksError::Protocol("empty domain"))
+        ));
+        assert!(parse_target(&[0x03, 0x00, 0x00, 0x50]).is_none());
     }
 
     #[tokio::test]

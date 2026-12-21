@@ -3,15 +3,29 @@
 # 1. group 'sepehr'  2. CAP_NET_ADMIN for Aether  3. helper socket enabled and started
 # 4. the installing user is added to the group so TUN mode needs no Polkit prompt.
 set -e
+case "${1:-configure}" in
+  configure|1|2) ;;
+  *) exit 0 ;;
+esac
 getent group sepehr >/dev/null || groupadd -r sepehr || true
 if command -v setcap >/dev/null 2>&1; then setcap cap_net_admin+ep /usr/libexec/sepehr/aether || true; fi
-# IKEv2 (route-based, XFRM interface): load the module now; the unit itself cannot (the unit has no CAP_SYS_MODULE; ProtectKernelModules was dropped in v0.5.4 so the kernel may auto-load it too)
+# IKEv2 (route-based, XFRM interface) and WireGuard: persist module loading across reboots
+# (the helper unit has no CAP_SYS_MODULE).
+if [ -d /etc/modules-load.d ]; then
+  printf '%s\n' xfrm_interface wireguard > /etc/modules-load.d/sepehr.conf
+  chmod 0644 /etc/modules-load.d/sepehr.conf
+fi
 modprobe -q xfrm_interface 2>/dev/null || true
+modprobe -q wireguard 2>/dev/null || true
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
   systemctl enable sepehr-helper.socket || true
-  systemctl restart sepehr-helper.socket || true
-  systemctl try-restart sepehr-helper.service || true
+  if systemctl is-active --quiet sepehr-helper.service; then
+    echo "Sepehr: sepehr-helper.service is currently active; leaving it running so active tunnels are not dropped."
+    echo "Sepehr: restart it after disconnecting with:  sudo systemctl restart sepehr-helper.socket sepehr-helper.service"
+  else
+    systemctl restart sepehr-helper.socket || true
+  fi
 fi
 
 # who installed this package?

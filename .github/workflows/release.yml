@@ -28,7 +28,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: "1.26"
           cache: false
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
@@ -44,6 +44,9 @@ jobs:
         run: scripts/build-engines.sh
       - name: Build sepehr, sepehr-helper and the desktop app
         run: |
+          SEPEHR_AETHER_SHA256="$(sha256sum dist-in/aether | awk '{print $1}')"
+          echo "SEPEHR_AETHER_SHA256=$SEPEHR_AETHER_SHA256"
+          export SEPEHR_AETHER_SHA256
           cargo build --release --locked -p sepehr-cli -p sepehr-helper
           cargo build --release --locked -p sepehr-desktop --features custom-protocol
           mkdir -p dist-in
@@ -65,7 +68,7 @@ jobs:
           path: dist/*
 
   android:
-    if: github.event_name == 'workflow_dispatch' && inputs.include_android
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.include_android)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -85,7 +88,7 @@ jobs:
 
   release:
     needs: [linux-x86_64, android]
-    if: always() && startsWith(github.ref, 'refs/tags/') && needs.linux-x86_64.result == 'success' && (needs.android.result == 'success' || needs.android.result == 'skipped')
+    if: always() && startsWith(github.ref, 'refs/tags/') && needs.linux-x86_64.result == 'success' && needs.android.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -113,6 +116,9 @@ jobs:
           files=(*.AppImage *.deb *.rpm *.tar.gz)
           if [ "${{ needs.android.result }}" = "success" ]; then
             files+=(*.apk)
+          fi
+          if [ -f THIRD_PARTY_NOTICES.md ]; then
+            files+=(THIRD_PARTY_NOTICES.md)
           fi
           sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt

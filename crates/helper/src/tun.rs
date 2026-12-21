@@ -46,8 +46,16 @@ const RP_ALL: &str = "/proc/sys/net/ipv4/conf/all/rp_filter";
 
 mod ike;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunBackend {
+    Hev,
+    WireGuard,
+    Ike,
+}
+
 pub struct Tun {
-    /// `None` for the Kernel WireGuard backend (no relay process at all).
+    backend: TunBackend,
+    /// `None` for the Kernel WireGuard / IKEv2 backends (no relay process at all).
     hev: Option<Child>,
     name: String,
     resolver: Option<Resolver>,
@@ -71,12 +79,21 @@ struct ResolvGuard {
     join: Option<std::thread::JoinHandle<()>>,
 }
 
+fn first_nameserver(content: &str) -> Option<&str> {
+    content.lines().find_map(|l| {
+        let t = l.trim();
+        let rest = t.strip_prefix("nameserver")?.trim();
+        (!rest.is_empty() && !rest.starts_with('#'))
+            .then(|| rest.split_whitespace().next().unwrap_or(""))
+    })
+}
+
 impl ResolvGuard {
     fn start(dns: Ipv4Addr) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let join = std::thread::spawn(move || {
-            let want = format!("nameserver {dns}");
+            let want = dns.to_string();
             'outer: loop {
                 for _ in 0..6 {
                     if flag.load(Ordering::Relaxed) {
@@ -85,7 +102,7 @@ impl ResolvGuard {
                     std::thread::sleep(Duration::from_millis(500));
                 }
                 let ok = fs::read_to_string("/etc/resolv.conf")
-                    .map(|c| c.lines().any(|l| l.trim() == want))
+                    .map(|c| first_nameserver(&c) == Some(want.as_str()))
                     .unwrap_or(false);
                 if !ok {
                     let _ = write_resolv_conf(dns);
@@ -107,20 +124,123 @@ impl ResolvGuard {
 }
 
 fn write_resolv_conf(dns: Ipv4Addr) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let tmp = Path::new("/etc/resolv.conf.sepehr");
-    fs::write(
-        tmp,
-        format!("# managed by sepehr-helper; restored on disconnect\nnameserver {dns}\n"),
-    )?;
+    let _ = fs::remove_file(tmp);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(tmp)?;
+    let body = format!("# managed by sepehr-helper; restored on disconnect\nnameserver {dns}\n");
+    let res = f.write_all(body.as_bytes()).and_then(|()| f.sync_all());
+    if let Err(e) = res {
+        drop(f);
+        let _ = fs::remove_file(tmp);
+        return Err(e.into());
+    }
+    let _ = f.set_permissions(fs::Permissions::from_mode(0o644));
+    drop(f);
     fs::rename(tmp, "/etc/resolv.conf")?;
     Ok(())
 }
 
-fn run(cmd: &str, args: &[&str]) -> Result<String> {
-    let out = Command::new(cmd)
-        .args(args)
-        .output()
-        .with_context(|| format!("cannot run {cmd}"))?;
+const MAX_CMD_OUT_BYTES: usize = 2 * 1024 * 1024;
+
+fn read_capped<R: std::io::Read>(mut r: R) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = r.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        let room = MAX_CMD_OUT_BYTES.saturating_sub(out.len());
+        if room > 0 {
+            out.extend_from_slice(&buf[..n.min(room)]);
+        }
+    }
+    out
+}
+
+pub(crate) fn run_cmd_timeout(
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    use std::io::Write;
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("cannot spawn command")?;
+    let writer = if let Some(data) = input {
+        let owned = data.to_vec();
+        child.stdin.take().map(|mut si| {
+            std::thread::spawn(move || {
+                // Ignore EPIPE so a failing child's stderr is never masked by "Broken pipe".
+                let _ = si.write_all(&owned);
+            })
+        })
+    } else {
+        None
+    };
+    let stdout_t = child
+        .stdout
+        .take()
+        .map(|so| std::thread::spawn(move || read_capped(so)));
+    let stderr_t = child
+        .stderr
+        .take()
+        .map(|se| std::thread::spawn(move || read_capped(se)));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("command timed out after {}s", timeout.as_secs());
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
+        }
+    };
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
+    let stdout = stdout_t.and_then(|t| t.join().ok()).unwrap_or_default();
+    let stderr = stderr_t.and_then(|t| t.join().ok()).unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub(crate) fn run_status_timeout(cmd: &str, args: &[&str], timeout: Duration) -> bool {
+    let mut c = Command::new(cmd);
+    c.args(args);
+    run_cmd_timeout(&mut c, None, timeout)
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn run_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Result<String> {
+    let mut c = Command::new(cmd);
+    c.args(args);
+    let out =
+        run_cmd_timeout(&mut c, None, timeout).with_context(|| format!("cannot run {cmd}"))?;
     if !out.status.success() {
         bail!(
             "{cmd} {} failed: {}",
@@ -131,20 +251,15 @@ fn run(cmd: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn run(cmd: &str, args: &[&str]) -> Result<String> {
+    run_timeout(cmd, args, Duration::from_secs(20))
+}
+
 fn run_stdin(cmd: &str, args: &[&str], input: &str) -> Result<()> {
-    use std::io::Write;
-    let mut c = Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
+    let mut c = Command::new(cmd);
+    c.args(args);
+    let out = run_cmd_timeout(&mut c, Some(input.as_bytes()), Duration::from_secs(20))
         .with_context(|| format!("cannot run {cmd}"))?;
-    c.stdin
-        .take()
-        .ok_or_else(|| anyhow!("no stdin"))?
-        .write_all(input.as_bytes())?;
-    let out = c.wait_with_output()?;
     if !out.status.success() {
         bail!(
             "{cmd} failed: {}",
@@ -154,21 +269,77 @@ fn run_stdin(cmd: &str, args: &[&str], input: &str) -> Result<()> {
     Ok(())
 }
 
-// --------------------------------------------------------------- validation --
-
-pub fn valid_ifname(n: &str) -> bool {
-    !n.is_empty()
-        && n.len() <= 15
-        && n.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+pub(crate) fn save_state(name: &str, batch: &str, rp_all: Option<&str>, extra: Option<&str>) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = fs::create_dir_all(RUN_DIR);
+    let path = Path::new(RUN_DIR).join("state.json");
+    let tmp = Path::new(RUN_DIR).join("state.json.tmp");
+    let mut obj = serde_json::json!({
+        "tun": name,
+        "batch": batch,
+        "rp_all": rp_all,
+    });
+    if let Some(ex) = extra {
+        obj["extra"] = serde_json::Value::String(ex.to_string());
+    }
+    let _ = fs::remove_file(&tmp);
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+    {
+        if f.write_all(obj.to_string().as_bytes())
+            .and_then(|()| f.sync_all())
+            .is_ok()
+        {
+            drop(f);
+            let _ = fs::rename(&tmp, &path);
+        } else {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+        }
+    }
 }
+
+// --------------------------------------------------------------- validation --
 
 pub fn valid_cidr(c: &str) -> bool {
     sepehr_core::config::valid_cidr(c)
 }
 
+const MAX_BYPASS_UIDS: usize = 128;
+const MAX_KEEP_DIRECT: usize = 64;
+
+fn unique_uids(uids: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(uids.len().min(MAX_BYPASS_UIDS));
+    for &u in uids {
+        if out.len() >= MAX_BYPASS_UIDS {
+            break;
+        }
+        if !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    out
+}
+
+fn unique_keep_direct(cidrs: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(cidrs.len().min(MAX_KEEP_DIRECT));
+    for c in cidrs {
+        if out.len() >= MAX_KEEP_DIRECT {
+            break;
+        }
+        if !out.iter().any(|x| x == c) {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
 pub fn validate(p: &UpParams) -> Result<(SocketAddr, Ipv4Addr)> {
-    if !valid_ifname(&p.tun_name) {
+    if !sepehr_core::is_tunnel_iface(&p.tun_name) {
         bail!("invalid interface name");
     }
     if !(576..=1500).contains(&p.mtu) {
@@ -221,6 +392,12 @@ pub fn validate(p: &UpParams) -> Result<(SocketAddr, Ipv4Addr)> {
     if p.bypass_cidrs.len() > 20_000 {
         bail!("too many bypass rules");
     }
+    if p.bypass_uids.len() > MAX_BYPASS_UIDS {
+        bail!("too many bypass UIDs");
+    }
+    if p.keep_direct.len() > MAX_KEEP_DIRECT {
+        bail!("too many keep_direct rules");
+    }
     Ok((relay, dns))
 }
 
@@ -265,7 +442,7 @@ fn route_batch_base(p: &UpParams, add: bool) -> String {
         p.mark
     ));
     b.push_str(&format!("rule {verb} priority {PRIO_TUN} lookup {TABLE}\n"));
-    for u in &p.bypass_uids {
+    for u in unique_uids(&p.bypass_uids) {
         b.push_str(&format!(
             "rule {verb} priority {PRIO_UID} uidrange {u}-{u} lookup main\n"
         ));
@@ -311,7 +488,7 @@ pub fn bypass_elements(p: &UpParams) -> Vec<String> {
     let bypass = CidrSet::parse(&p.bypass_cidrs.join("\n"))
         .subtract(&CidrSet::parse(&tunnel_internal(p).join("\n")));
     let mut all = bypass.to_cidrs();
-    all.extend(p.keep_direct.iter().cloned());
+    all.extend(unique_keep_direct(&p.keep_direct));
     CidrSet::parse(&all.join("\n")).to_cidrs()
 }
 
@@ -339,6 +516,8 @@ pub fn nft_route(p: &UpParams, gid: Option<u32>) -> String {
     }
     s.push_str("  }\n  set dyn_bypass4 {\n    type ipv4_addr; flags timeout; timeout 15m; size 16384;\n  }\n");
     s.push_str("  chain route_out {\n    type route hook output priority -150; policy accept;\n");
+    s.push_str("    udp sport 68 udp dport 67 accept\n");
+    s.push_str("    ip daddr { 224.0.0.0/4, 255.255.255.255/32 } accept\n");
     if p.wg.is_some() || p.ike.is_some() {
         // never mark the tunnel's own resolver, whatever the sets below contain
         let internal = tunnel_internal(p);
@@ -346,6 +525,9 @@ pub fn nft_route(p: &UpParams, gid: Option<u32>) -> String {
             "    ip daddr {{ {} }} accept\n",
             internal.join(", ")
         ));
+    } else {
+        let virt = sepehr_core::tunshim::VIRTUAL_DNS;
+        s.push_str(&format!("    ip daddr {{ {virt}/32 }} accept\n"));
     }
     // engine sockets (mark 0xff) are never touched
     s.push_str(&format!(
@@ -413,10 +595,19 @@ fn setup_tunnel_dns(p: &UpParams, name: &str, dns: Ipv4Addr) -> Result<Resolver>
 
 /// DNS-aware bypass: add the addresses of an Iranian domain to the dynamic set.
 pub fn bypass_add(ips: &[String]) -> Result<()> {
+    let virt = sepehr_core::tunshim::VIRTUAL_DNS;
     let list: Vec<Ipv4Addr> = ips
         .iter()
         .filter_map(|i| i.parse::<Ipv4Addr>().ok())
-        .filter(|i| !i.is_loopback() && !i.is_unspecified() && !i.is_multicast())
+        .filter(|i| {
+            let o = i.octets();
+            !i.is_loopback()
+                && !i.is_unspecified()
+                && !i.is_multicast()
+                && !i.is_broadcast()
+                && *i != virt
+                && !(o[0] == 10 && o[1] == 255 && o[2] == 255)
+        })
         .take(128)
         .collect();
     if list.is_empty() {
@@ -536,11 +727,19 @@ pub fn nft_killswitch(p: &UpParams) -> String {
     s.push_str("    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } accept\n");
     s.push_str("    udp sport 68 udp dport 67 accept\n");
     if let Some(k) = &p.ike {
-        // IKE / ESP to the node leave outside the tunnel
-        s.push_str(&format!("    ip daddr {} accept\n", k.server));
+        // Only IKE (UDP 500/4500) and ESP to the node leave outside the tunnel
+        s.push_str(&format!(
+            "    ip daddr {} udp dport {{ 500, 4500 }} accept\n",
+            k.server
+        ));
+        s.push_str(&format!(
+            "    ip daddr {} meta l4proto esp accept\n",
+            k.server
+        ));
     }
-    if !p.bypass_uids.is_empty() {
-        let ids: Vec<String> = p.bypass_uids.iter().map(|u| u.to_string()).collect();
+    let uids = unique_uids(&p.bypass_uids);
+    if !uids.is_empty() {
+        let ids: Vec<String> = uids.iter().map(|u| u.to_string()).collect();
         s.push_str(&format!("    meta skuid {{ {} }} accept\n", ids.join(", ")));
     }
     s.push_str("    drop\n  }\n}\n");
@@ -591,10 +790,14 @@ fn have(cmd: &str) -> bool {
 
 fn resolved_active() -> bool {
     have("resolvectl")
-        && Command::new("systemctl")
-            .args(["is-active", "--quiet", "systemd-resolved"])
-            .status()
-            .map(|s| s.success())
+        && run_status_timeout(
+            "systemctl",
+            &["is-active", "--quiet", "systemd-resolved"],
+            Duration::from_secs(5),
+        )
+        && fs::read_to_string("/etc/resolv.conf")
+            .ok()
+            .and_then(|c| first_nameserver(&c).map(|ns| ns == "127.0.0.53"))
             .unwrap_or(false)
 }
 
@@ -744,12 +947,35 @@ fn restore_dns(r: &mut Resolver, name: &str) {
 }
 
 fn restore_resolv_conf(backup: &Path, link: Option<&Path>) {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let conf = Path::new("/etc/resolv.conf");
-    let _ = fs::remove_file(conf);
+    let tmp = Path::new("/etc/resolv.conf.sepehr.restore");
     if let Some(l) = link {
-        let _ = std::os::unix::fs::symlink(l, conf);
+        let _ = fs::remove_file(tmp);
+        if std::os::unix::fs::symlink(l, tmp).is_ok() {
+            let _ = fs::rename(tmp, conf);
+        }
     } else if backup.exists() {
-        let _ = fs::copy(backup, conf);
+        if let Ok(data) = fs::read(backup) {
+            let _ = fs::remove_file(tmp);
+            if let Ok(mut f) = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o644)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(tmp)
+            {
+                if f.write_all(&data).and_then(|()| f.sync_all()).is_ok() {
+                    let _ = f.set_permissions(fs::Permissions::from_mode(0o644));
+                    drop(f);
+                    let _ = fs::rename(tmp, conf);
+                } else {
+                    drop(f);
+                    let _ = fs::remove_file(tmp);
+                }
+            }
+        }
     }
     let _ = fs::remove_file(backup);
     let _ = fs::remove_file(Path::new(RUN_DIR).join("resolv.conf.link"));
@@ -757,10 +983,9 @@ fn restore_resolv_conf(backup: &Path, link: Option<&Path>) {
 
 fn restore_resolv_backup_if_present() {
     let bak = Path::new(RUN_DIR).join("resolv.conf.bak");
-    if bak.exists() {
-        let link = fs::read_to_string(Path::new(RUN_DIR).join("resolv.conf.link"))
-            .ok()
-            .map(PathBuf::from);
+    let link_file = Path::new(RUN_DIR).join("resolv.conf.link");
+    if bak.exists() || link_file.exists() {
+        let link = fs::read_to_string(&link_file).ok().map(PathBuf::from);
         restore_resolv_conf(&bak, link.as_deref());
     }
 }
@@ -835,8 +1060,12 @@ pub fn up(p: &UpParams) -> Result<Tun> {
         }
     }
     fs::create_dir_all(RUN_DIR)?;
-    cleanup_stale(); // never stack on top of leftovers
+    // Never drop `sepehr_udp` (the user's anti-WebRTC block) during TUN bring-up.
+    cleanup_stale_inner(false);
+    let batch_down = route_batch(p, false);
+    save_state(&p.tun_name, &batch_down, None, None);
     let rp_all = rp_all_relax();
+    save_state(&p.tun_name, &batch_down, rp_all.as_deref(), None);
     if let Some(wg) = &p.wg {
         return up_wg(p, wg, rp_all, dns);
     }
@@ -847,6 +1076,7 @@ pub fn up(p: &UpParams) -> Result<Tun> {
         Some(b) => b,
         None => {
             rp_all_restore(rp_all.as_deref());
+            let _ = fs::remove_file(Path::new(RUN_DIR).join("state.json"));
             bail!(
                 "hev-socks5-tunnel is not installed in a root-owned directory (/usr/libexec/sepehr)"
             );
@@ -893,27 +1123,24 @@ pub fn up(p: &UpParams) -> Result<Tun> {
             ],
         )?;
         nft_apply(&nft_route(p, sepehr_gid()))?;
-        ip_batch(&route_batch(p, true), false)?;
-        nm_connectivity_pause(true);
         nft_apply(&nft_main(p))?;
         if p.kill_switch {
             nft_apply(&nft_killswitch(p))?;
         }
+        ip_batch(&route_batch(p, true), false)?;
+        nm_connectivity_pause(true);
         setup_tunnel_dns(p, &name, dns)
     })();
     match result {
         Ok(resolver) => {
-            let _ = fs::write(
-                Path::new(RUN_DIR).join("state.json"),
-                serde_json::json!({"tun": name, "batch": route_batch(p, false), "rp_all": rp_all})
-                    .to_string(),
-            );
-            Ok(Tun::new(Some(hev), name, resolver, rp_all))
+            save_state(&name, &batch_down, rp_all.as_deref(), None);
+            Ok(Tun::new(TunBackend::Hev, Some(hev), name, resolver, rp_all))
         }
         Err(e) => {
             let _ = hev.kill();
             let _ = hev.wait();
-            teardown_system(&name, Some(&route_batch(p, false)), rp_all.as_deref());
+            teardown_system(&name, Some(&batch_down), rp_all.as_deref());
+            let _ = fs::remove_file(Path::new(RUN_DIR).join("state.json"));
             Err(e)
         }
     }
@@ -995,19 +1222,10 @@ fn redact_wg(text: &str, w: &WgParams) -> String {
 /// `wg` accepts: it never has to open `/run/sepehr/...` (denied by the profile)
 /// and needs no DAC capability. The secrets never touch the disk on this path.
 fn wg_setconf_pipe(name: &str, conf: &str) -> std::result::Result<(), String> {
-    use std::io::Write;
-    let mut c = Command::new("wg")
-        .args(["setconf", name, "/dev/stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot run wg: {e}"))?;
-    if let Some(mut si) = c.stdin.take() {
-        // a write error (EPIPE) just means wg already exited; its status explains why
-        let _ = si.write_all(conf.as_bytes());
-    }
-    let out = c.wait_with_output().map_err(|e| e.to_string())?;
+    let mut c = Command::new("wg");
+    c.args(["setconf", name, "/dev/stdin"]).env("LC_ALL", "C");
+    let out = run_cmd_timeout(&mut c, Some(conf.as_bytes()), Duration::from_secs(10))
+        .map_err(|e| format!("cannot run wg: {e:#}"))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -1021,14 +1239,12 @@ fn wg_leftover_file(name: &str) -> PathBuf {
 
 /// Fallback for a system whose profile also refuses the pipe: a 0600 file inside
 /// `/etc/wireguard`, which the profile (and every other setup) allows `wg` to read.
-/// It exists for the duration of one command and is removed right after; the
-/// directory is removed again too when we had to create it.
+/// It exists for the duration of one command and is removed right after.
 fn wg_setconf_file(name: &str, conf: &str) -> std::result::Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = Path::new(WG_ALLOWED_DIR);
-    let created = !dir.exists();
-    if created {
+    if !dir.exists() {
         fs::DirBuilder::new()
             .mode(0o700)
             .create(dir)
@@ -1041,18 +1257,15 @@ fn wg_setconf_file(name: &str, conf: &str) -> std::result::Result<(), String> {
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&path)
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         f.write_all(conf.as_bytes()).map_err(|e| e.to_string())?;
         drop(f);
-        let out = Command::new("wg")
-            .arg("setconf")
-            .arg(name)
-            .arg(&path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .output()
-            .map_err(|e| format!("cannot run wg: {e}"))?;
+        let mut c = Command::new("wg");
+        c.arg("setconf").arg(name).arg(&path).env("LC_ALL", "C");
+        let out = run_cmd_timeout(&mut c, None, Duration::from_secs(10))
+            .map_err(|e| format!("cannot run wg: {e:#}"))?;
         if out.status.success() {
             Ok(())
         } else {
@@ -1060,9 +1273,6 @@ fn wg_setconf_file(name: &str, conf: &str) -> std::result::Result<(), String> {
         }
     })();
     let _ = fs::remove_file(&path);
-    if created {
-        let _ = fs::remove_dir(dir); // only succeeds while it is empty
-    }
     result
 }
 
@@ -1087,11 +1297,16 @@ fn wg_apply(name: &str, conf: &str, w: &WgParams) -> Result<()> {
 }
 
 /// Remove files an older helper (<= 0.4.2) or a crash may have left behind.
-fn wg_remove_leftovers() {
+/// Never removes `/etc/wireguard` itself.
+fn wg_remove_leftovers(name: &str) {
     let _ = fs::remove_file(Path::new(RUN_DIR).join("wg.key"));
     let _ = fs::remove_file(Path::new(RUN_DIR).join("wg.psk"));
-    let _ = fs::remove_file(wg_leftover_file("sepehrwg0"));
-    let _ = fs::remove_dir(WG_ALLOWED_DIR); // only if empty (we created it)
+    if sepehr_core::is_tunnel_iface(name) {
+        let _ = fs::remove_file(wg_leftover_file(name));
+    }
+    if name != "sepehrwg0" {
+        let _ = fs::remove_file(wg_leftover_file("sepehrwg0"));
+    }
 }
 
 /// Kernel WireGuard backend: `sepehrwg0` + the same policy routing, bypass set,
@@ -1100,14 +1315,14 @@ fn wg_remove_leftovers() {
 fn up_wg(p: &UpParams, w: &WgParams, rp_all: Option<String>, dns: Ipv4Addr) -> Result<Tun> {
     if !have("wg") {
         rp_all_restore(rp_all.as_deref());
+        let _ = fs::remove_file(Path::new(RUN_DIR).join("state.json"));
         bail!("kernel WireGuard is unavailable: 'wg' (wireguard-tools) is not installed");
     }
     let name = p.tun_name.clone();
+    let batch_down = route_batch(p, false);
+    save_state(&name, &batch_down, rp_all.as_deref(), None);
     let result = (|| -> Result<Resolver> {
-        let _ = Command::new("modprobe")
-            .arg("wireguard")
-            .stderr(Stdio::null())
-            .status();
+        let _ = run_status_timeout("modprobe", &["-q", "wireguard"], Duration::from_secs(5));
         run("ip", &["link", "add", "dev", &name, "type", "wireguard"])
             .map_err(|e| anyhow!("kernel WireGuard is unavailable: {e}"))?;
         wg_apply(&name, &wg_conf(p, w), w)?;
@@ -1130,26 +1345,29 @@ fn up_wg(p: &UpParams, w: &WgParams, rp_all: Option<String>, dns: Ipv4Addr) -> R
             ],
         )?;
         nft_apply(&nft_route(p, sepehr_gid()))?;
-        ip_batch(&route_batch(p, true), false)?;
-        nm_connectivity_pause(true);
         nft_apply(&nft_main(p))?;
         if p.kill_switch {
             nft_apply(&nft_killswitch(p))?;
         }
+        ip_batch(&route_batch(p, true), false)?;
+        nm_connectivity_pause(true);
         setup_tunnel_dns(p, &name, dns)
     })();
     match result {
         Ok(resolver) => {
-            let _ = fs::write(
-                Path::new(RUN_DIR).join("state.json"),
-                serde_json::json!({"tun": name, "batch": route_batch(p, false), "rp_all": rp_all})
-                    .to_string(),
-            );
-            Ok(Tun::new(None, name, resolver, rp_all))
+            save_state(&name, &batch_down, rp_all.as_deref(), None);
+            Ok(Tun::new(
+                TunBackend::WireGuard,
+                None,
+                name,
+                resolver,
+                rp_all,
+            ))
         }
         Err(e) => {
-            wg_remove_leftovers();
-            teardown_system(&name, Some(&route_batch(p, false)), rp_all.as_deref());
+            wg_remove_leftovers(&name);
+            teardown_system(&name, Some(&batch_down), rp_all.as_deref());
+            let _ = fs::remove_file(Path::new(RUN_DIR).join("state.json"));
             Err(e)
         }
     }
@@ -1188,6 +1406,7 @@ fn teardown_system(name: &str, batch: Option<&str>, rp_all: Option<&str>) {
 }
 
 /// Is this the XFRM interface of the IKEv2 backend (`sepehrike*`)?
+#[cfg(test)]
 pub fn is_ike_iface(name: &str) -> bool {
     ike::is_ike_name(name)
 }
@@ -1197,20 +1416,27 @@ pub fn ike_sa_state() -> ike::SaState {
     ike::sa_state()
 }
 
+pub fn ike_age_from(state: ike::SaState) -> Option<u64> {
+    match state {
+        ike::SaState::Established => Some(0),
+        ike::SaState::Down => Some(ike::DEAD_AGE),
+        ike::SaState::Unknown => None,
+    }
+}
+
 /// `wg show <if> latest-handshakes` → seconds since the last handshake of the peer
 /// (`None` = never completed). Only the interface name is passed; no secret is involved.
 pub fn wg_handshake_age(name: &str) -> Option<u64> {
     if ike::is_ike_name(name) {
         return ike::age();
     }
-    if !valid_ifname(name) {
+    if !sepehr_core::is_tunnel_iface(name) {
         return None;
     }
-    let out = Command::new("wg")
-        .args(["show", name, "latest-handshakes"])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut c = Command::new("wg");
+    c.args(["show", name, "latest-handshakes"])
+        .env("LC_ALL", "C");
+    let out = run_cmd_timeout(&mut c, None, Duration::from_secs(5)).ok()?;
     parse_latest_handshake(
         &String::from_utf8_lossy(&out.stdout),
         std::time::SystemTime::now()
@@ -1231,22 +1457,38 @@ pub fn parse_latest_handshake(out: &str, now: u64) -> Option<u64> {
 
 /// Move the single peer of `name` to a new endpoint (`wg set <if> peer <key> endpoint <ip:port>`).
 pub fn wg_set_endpoint(name: &str, peer_pub: &str, endpoint: &str) -> Result<()> {
+    if !sepehr_core::is_tunnel_iface(name) {
+        bail!("invalid interface name");
+    }
     let ep: SocketAddr = endpoint
         .parse()
         .map_err(|_| anyhow!("invalid WireGuard endpoint"))?;
     if !ep.is_ipv4() || ep.port() == 0 {
         bail!("the WireGuard endpoint must be IPv4 with a port");
     }
-    run(
-        "wg",
-        &["set", name, "peer", peer_pub, "endpoint", &ep.to_string()],
-    )
-    .map(|_| ())
+    let mut c = Command::new("wg");
+    c.args(["set", name, "peer", peer_pub, "endpoint", &ep.to_string()])
+        .env("LC_ALL", "C");
+    let out = run_cmd_timeout(&mut c, None, Duration::from_secs(10)).context("cannot run wg")?;
+    if !out.status.success() {
+        bail!(
+            "wg set endpoint failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 impl Tun {
-    fn new(hev: Option<Child>, name: String, resolver: Resolver, rp_all: Option<String>) -> Self {
+    fn new(
+        backend: TunBackend,
+        hev: Option<Child>,
+        name: String,
+        resolver: Resolver,
+        rp_all: Option<String>,
+    ) -> Self {
         Self {
+            backend,
             hev,
             name,
             resolver: Some(resolver),
@@ -1255,8 +1497,12 @@ impl Tun {
         }
     }
 
+    pub fn backend(&self) -> TunBackend {
+        self.backend
+    }
+
     pub fn is_wg(&self) -> bool {
-        self.hev.is_none()
+        self.backend == TunBackend::WireGuard
     }
 
     pub fn pid(&self) -> u32 {
@@ -1308,6 +1554,10 @@ impl Drop for Tun {
 
 /// Undo whatever a crashed helper left behind.
 pub fn cleanup_stale() {
+    cleanup_stale_inner(true);
+}
+
+fn cleanup_stale_inner(drop_udp: bool) {
     let state = Path::new(RUN_DIR).join("state.json");
     let (state_name, batch, rp_all) = fs::read_to_string(&state)
         .ok()
@@ -1316,7 +1566,7 @@ pub fn cleanup_stale() {
             (
                 v["tun"]
                     .as_str()
-                    .filter(|s| valid_ifname(s))
+                    .filter(|s| sepehr_core::is_tunnel_iface(s))
                     .map(|s| s.to_string()),
                 v["batch"].as_str().map(|s| s.to_string()),
                 v["rp_all"].as_str().map(|s| s.to_string()),
@@ -1359,9 +1609,15 @@ pub fn cleanup_stale() {
             nft_drop(family, table);
         }
     }
-    wg_remove_leftovers();
+    ike::cleanup();
+    for n in &ifaces {
+        wg_remove_leftovers(n);
+    }
     nft_drop("ip", NFT_RT);
-    nft_drop("inet", NFT_UDP);
+    if drop_udp {
+        nft_drop("inet", NFT_UDP);
+        crate::update::cleanup_stale_updates();
+    }
 }
 
 pub fn block_udp(uid: u32) -> Result<()> {
@@ -1373,36 +1629,151 @@ pub fn unblock_udp() {
     nft_drop("inet", NFT_UDP);
 }
 
-/// `setcap cap_net_admin+ep` on a user copy of Aether (needed for `--mark`).
-pub fn grant_mark_cap(path: &str, peer_uid: u32) -> Result<()> {
+fn user_home_dir(uid: u32) -> Option<PathBuf> {
+    use std::ffi::CStr;
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    loop {
+        // SAFETY: valid pointers and buffer length for `getpwuid_r`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        let pw = unsafe { pwd.assume_init_ref() };
+        if pw.pw_dir.is_null() {
+            return None;
+        }
+        let dir = unsafe { CStr::from_ptr(pw.pw_dir) }
+            .to_string_lossy()
+            .into_owned();
+        return Some(PathBuf::from(dir));
+    }
+}
+
+fn check_safe_ancestors(path: &Path, peer_uid: u32) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let p = fs::canonicalize(path).context("no such file")?;
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        let m = fs::symlink_metadata(dir).context("cannot inspect parent directory")?;
+        if !m.file_type().is_dir() {
+            bail!("parent path component is not a real directory");
+        }
+        if m.uid() != 0 && m.uid() != peer_uid {
+            bail!("parent directory belongs to another user");
+        }
+        if m.mode() & 0o022 != 0 {
+            bail!("parent directory is writable by other users");
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+/// Apply `cap_net_admin+ep` (`VFS_CAP_REVISION_2`) directly to an open file descriptor via `fsetxattr`.
+fn set_cap_net_admin_fd(f: &fs::File) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::io::AsRawFd;
+    const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
+    const VFS_CAP_FLAGS_EFFECTIVE: u32 = 0x0000_0001;
+    const CAP_NET_ADMIN_MASK: u32 = 1u32 << 12;
+    let mut cap = [0u8; 20];
+    cap[0..4].copy_from_slice(&(VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE).to_le_bytes());
+    cap[4..8].copy_from_slice(&CAP_NET_ADMIN_MASK.to_le_bytes());
+    let attr = CString::new("security.capability").unwrap();
+    // SAFETY: `f` is a valid open fd, `attr` is NUL-terminated, and `cap` is a 20-byte vfs_cap_data struct.
+    let rc = unsafe {
+        libc::fsetxattr(
+            f.as_raw_fd(),
+            attr.as_ptr(),
+            cap.as_ptr().cast(),
+            cap.len(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("fsetxattr(security.capability) failed");
+    }
+    Ok(())
+}
+
+/// Grant `cap_net_admin+ep` to `/usr/libexec/sepehr/aether` (root-owned) or canonical
+/// `~/.local/share/sepehr/bin/aether` (owned by `peer_uid`). Zero-TOCTOU: validates and
+/// applies `security.capability` on the single opened fd (`O_NOFOLLOW`).
+pub fn grant_mark_cap(path: &str, peer_uid: u32) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let p = sepehr_core::updater::lexical_abs(path)?;
     if p.file_name().and_then(|n| n.to_str()) != Some("aether") {
         bail!("only the aether binary can be granted this capability");
     }
-    let m = fs::metadata(&p)?;
+    let is_system = p == Path::new("/usr/libexec/sepehr/aether");
+    let is_user = user_home_dir(peer_uid)
+        .map(|h| p == h.join(".local/share/sepehr/bin/aether"))
+        .unwrap_or(false);
+    if !(is_system || is_user) {
+        bail!("refusing to grant capabilities to this location");
+    }
+    check_safe_ancestors(&p, peer_uid)?;
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&p)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => anyhow!("refusing symbolic link"),
+            _ => anyhow!("cannot open aether binary: {e}"),
+        })?;
+    let m = f.metadata()?;
     if !m.is_file() {
         bail!("not a regular file");
     }
+    if m.nlink() != 1 {
+        bail!("refusing binary with multiple hard links");
+    }
+    if m.mode() & 0o022 != 0 {
+        bail!("refusing binary writable by group or others");
+    }
+    if is_system && m.uid() != 0 {
+        bail!("system aether binary must be root-owned");
+    }
+    if !is_system && m.uid() != peer_uid {
+        bail!("user aether binary must be owned by the caller");
+    }
     let mut magic = [0u8; 4];
-    use std::io::Read;
-    fs::File::open(&p)?.read_exact(&mut magic)?;
+    f.read_exact(&mut magic)?;
     if &magic != b"\x7fELF" {
         bail!("not an ELF executable");
     }
-    let root_owned = m.uid() == 0 && m.mode() & 0o022 == 0;
-    let in_users_dir = m.uid() == peer_uid && p.to_string_lossy().contains("/sepehr/bin/");
-    if !(root_owned || in_users_dir) {
-        bail!("refusing to grant capabilities to this location");
+    f.seek(SeekFrom::Start(0))?;
+    let digest = sepehr_core::updater::sha256_reader(&mut f)?;
+    match option_env!("SEPEHR_AETHER_SHA256")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(expected) => {
+            if !digest.eq_ignore_ascii_case(expected) {
+                bail!("aether SHA-256 mismatch — refusing to grant cap_net_admin");
+            }
+        }
+        None if !is_system => {
+            bail!("SEPEHR_AETHER_SHA256 is not pinned — refusing to grant cap_net_admin to a user-owned binary");
+        }
+        None => {}
     }
-    run(
-        "setcap",
-        &[
-            "cap_net_admin+ep",
-            p.to_str().ok_or_else(|| anyhow!("bad path"))?,
-        ],
-    )
-    .map(|_| ())
+    set_cap_net_admin_fd(&f)
 }
 
 #[cfg(test)]
@@ -1454,6 +1825,15 @@ mod tests {
     #[test]
     fn validation_rejects_dangerous_input() {
         assert!(validate(&params()).is_ok());
+        let mut p = params();
+        p.tun_name = "eth0".into();
+        assert!(validate(&p).is_err(), "only Sepehr TUN_IFACES allowed");
+        let mut p = params();
+        p.bypass_uids = (0..129).collect();
+        assert!(validate(&p).is_err(), "bypass_uids capped at 128");
+        let mut p = params();
+        p.keep_direct = (0..65).map(|i| format!("198.51.100.{i}/32")).collect();
+        assert!(validate(&p).is_err(), "keep_direct capped at 64");
         let mut p = params();
         p.tun_name = "x; reboot".into();
         assert!(validate(&p).is_err());
@@ -1805,10 +2185,16 @@ mod tests {
         assert!(
             CidrSet::parse(&bypass_elements(&p).join("\n")).contains("10.9.9.9".parse().unwrap())
         );
-        // hev mode keeps its old behaviour: no per-resolver ip rule, no accept rule
+        // hev mode keeps no per-resolver ip rule, and protects 198.18.0.2 in nft_route
         let h = params();
         assert!(!route_batch(&h, true).contains(" to "));
-        assert!(!nft_route(&h, None).contains("ip daddr {"));
+        let hrt = nft_route(&h, None);
+        assert!(hrt.contains("ip daddr { 198.18.0.2/32 } accept"), "{hrt}");
+        assert!(hrt.contains("udp sport 68 udp dport 67 accept"), "{hrt}");
+        assert!(
+            hrt.contains("ip daddr { 224.0.0.0/4, 255.255.255.255/32 } accept"),
+            "{hrt}"
+        );
     }
 
     #[test]
@@ -1890,7 +2276,7 @@ mod tests {
                 ..ok.clone()
             },
             IkeParams {
-                password: "p#ss".into(),
+                password: "p\nss".into(),
                 ..ok.clone()
             },
             IkeParams {
@@ -1904,6 +2290,12 @@ mod tests {
         ] {
             assert!(ike::validate_ike(&bad).is_err(), "{bad:?}");
         }
+        // Quoted/escaped ASCII-graphic secrets (including '#', '"', '\') are accepted safely.
+        assert!(ike::validate_ike(&IkeParams {
+            password: "p#\"\\ss".into(),
+            ..ok.clone()
+        })
+        .is_ok());
         let mut p = up_ike_params();
         p.wg = Some(wg_params());
         assert!(
@@ -1920,13 +2312,17 @@ mod tests {
         let p = up_ike_params();
         let k = p.ike.clone().unwrap();
         let (first, second) = ike::ike_up_batches(&p, &k);
-        let rule = "rule add priority 80 to 185.1.2.3/32 lookup main";
+        let rule_500 = "rule add priority 80 to 185.1.2.3/32 ipproto udp dport 500 lookup main";
+        let rule_4500 = "rule add priority 80 to 185.1.2.3/32 ipproto udp dport 4500 lookup main";
+        let rule_esp = "rule add priority 80 to 185.1.2.3/32 ipproto esp lookup main";
         let installed = format!("{first}{second}");
-        assert_eq!(installed.matches(rule).count(), 1, "{installed}");
-        assert!(
-            first.contains(rule) && !second.contains(" priority 80 "),
-            "{second}"
-        );
+        for rule in [rule_500, rule_4500, rule_esp] {
+            assert_eq!(installed.matches(rule).count(), 1, "{installed}");
+            assert!(
+                first.contains(rule) && !second.contains(" priority 80 "),
+                "{second}"
+            );
+        }
         // no rule line at all is installed twice
         let mut seen = std::collections::HashSet::new();
         for l in installed.lines() {
@@ -1939,13 +2335,15 @@ mod tests {
         a.sort_unstable();
         b.sort_unstable();
         assert_eq!(a, b);
-        // teardown (down / state.json / cleanup) still deletes the node rule, once
+        // teardown (down / state.json / cleanup) still deletes the node rules, once each
         let down = route_batch(&p, false);
-        assert_eq!(
-            down.matches("rule del priority 80 to 185.1.2.3/32 lookup main")
-                .count(),
-            1
-        );
+        for d_rule in [
+            "rule del priority 80 to 185.1.2.3/32 ipproto udp dport 500 lookup main",
+            "rule del priority 80 to 185.1.2.3/32 ipproto udp dport 4500 lookup main",
+            "rule del priority 80 to 185.1.2.3/32 ipproto esp lookup main",
+        ] {
+            assert_eq!(down.matches(d_rule).count(), 1, "{down}");
+        }
         // the non-IKE modes never touch it
         let w = ws_params("10.255.255.3", &["10.0.0.0/8"]);
         assert!(!route_batch(&w, true).contains(" priority 80 "));
@@ -1958,19 +2356,26 @@ mod tests {
         assert_eq!(dns.to_string(), "10.255.255.1");
         let up = route_batch(&p, true);
         assert!(
-            up.contains("rule add priority 80 to 185.1.2.3/32 lookup main"),
+            up.contains("rule add priority 80 to 185.1.2.3/32 ipproto udp dport 500 lookup main")
+                && up.contains(
+                    "rule add priority 80 to 185.1.2.3/32 ipproto udp dport 4500 lookup main"
+                )
+                && up.contains("rule add priority 80 to 185.1.2.3/32 ipproto esp lookup main"),
             "{up}"
         );
         assert!(
             up.contains("rule add priority 85 to 10.255.255.0/24 lookup 7777"),
             "{up}"
         );
-        assert!(route_batch(&p, false).contains("rule del priority 80 to 185.1.2.3/32 lookup main"));
+        assert!(route_batch(&p, false)
+            .contains("rule del priority 80 to 185.1.2.3/32 ipproto esp lookup main"));
         let ks = nft_killswitch(&p);
         assert!(
-            ks.contains("ip daddr 185.1.2.3 accept"),
-            "IKE/ESP must pass the kill switch: {ks}"
+            ks.contains("ip daddr 185.1.2.3 udp dport { 500, 4500 } accept")
+                && ks.contains("ip daddr 185.1.2.3 meta l4proto esp accept"),
+            "only IKE/ESP must pass the kill switch: {ks}"
         );
+        assert!(!ks.contains("ip daddr 185.1.2.3 accept"), "{ks}");
         assert!(ks.contains("oifname \"sepehrike0\" accept"));
         let rt = nft_route(&p, None);
         assert!(rt.contains("ip daddr { 10.255.255.0/24 } accept"));
@@ -2046,7 +2451,11 @@ mod tests {
         );
         let bad = "loading connection 'sepehr-ike' failed: invalid value for: proposals\n";
         assert!(ike::load_outcome(bad).is_err());
-        let ok = format!("{NOISE}loaded connection 'sepehr-ike'\nloaded eap secret 'eap-sepehr'\nsuccessfully loaded 1 connections, 0 unloaded\n");
+        let no_auth = format!("{NOISE}loaded connection 'sepehr-ike'\nloaded eap secret 'eap-sepehr'\nsuccessfully loaded 1 connections, 0 unloaded\n");
+        assert!(ike::load_outcome(&no_auth).is_err());
+        let bad_auth = format!("{NOISE}loaded authority 'sepehr0'\nloading authority 'sepehr1' failed: permission denied\nloaded connection 'sepehr-ike'\nloaded eap secret 'eap-sepehr'\n");
+        assert!(ike::load_outcome(&bad_auth).is_err());
+        let ok = format!("{NOISE}loaded authority 'sepehr0'\nloaded connection 'sepehr-ike'\nloaded eap secret 'eap-sepehr'\nsuccessfully loaded 1 connections, 0 unloaded\n");
         assert!(ike::load_outcome(&ok).is_ok());
     }
 
@@ -2344,5 +2753,47 @@ mod tests {
         // When dns_local is None (e.g. via Aether bridge), keep tunnel DNS directly
         p.dns_local = None;
         assert_eq!(tunnel_dns_plan(&p, dns), (None, dns));
+    }
+
+    #[test]
+    fn first_nameserver_checks_leading_entry_only() {
+        assert_eq!(
+            first_nameserver("# comment\nnameserver 198.18.0.2\nnameserver 1.1.1.1\n"),
+            Some("198.18.0.2")
+        );
+        assert_eq!(
+            first_nameserver("nameserver 192.168.1.1\nnameserver 198.18.0.2\n"),
+            Some("192.168.1.1")
+        );
+        assert_eq!(first_nameserver("# empty\n"), None);
+    }
+
+    #[test]
+    fn bypass_add_rejects_virtual_dns_and_ws_internal() {
+        assert!(bypass_add(&[
+            "198.18.0.2".into(),
+            "10.255.255.1".into(),
+            "10.255.255.3".into(),
+            "255.255.255.255".into(),
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn grant_mark_cap_refuses_arbitrary_locations() {
+        assert!(grant_mark_cap("/tmp/aether", 1000).is_err());
+        assert!(grant_mark_cap("/tmp/sepehr/bin/aether", 1000).is_err());
+        assert!(grant_mark_cap("/usr/libexec/sepehr/not-aether", 1000).is_err());
+    }
+
+    #[test]
+    fn bypass_uids_are_deduped_in_rules() {
+        let mut p = params();
+        p.bypass_uids = vec![1000, 1000, 1001, 1000];
+        let rb = route_batch(&p, true);
+        assert_eq!(rb.matches("uidrange 1000-1000").count(), 1);
+        assert_eq!(rb.matches("uidrange 1001-1001").count(), 1);
+        let ks = nft_killswitch(&p);
+        assert!(ks.contains("meta skuid { 1000, 1001 } accept"), "{ks}");
     }
 }

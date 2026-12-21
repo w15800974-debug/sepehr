@@ -62,7 +62,10 @@ echo "::endgroup::"
 
 echo "::group::2/4 Building libpsiphon.so ($PSIPHON_COMMIT)"
 git clone --quiet --depth 50 --branch shirokhorshid https://github.com/CluvexStudio/psiphon-tunnel-core.git "$WORK/psiphon"
-git -C "$WORK/psiphon" checkout --quiet "$PSIPHON_COMMIT" 2>/dev/null || echo "pinned commit not in shallow history, using shirokhorshid head"
+if ! git -C "$WORK/psiphon" checkout --quiet "$PSIPHON_COMMIT" 2>/dev/null; then
+  git -C "$WORK/psiphon" fetch --quiet --depth 1 origin "$PSIPHON_COMMIT" 2>/dev/null || true
+  git -C "$WORK/psiphon" checkout --quiet "$PSIPHON_COMMIT" 2>/dev/null || { echo "ERROR: pinned PSIPHON_COMMIT $PSIPHON_COMMIT not found" >&2; exit 1; }
+fi
 git -C "$WORK/psiphon" rev-parse HEAD > "$OUT_META/psiphon.commit"
 cp "$WORK/psiphon/LICENSE" "$OUT_META/psiphon.LICENSE" 2>/dev/null || true
 
@@ -149,6 +152,25 @@ for abi in arm64-v8a armeabi-v7a x86_64; do
           ;;
       esac
     done
+    # Verify 16 KB ELF LOAD alignment on Android 15/16 (arm64-v8a / x86_64).
+    if [ "$abi" = "arm64-v8a" ] || [ "$abi" = "x86_64" ]; then
+      bad_align="$("$READELF" -lW "$p" | python3 -c '
+import sys
+for line in sys.stdin:
+    parts = line.split()
+    if parts and parts[0] == "LOAD":
+        try:
+            align = int(parts[-1], 16)
+        except ValueError:
+            continue
+        if align < 16384:
+            print(line.rstrip())
+' || true)"
+      if [ -n "$bad_align" ]; then
+        echo "WARNING: $abi/$f has PT_LOAD alignment < 16 KB:" >&2
+        echo "$bad_align" >&2
+      fi
+    fi
   done
   hev_syms="$("$NM" -D "$JNI_DIR/$abi/libhev_socks5_tunnel.so")"
   grep -q "hev_socks5_tunnel_main_from_str" <<<"$hev_syms" || { echo "Missing hev_socks5_tunnel_main_from_str in $abi" >&2; echo "$hev_syms" >&2; exit 1; }

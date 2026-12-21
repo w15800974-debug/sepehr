@@ -31,27 +31,76 @@
 //! [`crate::wsmode::local_dns_port`] refuse that combination).
 use crate::dns;
 use crate::routes::{RouteIndex, Verdict};
-use crate::tunshim::{inject_direct, BypassMsg};
+use crate::tunshim::BypassMsg;
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{oneshot, watch, Semaphore};
+use tokio::task::JoinSet;
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(2500);
+const TCP_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const DIRECT_ACK_TIMEOUT: Duration = Duration::from_millis(150);
+const DIRECT_RECENT_TTL: Duration = Duration::from_secs(30);
+const DIRECT_CACHE_MAX: usize = 4096;
 const UPSTREAM_TRIES: usize = 2;
 const MAX_INFLIGHT: usize = 256;
 
 #[derive(Debug, Default)]
-pub struct ResolverStats {
+pub struct LocalDnsStats {
+    pub dns_answered: AtomicU64,
+    pub ads_blocked: AtomicU64,
     pub forwarded: AtomicU64,
     pub blocked: AtomicU64,
     pub aaaa_suppressed: AtomicU64,
     pub cache_hits: AtomicU64,
     pub failed: AtomicU64,
+}
+
+/// Backwards-compatible alias for [`LocalDnsStats`].
+pub type ResolverStats = LocalDnsStats;
+
+#[derive(Clone)]
+enum FlightOutcome {
+    Answered(Vec<u8>),
+    Blocked(Vec<u8>),
+    Failed,
+}
+
+type FlightKey = (String, u16, u16);
+type FlightTx = watch::Sender<Option<FlightOutcome>>;
+type FlightRx = watch::Receiver<Option<FlightOutcome>>;
+type FlightMap = Mutex<HashMap<FlightKey, FlightRx>>;
+
+struct FlightGuard<'a> {
+    map: &'a FlightMap,
+    key: FlightKey,
+    tx: Option<FlightTx>,
+}
+
+impl<'a> FlightGuard<'a> {
+    fn finish(mut self, outcome: FlightOutcome) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(outcome));
+        }
+    }
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(FlightOutcome::Failed));
+        }
+    }
 }
 
 pub struct LocalResolver {
@@ -60,7 +109,9 @@ pub struct LocalResolver {
     upstream: SocketAddr,
     cache: dns::Cache,
     bypass_tx: Option<UnboundedSender<BypassMsg>>,
-    pub stats: ResolverStats,
+    notified_direct: Mutex<HashMap<Ipv4Addr, Instant>>,
+    inflight: FlightMap,
+    pub stats: Arc<LocalDnsStats>,
 }
 
 impl LocalResolver {
@@ -74,19 +125,70 @@ impl LocalResolver {
             upstream,
             cache: dns::Cache::default(),
             bypass_tx,
-            stats: ResolverStats::default(),
+            notified_direct: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
+            stats: Arc::new(LocalDnsStats::default()),
         })
     }
 
+    pub fn stats(&self) -> Arc<LocalDnsStats> {
+        self.stats.clone()
+    }
+
     /// Feed the kernel set from a (checked) answer.
-    async fn note_direct(&self, name: &str, answer: &[u8]) {
+    /// Waits up to 150 ms for acknowledgement on new entries; on cache hits where every IP was
+    /// already acknowledged recently, sends a non-blocking refresh without stalling.
+    async fn note_direct(&self, name: &str, answer: &[u8], cache_hit: bool) {
         let Some(tx) = &self.bypass_tx else { return };
         let ips: Vec<Ipv4Addr> = self.routes.direct_ips(
             name,
             &dns::answer_cnames(answer),
             &dns::answer_ipv4s(answer),
         );
-        inject_direct(tx, ips).await;
+        if ips.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let all_recent = cache_hit && {
+            let g = self
+                .notified_direct
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ips.iter().all(|ip| {
+                g.get(ip)
+                    .is_some_and(|at| now.duration_since(*at) < DIRECT_RECENT_TTL)
+            })
+        };
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if tx.send((ips.clone(), ack_tx)).is_err() {
+            return;
+        }
+        if all_recent {
+            return;
+        }
+        let _ = tokio::time::timeout(DIRECT_ACK_TIMEOUT, ack_rx).await;
+        let mut g = self
+            .notified_direct
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.len() >= DIRECT_CACHE_MAX {
+            g.retain(|_, at| now.duration_since(*at) < DIRECT_RECENT_TTL);
+            if g.len() >= DIRECT_CACHE_MAX {
+                g.clear();
+            }
+        }
+        for ip in ips {
+            g.insert(ip, now);
+        }
+    }
+
+    fn patch_id(mut pkt: Vec<u8>, id: [u8; 2]) -> Option<Vec<u8>> {
+        if pkt.len() < 12 {
+            return None;
+        }
+        pkt[0] = id[0];
+        pkt[1] = id[1];
+        Some(pkt)
     }
 
     /// Answer one query. `None` only for packets that are not DNS queries at all.
@@ -95,6 +197,7 @@ impl LocalResolver {
         let verdict = self.routes.judge_host(&q.name);
         if verdict == Verdict::Block {
             self.stats.blocked.fetch_add(1, Ordering::Relaxed);
+            self.stats.ads_blocked.fetch_add(1, Ordering::Relaxed);
             return dns::nxdomain(query);
         }
         if q.qtype == dns::TYPE_AAAA
@@ -105,27 +208,86 @@ impl LocalResolver {
             return dns::nodata(query);
         }
         let id = [query[0], query[1]];
-        if let Some(hit) = self.cache.get(&q.name, q.qtype, id) {
+        if let Some(hit) = self.cache.get_q(&q.name, q.qtype, q.qclass, id) {
             self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+            self.stats.dns_answered.fetch_add(1, Ordering::Relaxed);
             if q.qtype == dns::TYPE_A {
-                self.note_direct(&q.name, &hit).await;
+                self.note_direct(&q.name, &hit, true).await;
             }
             return Some(hit);
         }
+
+        let key = (q.name.clone(), q.qtype, q.qclass);
+        let follower = {
+            let mut g = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rx) = g.get(&key) {
+                Some(rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                g.insert(key.clone(), rx);
+                let _ = tx;
+                None
+            }
+        };
+        if let Some(mut rx) = follower {
+            loop {
+                if let Some(outcome) = rx.borrow().clone() {
+                    return match outcome {
+                        FlightOutcome::Answered(ans) => {
+                            self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+                            self.stats.dns_answered.fetch_add(1, Ordering::Relaxed);
+                            Self::patch_id(ans, id).or_else(|| dns::servfail(query))
+                        }
+                        FlightOutcome::Blocked(nx) => {
+                            self.stats.blocked.fetch_add(1, Ordering::Relaxed);
+                            self.stats.ads_blocked.fetch_add(1, Ordering::Relaxed);
+                            Self::patch_id(nx, id).or_else(|| dns::nxdomain(query))
+                        }
+                        FlightOutcome::Failed => {
+                            self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                            dns::servfail(query)
+                        }
+                    };
+                }
+                if rx.changed().await.is_err() {
+                    self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                    return dns::servfail(query);
+                }
+            }
+        }
+
+        // Wait — retrieve our sender cleanly: insert directly when becoming leader.
+        let (tx, rx) = watch::channel(None);
+        {
+            let mut g = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            g.insert(key.clone(), rx);
+        }
+        let guard = FlightGuard {
+            map: &self.inflight,
+            key,
+            tx: Some(tx),
+        };
+
         let Some(ans) = self.forward(query).await else {
             self.stats.failed.fetch_add(1, Ordering::Relaxed);
+            guard.finish(FlightOutcome::Failed);
             return dns::servfail(query);
         };
         // a tracker hiding behind a first-party CNAME
         if self.routes.blocked_alias(&dns::answer_cnames(&ans)) {
             self.stats.blocked.fetch_add(1, Ordering::Relaxed);
-            return dns::nxdomain(query);
+            self.stats.ads_blocked.fetch_add(1, Ordering::Relaxed);
+            let nx = dns::nxdomain(query)?;
+            guard.finish(FlightOutcome::Blocked(nx.clone()));
+            return Some(nx);
         }
         self.stats.forwarded.fetch_add(1, Ordering::Relaxed);
-        self.cache.put(&q.name, q.qtype, &ans);
+        self.stats.dns_answered.fetch_add(1, Ordering::Relaxed);
+        self.cache.put_q(&q.name, q.qtype, q.qclass, &ans);
         if q.qtype == dns::TYPE_A {
-            self.note_direct(&q.name, &ans).await;
+            self.note_direct(&q.name, &ans, false).await;
         }
+        guard.finish(FlightOutcome::Answered(ans.clone()));
         Some(ans)
     }
 
@@ -142,7 +304,7 @@ impl LocalResolver {
                 loop {
                     let n = sock.recv(&mut buf).await.ok()?;
                     // only the answer to *this* query (id + QR bit)
-                    if n >= 12 && buf[0..2] == query[0..2] && buf[2] & 0x80 != 0 {
+                    if dns::reply_matches(query, &buf[..n]) {
                         return Some(n);
                     }
                 }
@@ -167,10 +329,11 @@ impl LocalResolver {
             .await
             .ok()?
             .ok()?;
-        tokio::time::timeout(UPSTREAM_TIMEOUT * 2, dns::tcp_exchange(&mut s, query))
+        let ans = tokio::time::timeout(UPSTREAM_TIMEOUT * 2, dns::tcp_exchange(&mut s, query))
             .await
             .ok()?
-            .ok()
+            .ok()?;
+        dns::reply_matches(query, &ans).then_some(ans)
     }
 }
 
@@ -182,6 +345,16 @@ pub async fn serve(
     addr: SocketAddr,
     stop: watch::Receiver<bool>,
 ) -> std::io::Result<SocketAddr> {
+    let (bound, _) = serve_with_stats(resolver, addr, stop).await?;
+    Ok(bound)
+}
+
+/// Same as [`serve`], also returning the shared [`LocalDnsStats`] handle.
+pub async fn serve_with_stats(
+    resolver: Arc<LocalResolver>,
+    addr: SocketAddr,
+    stop: watch::Receiver<bool>,
+) -> std::io::Result<(SocketAddr, Arc<LocalDnsStats>)> {
     // a previous session on the same port may still be shutting down
     let mut udp = UdpSocket::bind(addr).await;
     for _ in 0..10 {
@@ -195,22 +368,33 @@ pub async fn serve(
     let bound = udp.local_addr()?;
     let tcp = TcpListener::bind(bound).await?;
     let gate = Arc::new(Semaphore::new(MAX_INFLIGHT));
+    let stats = resolver.stats();
 
     {
         let (r, udp, gate, mut stop) = (resolver.clone(), udp.clone(), gate.clone(), stop.clone());
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
+            let mut tasks = JoinSet::new();
+            let loopback_only = bound.ip().is_loopback();
             loop {
                 tokio::select! {
-                    _ = stopped(&mut stop) => return,
+                    _ = stopped(&mut stop) => {
+                        tasks.abort_all();
+                        while tasks.join_next().await.is_some() {}
+                        return;
+                    }
+                    _ = tasks.join_next(), if !tasks.is_empty() => {}
                     got = udp.recv_from(&mut buf) => {
                         let Ok((n, from)) = got else { continue };
+                        if loopback_only && !from.ip().is_loopback() {
+                            continue;
+                        }
                         let Ok(permit) = gate.clone().try_acquire_owned() else { continue };
                         let query = buf[..n].to_vec();
                         let (r, udp) = (r.clone(), udp.clone());
-                        tokio::spawn(async move {
+                        tasks.spawn(async move {
                             if let Some(ans) = r.answer(&query).await {
-                                let _ = udp.send_to(&shrink_for_udp(ans), from).await;
+                                let _ = udp.send_to(&dns::shrink_for_udp(&ans), from).await;
                             }
                             drop(permit);
                         });
@@ -222,19 +406,25 @@ pub async fn serve(
     {
         let mut stop = stop;
         tokio::spawn(async move {
+            let mut tasks = JoinSet::new();
             loop {
                 tokio::select! {
-                    _ = stopped(&mut stop) => return,
+                    _ = stopped(&mut stop) => {
+                        tasks.abort_all();
+                        while tasks.join_next().await.is_some() {}
+                        return;
+                    }
+                    _ = tasks.join_next(), if !tasks.is_empty() => {}
                     got = tcp.accept() => {
                         let Ok((s, _)) = got else { continue };
                         let (r, gate, stop) = (resolver.clone(), gate.clone(), stop.clone());
-                        tokio::spawn(serve_tcp(s, r, gate, stop));
+                        tasks.spawn(serve_tcp(s, r, gate, stop));
                     }
                 }
             }
         });
     }
-    Ok(bound)
+    Ok((bound, stats))
 }
 
 /// Resolves when the stop flag turns true or the sender is gone.
@@ -249,17 +439,6 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     }
 }
 
-/// An answer that is too long for a plain UDP datagram is replaced by an empty one with TC set,
-/// so the application retries over TCP.
-fn shrink_for_udp(mut ans: Vec<u8>) -> Vec<u8> {
-    if ans.len() > 1232 {
-        ans.truncate(12);
-        ans[2] |= 0x02; // TC
-        ans[4..12].fill(0); // no question, no records
-    }
-    ans
-}
-
 async fn serve_tcp(
     mut s: TcpStream,
     r: Arc<LocalResolver>,
@@ -269,7 +448,7 @@ async fn serve_tcp(
     loop {
         let len = tokio::select! {
             _ = stopped(&mut stop) => return,
-            l = tokio::time::timeout(Duration::from_secs(10), s.read_u16()) => match l {
+            l = tokio::time::timeout(TCP_IO_TIMEOUT, s.read_u16()) => match l {
                 Ok(Ok(n)) => n as usize,
                 _ => return,
             },
@@ -278,7 +457,13 @@ async fn serve_tcp(
             return;
         }
         let mut q = vec![0u8; len];
-        if s.read_exact(&mut q).await.is_err() {
+        let read_ok = tokio::select! {
+            _ = stopped(&mut stop) => return,
+            res = tokio::time::timeout(TCP_IO_TIMEOUT, s.read_exact(&mut q)) => {
+                matches!(res, Ok(Ok(_)))
+            }
+        };
+        if !read_ok {
             return;
         }
         let Ok(_permit) = gate.clone().acquire_owned().await else {
@@ -290,7 +475,13 @@ async fn serve_tcp(
         let mut out = Vec::with_capacity(ans.len() + 2);
         out.extend_from_slice(&(ans.len() as u16).to_be_bytes());
         out.extend_from_slice(&ans);
-        if s.write_all(&out).await.is_err() {
+        let write_ok = tokio::select! {
+            _ = stopped(&mut stop) => return,
+            res = tokio::time::timeout(TCP_IO_TIMEOUT, s.write_all(&out)) => {
+                matches!(res, Ok(Ok(())))
+            }
+        };
+        if !write_ok {
             return;
         }
     }
@@ -516,12 +707,14 @@ mod tests {
         r.answer(&build_query(2, "cached.example.com", TYPE_A))
             .await
             .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(up.hits.load(Ordering::Relaxed), 1);
         assert_eq!(r.stats.cache_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(r.stats.dns_answered.load(Ordering::Relaxed), 2);
         assert_eq!(
             seen.lock().unwrap().len(),
             2,
-            "a cache hit still refreshes the set"
+            "a cache hit still refreshes the set without stalling"
         );
 
         // nothing listens there: the ICMP refusal makes the failure immediate
@@ -578,15 +771,50 @@ mod tests {
         assert!(UdpSocket::bind(bound).await.is_ok());
     }
 
+    #[tokio::test]
+    async fn singleflight_coalesces_concurrent_queries() {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = sock.local_addr().unwrap();
+        let hits = Arc::new(AtomicU64::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            let mut b = vec![0u8; 1500];
+            while let Ok((n, from)) = sock.recv_from(&mut b).await {
+                h.fetch_add(1, Ordering::Relaxed);
+                let q = b[..n].to_vec();
+                let sock = sock.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let _ = sock
+                        .send_to(&reply(&q, None, &[[93, 184, 216, 34]]), from)
+                        .await;
+                });
+            }
+        });
+        let (r, _) = resolver(index(true, true), addr);
+        let q1 = build_query(10, "coalesce.example.com", TYPE_A);
+        let q2 = build_query(11, "coalesce.example.com", TYPE_A);
+        let q3 = build_query(12, "coalesce.example.com", TYPE_A);
+        let (a, b, c) = tokio::join!(r.answer(&q1), r.answer(&q2), r.answer(&q3));
+        assert_eq!(&a.unwrap()[0..2], &10u16.to_be_bytes());
+        assert_eq!(&b.unwrap()[0..2], &11u16.to_be_bytes());
+        assert_eq!(&c.unwrap()[0..2], &12u16.to_be_bytes());
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
-    fn oversized_udp_answers_are_truncated_with_tc() {
-        let mut big = vec![0u8; 2000];
+    fn oversized_udp_answers_keep_question_with_tc() {
+        let q = build_query(0x5566, "big.example.com", TYPE_A);
+        let mut big = q.clone();
         big[2] = 0x81;
         big[7] = 9;
-        let t = shrink_for_udp(big);
-        assert_eq!(t.len(), 12);
+        big.resize(2000, 0);
+        let t = dns::shrink_for_udp(&big);
+        assert_eq!(t.len(), q.len());
         assert_eq!(t[2] & 0x02, 0x02);
+        assert_eq!(&t[4..6], &[0, 1]);
         assert_eq!(&t[6..12], &[0u8; 6]);
-        assert_eq!(shrink_for_udp(vec![1u8; 100]).len(), 100);
+        assert_eq!(dns::parse_question(&t).unwrap().name, "big.example.com");
+        assert_eq!(dns::shrink_for_udp(&[1u8; 100]).len(), 100);
     }
 }

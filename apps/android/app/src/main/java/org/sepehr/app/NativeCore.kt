@@ -7,6 +7,8 @@ object NativeCore {
     }
 
     @JvmStatic external fun init(filesDir: String, nativeLibDir: String): String
+    @JvmStatic external fun getLang(): String
+    @JvmStatic external fun cancelTunWait(): String
     @JvmStatic external fun bootstrapJson(): String
     @JvmStatic external fun saveSettings(settingsJson: String): String
     @JvmStatic external fun startSession(settingsJson: String): String
@@ -22,6 +24,7 @@ object NativeCore {
     @JvmStatic external fun testDomainRoute(domain: String): String
     @JvmStatic external fun quickPingTest(): String
     @JvmStatic external fun runDiagnostics(): String
+    @JvmStatic external fun runDiagnosticsWithContext(privateDns: String): String
     @JvmStatic external fun getLogs(limit: Int): String
     @JvmStatic external fun resetMemory(warp: Boolean): String
     @JvmStatic external fun lanInfo(): String

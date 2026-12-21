@@ -24,6 +24,7 @@ pub struct RateController {
     pub cuts: u64,
     prev: f64,
     hold: u64,
+    calm_ticks: u32,
 }
 
 impl Default for RateController {
@@ -36,6 +37,7 @@ impl Default for RateController {
             cuts: 0,
             prev: f64::NAN,
             hold: 0,
+            calm_ticks: 0,
         }
     }
 }
@@ -63,13 +65,36 @@ impl RateController {
         }
     }
 
-    /// Called every second with the current upload speed.
+    /// Called periodically with the current upload speed (bytes/s).
+    /// Also periodically probes upward when stuck near `MIN_RATE` or while RTT
+    /// stays calm under load, avoiding permanent starvation at `MIN_RATE`.
     pub fn tick(&mut self, bps: f64) {
-        if self.limited() && !self.loaded(bps) {
+        if !self.limited() {
+            self.calm_ticks = 0;
+            return;
+        }
+        if !self.loaded(bps) {
+            self.calm_ticks = 0;
             self.rate *= 1.01;
             if self.rate >= OPEN_RATE {
                 self.rate = f64::INFINITY;
             }
+            return;
+        }
+        let rtt_calm = self.last_rtt.is_finite()
+            && self.baseline.is_finite()
+            && self.last_rtt - self.baseline < self.target() * 0.75;
+        if rtt_calm || self.rate <= MIN_RATE * 1.05 {
+            self.calm_ticks = self.calm_ticks.saturating_add(1);
+            if self.calm_ticks >= 5 {
+                self.calm_ticks = 0;
+                self.rate *= 1.10;
+                if self.rate >= OPEN_RATE {
+                    self.rate = f64::INFINITY;
+                }
+            }
+        } else {
+            self.calm_ticks = 0;
         }
     }
 
@@ -101,6 +126,7 @@ impl RateController {
             let cur = if self.limited() { self.rate } else { bps };
             self.rate = (cur * 0.7).max(MIN_RATE);
             self.cuts += 1;
+            self.calm_ticks = 0;
             // do not cut again until the previous cut had time to drain the queue
             self.hold = now_ms + 1_500;
         }
@@ -113,6 +139,12 @@ pub struct Uplink {
     /// f64 bits of the current rate (bytes/s); `INFINITY` = open.
     rate_bits: AtomicU64,
     pub sent: AtomicU64,
+    /// Shared pacing epoch and next allowed send offset (ns), so concurrent
+    /// uploads share one aggregate rate limit.
+    epoch: Instant,
+    next_send_ns: AtomicU64,
+    /// Incremented by [`Self::reset_baseline`] so the controller clears stale state.
+    reset_gen: AtomicU64,
 }
 
 impl Default for Uplink {
@@ -120,6 +152,9 @@ impl Default for Uplink {
         Self {
             rate_bits: AtomicU64::new(f64::INFINITY.to_bits()),
             sent: AtomicU64::new(0),
+            epoch: Instant::now(),
+            next_send_ns: AtomicU64::new(0),
+            reset_gen: AtomicU64::new(0),
         }
     }
 }
@@ -138,13 +173,39 @@ impl Uplink {
         self.sent.fetch_add(n as u64, Ordering::Relaxed);
     }
 
-    /// Delay needed so that `n` bytes respect the current rate.
+    /// Clear learned baseline/jitter/rate and pacing backlog (used on hot-switches).
+    pub fn reset_baseline(&self) {
+        self.reset_gen.fetch_add(1, Ordering::Relaxed);
+        self.set_rate(f64::INFINITY);
+        self.next_send_ns.store(0, Ordering::Relaxed);
+    }
+
+    /// Reserve the next aggregate pacing slot for `n` bytes and return how long
+    /// this caller must wait so N concurrent uploads obey `self.rate()`.
     pub fn delay_for(&self, n: usize) -> Duration {
         let r = self.rate();
-        if !r.is_finite() || r <= 0.0 {
+        if !r.is_finite() || r <= 0.0 || n == 0 {
             return Duration::ZERO;
         }
-        Duration::from_secs_f64(n as f64 / r)
+        const MAX_QUEUE_NS: u64 = 10_000_000_000;
+        let slot_ns = ((n as f64 / r) * 1_000_000_000.0)
+            .ceil()
+            .min(MAX_QUEUE_NS as f64) as u64;
+        let now_ns = self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        loop {
+            let cur = self.next_send_ns.load(Ordering::Relaxed);
+            let base = cur.max(now_ns);
+            let target = base
+                .saturating_add(slot_ns)
+                .min(now_ns.saturating_add(MAX_QUEUE_NS));
+            if self
+                .next_send_ns
+                .compare_exchange_weak(cur, target, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Duration::from_nanos(target.saturating_sub(now_ns));
+            }
+        }
     }
 }
 
@@ -152,33 +213,68 @@ impl Uplink {
 pub async fn run_controller<F, Fut>(
     uplink: Arc<Uplink>,
     mut probe: F,
-    stop: tokio::sync::watch::Receiver<bool>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Option<f64>>,
 {
     let start = Instant::now();
+    let mut last_tick = start;
+    let mut seen_gen = uplink.reset_gen.load(Ordering::Relaxed);
     let mut ctl = RateController::default();
-    let mut last_sent = 0u64;
+    let mut last_sent = uplink.sent.load(Ordering::Relaxed);
     let mut ticks = 0u64;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
-        tick.tick().await;
         if *stop.borrow() {
             return;
         }
+        tokio::select! {
+            _ = stop.changed() => {
+                if *stop.borrow() {
+                    return;
+                }
+                continue;
+            }
+            _ = tick.tick() => {}
+        }
+        if *stop.borrow() {
+            return;
+        }
+        let cur_gen = uplink.reset_gen.load(Ordering::Relaxed);
+        if cur_gen != seen_gen {
+            seen_gen = cur_gen;
+            ctl = RateController::default();
+            last_sent = uplink.sent.load(Ordering::Relaxed);
+            last_tick = Instant::now();
+            continue;
+        }
+        let now = Instant::now();
+        let elapsed_s = now.duration_since(last_tick).as_secs_f64().max(0.05);
+        last_tick = now;
         let sent = uplink.sent.load(Ordering::Relaxed);
-        let bps = (sent - last_sent) as f64;
+        let bps = sent.saturating_sub(last_sent) as f64 / elapsed_s;
         last_sent = sent;
         ctl.tick(bps);
         ticks += 1;
         // probe only while upload is loaded (that is when bufferbloat shows) and every 5 s for the baseline
         if ctl.loaded(bps) || ticks % crate::probe_period(bps) == 1 {
-            if let Some(rtt) = probe().await {
+            let rtt = tokio::select! {
+                _ = stop.changed() => {
+                    if *stop.borrow() {
+                        return;
+                    }
+                    None
+                }
+                r = probe() => r,
+            };
+            if let Some(rtt) = rtt {
                 ctl.sample(start.elapsed().as_millis() as u64, rtt, bps);
             }
         }
-        uplink.set_rate(ctl.rate);
+        if uplink.reset_gen.load(Ordering::Relaxed) == seen_gen {
+            uplink.set_rate(ctl.rate);
+        }
     }
 }
 
@@ -230,6 +326,57 @@ mod tests {
         let u = Uplink::new();
         assert_eq!(u.delay_for(1000), Duration::ZERO);
         u.set_rate(1000.0);
-        assert!(u.delay_for(500) >= Duration::from_millis(499));
+        let d1 = u.delay_for(500);
+        let d2 = u.delay_for(500);
+        assert!(d1 >= Duration::from_millis(499), "{d1:?}");
+        assert!(
+            d2 >= d1 + Duration::from_millis(490),
+            "aggregate pacing: {d1:?} vs {d2:?}"
+        );
+        u.reset_baseline();
+        assert!(!u.rate().is_finite());
+        assert_eq!(u.delay_for(500), Duration::ZERO);
+    }
+
+    #[test]
+    fn min_rate_trap_recovers_periodically() {
+        let mut c = RateController {
+            rate: MIN_RATE,
+            baseline: 100.0,
+            last_rtt: 105.0,
+            ..Default::default()
+        };
+        let loaded_bps = MIN_RATE * 0.8;
+        assert!(c.loaded(loaded_bps));
+        for _ in 0..5 {
+            c.tick(loaded_bps);
+        }
+        assert!(
+            c.rate > MIN_RATE,
+            "rate must probe above MIN_RATE: {}",
+            c.rate
+        );
+    }
+
+    #[tokio::test]
+    async fn controller_exits_promptly_while_probe_is_pending() {
+        let u = Uplink::new();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let h = tokio::spawn(run_controller(
+            u,
+            || async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Some(100.0)
+            },
+            rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let t0 = Instant::now();
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), h)
+            .await
+            .expect("controller must stop without waiting for probe")
+            .unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1));
     }
 }

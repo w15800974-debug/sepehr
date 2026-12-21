@@ -5,10 +5,30 @@
   const pendingCalls = new Map();
   let callSeq = 1;
 
+  const CMD_TIMEOUT_MS = {
+    request_notif_perm: 0,
+    request_vpn_perm: 0,
+    ws_login: 60000,
+    ws_login_captcha: 60000,
+    ws_login_hash: 60000,
+    ws_signup: 60000,
+    ws_signup_captcha: 60000,
+    ws_accounts_refresh: 60000,
+    ws_status: 45000,
+    ws_locations: 45000,
+    run_diagnostics: 60000,
+    check_update: 30000,
+    quick_ping_test: 30000,
+    get_installed_apps: 30000,
+    connect: 30000,
+    restart_vpn: 30000,
+  };
+
   window.__onNativeReply = (id, res) => {
     const p = pendingCalls.get(id);
     if (!p) return;
     pendingCalls.delete(id);
+    if (p.timer) clearTimeout(p.timer);
     if (res && res.ok) p.resolve(res.data);
     else p.reject((res && res.error) || "Native error");
   };
@@ -18,9 +38,24 @@
       return Promise.reject("Android native bridge is unavailable");
     }
     const id = "c" + (callSeq++);
+    const timeoutMs = Object.prototype.hasOwnProperty.call(CMD_TIMEOUT_MS, cmd) ? CMD_TIMEOUT_MS[cmd] : 20000;
     return new Promise((resolve, reject) => {
-      pendingCalls.set(id, { resolve, reject });
-      NATIVE.postMessage(id, cmd, JSON.stringify(args || {}));
+      let timer = 0;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (!pendingCalls.has(id)) return;
+          pendingCalls.delete(id);
+          reject("timed out waiting for Android (" + cmd + ")");
+        }, timeoutMs);
+      }
+      pendingCalls.set(id, { resolve, reject, timer });
+      try {
+        NATIVE.postMessage(id, cmd, JSON.stringify(args || {}));
+      } catch (e) {
+        pendingCalls.delete(id);
+        if (timer) clearTimeout(timer);
+        reject(e);
+      }
     });
   }
 
@@ -69,7 +104,11 @@
     [/too many attempts from this network/i, "ویندسکرایب: از این شبکه تلاش‌های زیادی شده؛ کمی صبر کنید."],
     [/only creates accounts from its official apps/i, "ویندسکرایب روی این شبکه ساخت حساب را محدود کرده؛ از سایت رسمی بسازید و با هَش یا رمز وارد شوید."],
     [/refused the sign-up/i, "ویندسکرایب ساخت حساب را نپذیرفت؛ بعداً دوباره تلاش کنید."],
-    [/the account hash is not valid/i, "هَش حساب معتبر نیست (حداقل ۳۲ حرف و عدد انگلیسی)."],
+    [/the account hash is not valid/i, "هَش حساب معتبر نیست (حداقل ۱۶ تا ۱۲۸ کاراکتر مجاز)."],
+    [/official hash login wants a CAPTCHA|HashCaptcha|hash login.*CAPTCHA|this hash needs a CAPTCHA/i, "ویندسکرایب برای ورود با این هَش رسمی کپچا می‌خواهد؛ کپچای داخل برنامه را حل کنید."],
+    [/strongSwan.*userspace IKEv2|pure-Rust IKEv2/i, "از موتور داخلی IKEv2 (فضای کاربری) استفاده شد."],
+    [/ServerCredentials unreachable/i, "دریافت اطلاعات IKEv2 از سرور ویندسکرایب ناموفق بود (ServerCredentials در دسترس نیست)."],
+    [/using cached IKEv2 credentials/i, "اطلاعات IKEv2 از حافظهٔ ذخیره‌شدهٔ قبلی استفاده شد."],
     [/Windscribe account switched automatically to (.+)/i, (m) => "حساب ویندسکرایب به «" + m[1] + "» تغییر کرد."],
     [/the Windscribe account ran out of data/i, "حجم حساب ویندسکرایب تمام شد؛ رفتن به حساب بعدی…"],
     [/the Windscribe account is out of data or disabled/i, "حساب ویندسکرایب مسدود، منقضی یا کم‌حجم شد؛ رفتن به حساب بعدی…"],
@@ -78,28 +117,37 @@
     [/^connecting…$/, "در حال اتصال…"],
     [/^reconnecting…$/, "در حال اتصال مجدد…"],
     [/^disconnecting…$/, "در حال قطع اتصال…"],
+    [/^stage 1: trying (.+)$/i, (m) => "مرحله ۱: آزمایش " + m[1].trim() + "…"],
+    [/^stage 1: racing (.+)$/i, (m) => "مرحله ۱: مسابقه موازی " + m[1].trim() + "…"],
     [/^stage 1: Aether/, "مرحله ۱: اتر (ضد DPI)…"],
     [/^stage 2: Psiphon \(exit (.*)\)…$/, (m) => "مرحله ۲: سایفون (خروج: " + faName(m[1]) + ")…"],
     [/^checking the connection with a real request/, "آزمایش اتصال واقعی…"],
     [/^bringing up the TUN interface/, "راه‌اندازی رابط تونل اندروید…"],
     [/^network changed/, "شبکه گوشی تغییر کرد؛ اتصال مجدد…"],
     [/^woke from sleep/, "دستگاه بیدار شد؛ اتصال مجدد…"],
+    [/^stage 2: Windscribe \(direct,\s*(WireGuard|IKEv2|Auto)\)/i, (m) => "مرحله ۲: ویندسکرایب (مستقیم، " + m[1] + ")…"],
     [/^stage 2: Windscribe \(direct/i, "مرحله ۲: ویندسکرایب (مستقیم)…"],
     [/^stage 2: Windscribe/, "مرحله ۲: ویندسکرایب (از داخل اتر)…"],
     [/Direct Windscribe was unreachable; connected through Aether instead/i, "اتصال مستقیم ویندسکرایب مسدود بود؛ از داخل اتر وصل شدیم."],
+    [/^connecting to Windscribe \((WireGuard|IKEv2|Auto)\)/i, (m) => "در حال اتصال به ویندسکرایب (" + m[1] + ")…"],
     [/^connecting to Windscribe/i, "در حال اتصال به ویندسکرایب…"],
+    [/^(wireguard|ikev2) failed \(.*\): connected with (wireguard|ikev2)/i, (m) => (m[1].toLowerCase() === "ikev2" ? "IKEv2" : "WireGuard") + " وصل نشد؛ با " + (m[2].toLowerCase() === "ikev2" ? "IKEv2" : "WireGuard") + " متصل شدیم."],
     [/Windscribe did not answer on any WireGuard port/, "ویندسکرایب روی پورت‌های WireGuard پاسخ نداد؛ محدودیت شبکه."],
     [/Windscribe did not pass the connection gate/, "ویندسکرایب آزمایش اتصال را پاس نکرد."],
-    [/Windscribe stopped answering/i, "ویندسکرایب پاسخ نمی‌دهد؛ اتصال مجدد…"],
     [/the IKEv2 engine stopped unexpectedly/i, "موتور IKEv2 متوقف شد؛ اتصال مجدد…"],
+    [/IKEv2 SA is stale|the IKEv2 SA is gone|stopped answering.*IKEv2/i, "ویندسکرایب پاسخ نمی‌دهد (نشست IKEv2 قطع یا کهنه شد)؛ اتصال مجدد…"],
     [/IKEv2 handshake timed out/i, "پاسخی از سرور IKEv2 دریافت نشد (تایم‌اوت)."],
     [/IKEv2 authentication failed/i, "احراز هویت IKEv2 ناموفق بود؛ حساب ویندسکرایب را بررسی کنید."],
+    [/Windscribe stopped answering/i, "ویندسکرایب پاسخ نمی‌دهد؛ اتصال مجدد…"],
     [/WireGuard engine stopped unexpectedly/, "موتور WireGuard متوقف شد؛ اتصال مجدد…"],
     [/Aether stopped unexpectedly/, "موتور اتر متوقف شد؛ اتصال مجدد…"],
     [/Psiphon stopped unexpectedly/, "سایفون متوقف شد؛ اتصال مجدد…"],
     [/Psiphon rotation failed/, "تعویض سرور سایفون ناموفق بود؛ اتصال مجدد…"],
     [/TUN relay .*stopped/, "رله TUN متوقف شد؛ اتصال مجدد…"],
     [/TUN interface was torn down/, "تونل اندروید بسته شد."],
+    [/the tunnel is up but no real HTTP\(S\) response/i, "تونل برقرار شد اما پاسخ واقعی از اینترنت نرسید (فیلترینگ یا قطعی شبکه)."],
+    [/VPN permission|VPN consent cancelled/i, "مجوز VPN اندروید داده نشد یا لغو شد."],
+    [/timed out waiting for Android(?:\s*\(([^)]+)\))?/i, (m) => "زمان انتظار برای پاسخ اندروید به پایان رسید" + (m[1] ? " (" + m[1].trim() + ")" : "") + "."],
     [/Aether could not establish a tunnel: abandoned early/i, "اتر نتوانست تونل بسازد (UDP مسدود است)؛ دوباره تلاش کنید."],
     [/Aether could not establish a tunnel/i, "اتر نتوانست تونل بسازد؛ کمی بعد دوباره تلاش کنید."],
     [/Windscribe: wrong username or password/i, "ویندسکرایب: نام کاربری یا رمز عبور اشتباه است."],
@@ -110,19 +158,53 @@
     [/Windscribe: session expired/i, "ویندسکرایب: نشست منقضی شد؛ دوباره وارد شوید."],
     [/Windscribe: the CAPTCHA answer was wrong/i, "پاسخ کپچا اشتباه بود."],
     [/Windscribe: enter the CAPTCHA answer/i, "پاسخ کپچا را وارد کنید."],
+    [/KeyLimit|WireGuard key limit/i, "ویندسکرایب: سقف کلیدهای WireGuard حساب پر است."],
     [/Windscribe: free data quota used up/i, "حجم رایگان این ماه تمام شده است."],
-    [/Windscribe: network error/i, "خطای شبکه؛ گزینه «ورود از طریق اتر» را امتحان کنید."],
+    [/Windscribe: network error(?:[:—-]\s*(.+))?/i, (m) => "خطای شبکه؛ گزینه «ورود از طریق اتر» را امتحان کنید." + (m[1] ? " [" + m[1].trim() + "]" : "")],
     [/Windscribe: not logged in/i, "ابتدا وارد حساب ویندسکرایب شوید."],
-    [/Windscribe: API error (\d+)/i, (m) => "خطای سرور ویندسکرایب (کد " + m[1] + ")."],
+    [/Windscribe: API error 500: Missing client authentication/i, "ویندسکرایب: خطای ۵۰۰ احراز هویت کلاینت؛ سپهر را به‌روز کنید."],
+    [/Windscribe: API error 1337/i, "ویندسکرایب: نسخهٔ کلاینت پذیرفته نشد (کد ۱۳۳۷)؛ سپهر را به‌روز کنید."],
+    [/Windscribe: API error 708/i, "ویندسکرایب: توکن امنیتی ورود نامعتبر یا منقضی است؛ دوباره وارد شوید."],
+    [/Windscribe: API error 502/i, "ویندسکرایب: اطلاعات ارسالی معتبر نبود (کد ۵۰۲)."],
+    [/Windscribe: API error 500/i, "ویندسکرایب: خطای داخلی سرور (کد ۵۰۰)؛ کمی بعد دوباره تلاش کنید."],
+    [/Windscribe: API error (\d+)(?::\s*(.+))?/i, (m) => "خطای سرور ویندسکرایب (کد " + m[1] + ")" + (m[2] ? ": " + m[2].trim() : ".")],
+    [/disconnect first/i, "ابتدا اتصال را قطع کنید."],
+  ];
+
+  const MSG_EN = [
+    [/^stage 2: Windscribe \(direct,\s*(WireGuard|IKEv2|Auto)\)/i, (m) => "stage 2: Windscribe (direct, " + m[1] + ")…"],
+    [/^connecting to Windscribe \(Auto\)/i, "connecting to Windscribe (protocol: auto)…"],
+    [/HashCaptcha/i, "Windscribe requires a CAPTCHA for this official hash login; solve it in the app."],
+    [/IKEv2 SA is stale|the IKEv2 SA is gone/i, "Windscribe stopped answering (IKEv2 SA dropped or went stale); reconnecting…"],
+    [/the IKEv2 engine stopped unexpectedly/i, "IKEv2 engine stopped unexpectedly; reconnecting…"],
+    [/KeyLimit|WireGuard key limit/i, "Windscribe WireGuard key limit reached for this account."],
+    [/ServerCredentials unreachable/i, "Could not reach Windscribe ServerCredentials endpoint for IKEv2."],
+    [/using cached IKEv2 credentials/i, "Using cached IKEv2 credentials."],
+    [/the tunnel is up but no real HTTP\(S\) response/i, "Tunnel is up, but no real HTTP(S) response arrived."],
+    [/timed out waiting for Android(?:\s*\(([^)]+)\))?/i, (m) => "Timed out waiting for Android" + (m[1] ? " (" + m[1].trim() + ")" : "") + "."],
+    [/Windscribe: network error(?:[:—-]\s*(.+))?/i, (m) => "Windscribe network error" + (m[1] ? ": " + m[1].trim() : ".")],
+    [/Windscribe: API error (\d+)(?::\s*(.+))?/i, (m) => "Windscribe API error " + m[1] + (m[2] ? ": " + m[2].trim() : ".")],
   ];
 
   function msgFa(m) {
-    if (!m || lang !== "fa") return m;
+    if (!m) return m;
+    const str = String(m);
+    if (lang !== "fa") {
+      for (const [re, to] of MSG_EN) {
+        const x = re.exec(str);
+        if (x) return typeof to === "function" ? to(x) : to;
+      }
+      return str;
+    }
     for (const [re, to] of MSG_FA) {
-      const x = re.exec(m);
+      const x = re.exec(str);
       if (x) return typeof to === "function" ? to(x) : to;
     }
-    return m;
+    return str;
+  }
+
+  function isInfoNotice(m) {
+    return /switched automatically|Direct Windscribe was unreachable|using cached IKEv2|using WireGuard|userspace IKEv2|connected with (wireguard|ikev2)/i.test(String(m || ""));
   }
 
   const DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$/;
@@ -199,7 +281,8 @@
     const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
     return [h ? String(h).padStart(2, "0") : null, String(m).padStart(2, "0"), String(sec).padStart(2, "0")].filter(Boolean).join(":");
   };
-  const norm = (s) => String(s || "").toLowerCase();
+  const norm = (s) => String(s || "").toLowerCase().replace(/ي/g, "ی").replace(/ك/g, "ک").replace(/[\u200c\u200f]/g, "");
+  const setIfIdle = (id, val) => { const e = $(id); if (e && document.activeElement !== e) e.value = val; };
   const isWs = (m) => m === "windscribe" || m === "aether_windscribe";
   const wsCountry = (loc) => (lang === "fa" && window.FA_COUNTRIES[(loc.cc || "").toUpperCase()]) || loc.name;
   const wsCity = (dc) => (dc.city === dc.nick || !dc.nick ? dc.city : dc.city + " — " + dc.nick);
@@ -233,13 +316,18 @@
   let notifBusy = false;
   let tab = "home";
   let flagCode = "";
+  let resetConfirm = "";
+  let resetConfirmTimer = 0;
+  let rotateCooldownUntil = 0;
+  let lastUpdateInfo = null;
+  let sysStatus = null;
   const hist = { down: [], up: [], ping: [] };
 
   let toastTimer = 0;
-  function toast(msg, bad) {
+  function toast(msg, kind) {
     const box = $("toast");
-    box.textContent = msg;
-    box.className = bad ? "toast bad" : "toast";
+    box.textContent = msgFa(String(msg || ""));
+    box.className = kind === "info" ? "toast info" : kind ? "toast bad" : "toast";
     box.hidden = false;
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { box.hidden = true; }, 3400);
@@ -263,11 +351,12 @@
   }
 
   const SNAP_KEYS = [
-    "mode", "region", "bypass_iran", "block_ads", "lan_share", "fragment",
+    "mode", "region", "bypass_iran", "block_ads", "lan_share", "lan_password", "race", "fragment",
     "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains",
-    "windscribe_location", "windscribe_protocol", "windscribe_port", "windscribe_dns", "dns_servers",
+    "windscribe_location", "windscribe_protocol", "windscribe_port", "windscribe_dns",
+    "windscribe_auto_switch", "windscribe_api_domains", "dns_servers",
     "ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains",
-    "windscribe_direct_clean", "split_bypass_packages",
+    "windscribe_direct_clean", "split_bypass_packages", "split_bypass_mode",
   ];
   const snapshot = () => JSON.stringify(SNAP_KEYS.map((k) => S[k]));
 
@@ -326,7 +415,11 @@
 
   async function syncPerms() {
     try {
-      const p = await invoke("notif_status");
+      const [p, sys] = await Promise.all([
+        invoke("notif_status"),
+        invoke("get_system_status").catch(() => null),
+      ]);
+      if (sys) sysStatus = sys;
       const hasNotif = !!p.notifications;
       const hasVpn = !!p.vpn_ready;
       $("notif-banner").hidden = hasNotif;
@@ -337,7 +430,39 @@
       vpnEl.className = "pill-mini " + (hasVpn ? "ok" : "warn");
       notifEl.textContent = hasNotif ? t("perm_ok") : t("perm_need");
       notifEl.className = "pill-mini " + (hasNotif ? "ok" : "warn");
+      const batEl = $("st-battery-perm"), batBtn = $("btn-open-battery");
+      if (sys && typeof sys.battery_opt_ignored === "boolean") {
+        batEl.textContent = sys.battery_opt_ignored ? t("battery_ok") : t("battery_need");
+        batEl.className = "pill-mini " + (sys.battery_opt_ignored ? "ok" : "warn");
+        batBtn.hidden = sys.battery_opt_ignored;
+      }
+      const warns = [];
+      if (sys && sys.lockdown_vpn) warns.push(t("lockdown_warn"));
+      else if (sys && sys.always_on_vpn) warns.push(t("always_on_warn"));
+      if (sys && sys.private_dns_mode === "hostname") warns.push(t("private_dns_warn"));
+      const warnBanner = $("sys-warn-banner");
+      warnBanner.hidden = warns.length === 0;
+      if (warns.length) setT("sys-warn-text", warns.join(" · "));
     } catch (_) {}
+  }
+
+  function renderSmartNote() {
+    if (!S) return;
+    const single = !!(S.ai_mode || (S.route_clean_domains || []).length) && (S.mode === "aether" || S.mode === "windscribe");
+    $("ai-note").hidden = !single;
+    if (single) setT("ai-note-t", t("smart_single"));
+  }
+
+  function syncWsViaState() {
+    const chk = $("ws-via-aether");
+    const wrap = $("ws-via-wrap");
+    const hint = $("ws-via-hint");
+    if (!chk) return;
+    const aetherUp = !!(last && last.phase === "connected" && last.stage1 && last.mode !== "windscribe");
+    if (!aetherUp) chk.checked = false;
+    chk.disabled = !aetherUp;
+    if (wrap) wrap.classList.toggle("disabled", !aetherUp);
+    if (hint) hint.hidden = aetherUp;
   }
 
   function renderChip() {
@@ -486,10 +611,41 @@
     $("rules-list").replaceChildren(...(rows.length ? rows : [el("div", { class: "empty", text: t("rules_empty") })]));
   }
 
+  const APP_PRESET_TERMS = {
+    bank: ["bank", "بانک", "blubank", "بلوبانک", "blu", "ap", "آپ", "asanpardakht", "آسان پرداخت", "pat", "sekeh", "سکه", "780", "irankish", "shaparak", "resalat", "mellat", "melli", "saderat", "tejarat", "pasargad", "saman", "parsian", "sepah", "keshavarzi", "maskan", "refah", "shahr", "ayandeh", "sina", "karafarin", "webank", "ویپاد", "wepod", "bmi", "pmb", "tosan"],
+    ride: ["snapp", "اسنپ", "tapsi", "تپسی", "maxim", "ماکسیم", "snappfood", "اسنپ‌فود", "اسنپ فود", "alopeyk", "الوپیک", "miare", "میاره", "delino", "دلینو"],
+    shop: ["digikala", "دیجی", "divar", "دیوار", "torob", "ترب", "basalam", "باسلام", "sheypoor", "شیپور", "technolife", "okala", "اکالا", "snappmarket", "digipay", "دیجی‌پی", "emalls", "ایمالز"],
+    msg: ["eitaa", "ایتا", "bale", "بله", "rubika", "روبیکا", "soroush", "سروش", "igap", "آی‌گپ", "gap", "گپ", "shad", "شاد", "aparat", "آپارات", "filimo", "فیلیمو", "namava", "نماوا", "telewebion", "تلوبیون", "neshan", "نشان", "balad", "بلد"],
+  };
+
+  function applyAppPreset(presetKey) {
+    if (!S || !Array.isArray(installedApps)) return toast(t("apps_loading"));
+    const terms = APP_PRESET_TERMS[presetKey] || [];
+    if (!terms.length) return;
+    const cur = new Set(S.split_bypass_packages || []);
+    let added = 0;
+    for (const a of installedApps) {
+      if (a.system) continue;
+      const hay = norm((a.label || "") + " " + (a.pkg || ""));
+      if (terms.some((term) => hay.includes(norm(term))) && !cur.has(a.pkg)) {
+        cur.add(a.pkg);
+        added++;
+      }
+    }
+    if (!added) return toast(t("apps_preset_none"));
+    S.split_bypass_packages = [...cur].sort();
+    persist();
+    renderApps();
+    toast(t("apps_preset_added").replace("{n}", String(added)));
+  }
+
   function renderApps() {
     if (!S) return;
     const selected = new Set(S.split_bypass_packages || []);
     setT("apps-count", String(selected.size));
+    const mode = S.split_bypass_mode === "include" ? "include" : "exclude";
+    setSeg("split-bypass-mode", mode);
+    setT("apps-hint", t(mode === "include" ? "apps_hint_include" : "apps_hint"));
     if (installedApps === null) {
       $("apps-list").replaceChildren(el("div", { class: "empty", text: t("apps_loading") }));
       return;
@@ -507,7 +663,7 @@
       $("apps-list").replaceChildren(el("div", { class: "empty", text: t("apps_empty") }));
       return;
     }
-    $("apps-list").replaceChildren(...list.slice(0, 250).map((a) => {
+    $("apps-list").replaceChildren(...list.map((a) => {
       const checked = selected.has(a.pkg);
       const cb = el("input", { type: "checkbox" });
       cb.checked = checked;
@@ -525,31 +681,55 @@
     }));
   }
 
-  async function loadInstalledApps() {
-    if (installedApps !== null) return;
+  async function loadInstalledApps(forceRefresh) {
+    if (!forceRefresh && installedApps !== null) return;
+    if (forceRefresh) {
+      installedApps = null;
+      renderApps();
+    }
     try {
-      const res = await invoke("get_installed_apps");
+      const res = await invoke("get_installed_apps", { force_refresh: !!forceRefresh });
       installedApps = Array.isArray(res) ? res : [];
-    } catch (_) { installedApps = []; }
+    } catch (e) {
+      installedApps = [];
+      if (forceRefresh) toast(String(e), true);
+    }
     renderApps();
   }
 
   async function refreshLan() {
     const box = $("lan-info");
+    const passRow = $("lan-pass-row");
+    if (passRow) passRow.hidden = !(S && S.lan_share);
     if (!S || !S.lan_share || !last || last.phase !== "connected") { box.hidden = true; return; }
     try {
       const info = await invoke("lan_info");
-      const kids = [];
+      if (!info || !info.ip) {
+        box.replaceChildren(el("div", { class: "empty", text: t("lan_noip") }));
+        box.hidden = false;
+        return;
+      }
+      const topKids = [];
       if (info.qr_svg) {
         const qr = el("div", { class: "qr" });
         const doc = new DOMParser().parseFromString(info.qr_svg, "image/svg+xml").documentElement;
         if (doc && doc.nodeName === "svg") qr.append(document.importNode(doc, true));
-        kids.push(qr);
+        topKids.push(qr);
       }
-      kids.push(el("div", { class: "grow" },
-        el("b", { dir: "ltr", class: "sel-text", text: info.url || (info.ip + ":" + info.port) }),
-        el("div", { class: "mt8" }, el("button", { type: "button", class: "btn small", text: t("copy"), onclick: () => copyText(info.url || "") }))));
-      box.replaceChildren(...kids);
+      const hostPort = info.ip + ":" + info.port;
+      topKids.push(el("div", { class: "grow" },
+        el("small", { class: "muted", text: t("lan_share_d") }),
+        el("div", { class: "mt4" }, el("b", { dir: "ltr", class: "sel-text", text: hostPort }))));
+      const mkField = (labelKey, val) => el("div", { class: "lan-field" },
+        el("small", { text: t(labelKey) }),
+        el("code", { dir: "ltr", class: "sel-text", text: val }),
+        el("button", { type: "button", class: "btn small ghost", text: t("copy"), onclick: () => copyText(val) }));
+      const fields = el("div", { class: "lan-fields" },
+        info.url ? mkField("lan_url_l", info.url) : null,
+        mkField("lan_addr_l", hostPort),
+        mkField("lan_user_l", info.user || "sepehr"),
+        info.password ? mkField("lan_pass_l", info.password) : null);
+      box.replaceChildren(el("div", { class: "lan-top" }, ...topKids), fields);
       box.hidden = false;
     } catch (_) { box.hidden = true; }
   }
@@ -581,10 +761,12 @@
     $("ws-2fa").hidden = !wsNeed2fa;
 
     $("ws-accounts").replaceChildren(...wsAccts.map((a) => {
+      const isDisabled = !!a.disabled || a.status === 2 || a.status === 3;
       const unl = !!a.unlimited, used = a.traffic_used || 0, max = a.traffic_max || 0;
-      const usage = (a.disabled || a.status === 2) ? t("wsa_disabled") : a.invalid ? t("wsa_expired") : (unl ? fmtGB(used) + " / " + t("ws_unlimited") : fmtGB(used) + " / " + fmtGB(max));
+      const ikeTag = typeof a.ike_cached === "boolean" ? " · " + t(a.ike_cached ? "ws_ike_cached" : "ws_ike_uncached") : "";
+      const usage = isDisabled ? t("wsa_disabled") : a.invalid ? t("wsa_expired") : (unl ? fmtGB(used) + " / " + t("ws_unlimited") : fmtGB(used) + " / " + fmtGB(max)) + (a.exhausted ? " · " + t("ws_exhausted") : "");
       return el("div", { class: "acct-row" + (a.active ? " sel" : "") },
-        el("div", { class: "nm" }, el("b", { dir: "ltr", text: a.username || "—" }), el("small", { dir: "ltr", text: usage })),
+        el("div", { class: "nm" }, el("b", { dir: "ltr", text: a.username || "—" }), el("small", { dir: "ltr", text: usage + ikeTag })),
         el("div", { class: "acct-btns" },
           a.active ? el("span", { class: "badge pro", text: t("wsa_active") })
             : el("button", { type: "button", class: "btn small", text: t("wsa_use"), onclick: () => wsAccountUse(a.id) }),
@@ -599,11 +781,19 @@
       const badge = $("ws-plan");
       setT("ws-plan", pro ? t("ws_plan_pro") : t("ws_plan_free"));
       badge.className = "badge " + (pro ? "pro" : "free");
+      const isDisabled = !!ws.disabled || ws.status === 2 || ws.status === 3;
       const unl = !!ws.unlimited, used = ws.traffic_used || 0, max = ws.traffic_max || 0;
-      $("ws-bar").style.width = unl ? "100%" : max > 0 ? Math.min(100, (used / max) * 100).toFixed(1) + "%" : "0%";
-      $("ws-barwrap").classList.toggle("full", !!ws.disabled || (!unl && max > 0 && used >= max));
+      $("ws-bar").style.width = isDisabled ? "100%" : unl ? "100%" : max > 0 ? Math.min(100, (used / max) * 100).toFixed(1) + "%" : "0%";
+      $("ws-barwrap").classList.toggle("unl", unl && !isDisabled);
+      $("ws-barwrap").classList.toggle("full", isDisabled || (!unl && max > 0 && used >= max));
       setT("ws-usage", unl ? fmtGB(used) + " / " + t("ws_unlimited") : fmtGB(used) + " / " + fmtGB(max));
-      setT("ws-reset", ws.disabled ? t("ws_disabled") : ws.last_reset ? t("ws_reset") + ": " + ws.last_reset : ws.exhausted ? t("ws_exhausted") : "");
+      setT("ws-reset", isDisabled ? t("ws_disabled") : ws.last_reset ? t("ws_reset") + ": " + ws.last_reset : ws.exhausted ? t("ws_exhausted") : "");
+      const ikeBadge = $("ws-ike-cache");
+      ikeBadge.hidden = typeof ws.ike_cached !== "boolean";
+      if (!ikeBadge.hidden) {
+        ikeBadge.textContent = t(ws.ike_cached ? "ws_ike_cached" : "ws_ike_uncached");
+        ikeBadge.className = "pill-mini " + (ws.ike_cached ? "ok" : "warn");
+      }
     }
     const wsProto = S.windscribe_protocol || "auto";
     setSeg("ws-proto", wsProto);
@@ -611,7 +801,9 @@
     $("ws-port").style.opacity = wsProto === "ikev2" ? "0.5" : "";
     setSeg("ws-clean-path", S.windscribe_direct_clean !== false ? "direct" : "aether");
     renderWsPorts((wsInv && wsInv.ports) || WS_PORTS);
-    $("ws-dns").value = S.windscribe_dns || "";
+    setIfIdle("ws-dns", S.windscribe_dns || "");
+    setIfIdle("in-ws-api-domains", (S.windscribe_api_domains || []).join(", "));
+    syncWsViaState();
   }
 
   const CS_W = 274, CS_KNOB = 32;
@@ -768,8 +960,10 @@
   }
 
   function renderLiveLanes(st) {
-    const phase = st ? st.phase : "idle", connected = phase === "connected";
-    const activeMode = (st && st.mode) || (S && S.mode) || "aether";
+    const phase = st ? st.phase : "idle";
+    const isLive = phase !== "idle" && phase !== "error";
+    const connected = phase === "connected";
+    const activeMode = isLive && st && st.mode ? st.mode : (S && S.mode ? S.mode : "aether");
     const hasAether = activeMode !== "windscribe", hasClean = activeMode === "chain" || isWs(activeMode);
     const threeLane = connected ? st.smart === "three" : !!(hasAether && hasClean && S && (S.ai_mode || S.route_aether_defaults || (S.route_aether_domains || []).length || (S.route_clean_domains || []).length));
     let pill = t("lanes_mode_single");
@@ -792,41 +986,48 @@
     $("tl-clean").className = "lane-tile clean " + (cleanActive ? "active" : "off");
     let cleanText = t("lane_single_shared");
     if (isWs(activeMode)) {
-      const isIke = st && (st.ws_engine === "ikev2" || st.ws_proto === "ikev2");
+      const isIke = connected ? (st.ws_engine === "ikev2" || st.ws_proto === "ikev2") : (S && S.windscribe_protocol === "ikev2");
       const pre = isIke ? "IKEv2" : "WG";
       cleanText = connected
         ? (pre + " :" + (st.ws_port || (isIke ? 4500 : 443)) + " · " + wsEngineLabel(st))
-        : ((S && S.windscribe_protocol === "ikev2" ? "IKEv2" : S && S.windscribe_protocol === "wireguard" ? "WireGuard" : "Auto") + " · " + wsEngineLabel(st));
+        : ((S && S.windscribe_protocol === "ikev2" ? "IKEv2" : S && S.windscribe_protocol === "wireguard" ? "WireGuard" : "Auto") + " · " + wsEngineLabel(isLive ? st : null));
     } else if (activeMode === "chain") cleanText = connected && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : t("mode_chain");
     setT("tl-clean-st", cleanText);
     setT("tl-clean-cnt", connected ? String(st.lane_clean || 0) : "0");
   }
 
   function renderStatus(st) {
-    const phase = st ? st.phase : "idle", on = phase !== "idle" && phase !== "error", connected = phase === "connected", working = ["connecting", "reconnecting"].includes(phase);
+    const phase = st ? st.phase : "idle";
+    const isLive = phase !== "idle" && phase !== "error";
+    const on = isLive;
+    const connected = phase === "connected";
+    const working = ["connecting", "reconnecting"].includes(phase);
     $("hero-cockpit").dataset.phase = phase;
     $("pill").dataset.phase = phase;
     const label = t("st_" + phase);
     setT("state", label); setT("pill-text", label);
-    const sw = st && st.switching ? t("sw_" + st.switching) : "";
+    const sw = isLive && st && st.switching ? t("sw_" + st.switching) : "";
     setT("msg", sw || (st && st.message && !["disconnected", "connected"].includes(st.message) ? msgFa(st.message) : ""));
     if (st && st.notice_seq && st.notice_seq !== lastNoticeSeq) {
-      if (lastNoticeSeq !== 0 || st.notice) toast(st.notice, true);
+      if (st.notice) toast(st.notice, isInfoNotice(st.notice) ? "info" : true);
       lastNoticeSeq = st.notice_seq;
     }
     const rb = $("btn-rotate");
     rb.hidden = !(connected && st.stage2 && st.mode === "chain");
-    rb.disabled = !!(st && st.switching);
+    rb.disabled = !!(st && st.switching) || Date.now() < rotateCooldownUntil;
     $("sw-row").hidden = $("chip-region").hidden && rb.hidden;
     setT("btn-connect-label", t(on ? "btn_disconnect" : "btn_connect"));
+    $("btn-reset-mem").disabled = on;
+    $("btn-reset-warp").disabled = on;
+    syncWsViaState();
 
-    const mode = (st && st.mode) || (S && S.mode) || "aether";
+    const mode = isLive && st && st.mode ? st.mode : (S && S.mode) || "aether";
     const direct = mode === "windscribe", chain = mode === "chain" || isWs(mode);
     $("n-s1").hidden = direct; $("f-2").hidden = direct;
     setT("t-s2", isWs(mode) ? "Windscribe" : "Psiphon");
     $("n-you").className = "topo-node" + (on ? " on" : "");
-    $("n-s1").className = "topo-node" + (direct ? " off" : connected || (st && st.stage1) ? " on" : working ? " busy" : "");
-    $("n-s2").className = "topo-node" + (!chain ? " off" : connected || (st && st.stage2) ? " on" : working && st && st.stage1 ? " busy" : "");
+    $("n-s1").className = "topo-node" + (direct ? " off" : connected || (isLive && st && st.stage1) ? " on" : working ? " busy" : "");
+    $("n-s2").className = "topo-node" + (!chain ? " off" : connected || (isLive && st && st.stage2) ? " on" : working && st && st.stage1 ? " busy" : "");
     $("n-net").className = "topo-node" + (connected ? " on" : "");
     $("f-1").className = "topo-link" + (connected ? " live" : working ? " live warn" : "");
     $("f-2").className = "topo-link" + (connected ? " live" : working && st && st.stage1 ? " live warn" : "");
@@ -834,9 +1035,9 @@
     setT("t-you", t("you"));
     setT("t-net", lang === "fa" ? "وب" : "Web");
     setT("c-you", "TUN");
-    setT("c-s1", st && st.tactic ? st.tactic : direct ? "—" : "Aether");
-    const isIke = st && (st.ws_engine === "ikev2" || st.ws_proto === "ikev2");
-    setT("c-s2", isWs(mode) ? ((isIke ? "IKEv2 " : "WG ") + ((st && st.ws_port) || (S && S.windscribe_protocol === "ikev2" ? 4500 : (S && S.windscribe_port) || 443))) : chain ? ((st && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : "Psiphon")) : "—");
+    setT("c-s1", isLive && st && st.tactic ? st.tactic : direct ? "—" : "Aether");
+    const isIke = connected ? (st.ws_engine === "ikev2" || st.ws_proto === "ikev2") : (S && S.windscribe_protocol === "ikev2");
+    setT("c-s2", isWs(mode) ? ((isIke ? "IKEv2 " : "WG ") + ((isLive && st && st.ws_port) || (isIke ? 4500 : (S && S.windscribe_port) || 443))) : chain ? ((isLive && st && st.region_connected ? (lang === "fa" ? faName(st.region_connected) : st.region_connected) : "Psiphon")) : "—");
     setT("c-net", connected && st.exit_country ? st.exit_country : "—");
     setT("topo-summary", t("mode_" + mode) + " · TUN");
 
@@ -876,11 +1077,11 @@
 
   function renderDns() {
     const cur = (S.dns_servers || []).join(",");
-    const known = ["", "1.1.1.1,1.0.0.1", "8.8.8.8,8.8.4.4"].includes(cur);
+    const known = ["", "1.1.1.1,1.0.0.1", "8.8.8.8,8.8.4.4", "9.9.9.9,149.112.112.112", "94.140.14.14,94.140.15.15"].includes(cur);
     const val = known ? cur : "custom";
     setSeg("dns-seg", val);
     $("dns-custom").hidden = val !== "custom";
-    if (val === "custom") $("dns-custom").value = cur;
+    if (val === "custom") setIfIdle("dns-custom", cur);
   }
 
   function renderAll() {
@@ -889,13 +1090,16 @@
     $("sw-ai").checked = !!S.ai_mode;
     $("sw-ai-2").checked = !!S.ai_mode;
     setT("ai-desc", t(S.ai_mode ? "ai_state_on" : "ai_desc"));
+    renderSmartNote();
     $("sw-iran").checked = !!S.bypass_iran;
     $("sw-daily").checked = !!S.route_aether_defaults;
     $("sw-ads").checked = !!S.block_ads;
     $("sw-lan").checked = !!S.lan_share;
+    setIfIdle("in-lan-password", S.lan_password || "");
     $("sw-reconn").checked = !!S.auto_reconnect;
+    $("sw-race").checked = S.race !== false;
     $("sw-frag").checked = !!S.fragment;
-    $("in-bridge-port").value = S.bridge_port || 10808;
+    setIfIdle("in-bridge-port", S.bridge_port || 10808);
     renderDns();
     renderChip();
     renderRegions();
@@ -952,6 +1156,7 @@
   const LV = { I: "INFO", W: "WARN", E: "ERROR", D: "DEBUG" };
   function renderLogs() {
     const q = $("log-search").value.trim().toLowerCase(), box = $("log");
+    const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
     const rows = [];
     for (const line of logLines) {
       const m = /^(\d\d:\d\d:\d\d) ([IWED]) (.*)$/.exec(line), lv = m ? m[2] : "I";
@@ -960,7 +1165,7 @@
       rows.push(el("div", { class: "ln " + lv }, el("span", { class: "lv", text: LV[lv] }), " ", m ? m[1] + " " + m[3] : line));
     }
     box.replaceChildren(...rows);
-    box.scrollTop = box.scrollHeight;
+    if (atEnd) box.scrollTop = box.scrollHeight;
   }
 
   async function refreshLogs() {
@@ -1034,13 +1239,96 @@
     return false;
   };
 
+  function buildReport() {
+    const lines = ["Sepehr " + ($("ver").textContent || "") + " report"];
+    if (last) lines.push(`phase=${last.phase} mode=${last.mode} exit=${last.exit_country || "-"}`);
+    if (lastReport && Array.isArray(lastReport.checks)) lastReport.checks.forEach((c) => lines.push(`[${c.ok ? "OK" : "BAD"}] ${c.name}: ${c.detail}`));
+    lines.push("--- log ---", ...logLines);
+    return lines.join("\n");
+  }
+
+  async function doRestartVpn() {
+    if (busy) return;
+    busy = true; busySince = Date.now();
+    $("banner-btn").disabled = true;
+    $("btn-connect").disabled = true;
+    try {
+      if (saveTimer) await flushSave(true);
+      await invoke("restart_vpn");
+      applied = snapshot();
+      updateBanner();
+    } catch (e) {
+      toast(String(e), true);
+    } finally {
+      busy = false; busySince = 0;
+      $("banner-btn").disabled = false;
+      $("btn-connect").disabled = false;
+      await poll();
+    }
+  }
+
+  async function checkForUpdates() {
+    const btn = $("btn-check-update");
+    btn.disabled = true;
+    setT("btn-check-update", t("upd_checking"));
+    try {
+      const info = await invoke("check_update");
+      lastUpdateInfo = info;
+      $("upd-box").hidden = false;
+      if (info.newer) {
+        setT("upd-msg", t("upd_new").replace("{v}", info.latest || ""));
+        $("btn-upd-open").hidden = !(info.download_url || info.release_url || info.html_url);
+        $("btn-upd-release").hidden = !(info.release_url || info.html_url) || (info.download_url === (info.release_url || info.html_url));
+        const notes = (info.notes || "").trim();
+        $("upd-notes").hidden = !notes;
+        setT("upd-notes", notes);
+      } else {
+        setT("upd-msg", t("upd_uptodate").replace("{v}", info.current || ""));
+        $("btn-upd-open").hidden = true;
+        $("btn-upd-release").hidden = !(info.release_url || info.html_url);
+        $("upd-notes").hidden = true;
+      }
+    } catch (e) {
+      toast(String(e), true);
+    } finally {
+      setT("btn-check-update", t("upd_check"));
+      btn.disabled = false;
+    }
+  }
+
+  async function switchMode(m) {
+    if (!S) return;
+    const live = last && ["connecting", "connected", "reconnecting"].includes(last.phase);
+    if (live) {
+      if (isWs(m) && !ws.logged_in) {
+        setSeg("seg-mode", S.mode);
+        showTab("settings");
+        return toast(t("ws_need_login"), true);
+      }
+      try {
+        await invoke("set_mode_live", { mode: m });
+        S.mode = m;
+        if (applied) { const a = JSON.parse(applied); a[0] = m; applied = JSON.stringify(a); }
+        setSeg("seg-mode", m); renderChip(); renderRegions(); renderWsAccount(); renderLiveLanes(last); renderSmartNote();
+        persist();
+      } catch (e) {
+        setSeg("seg-mode", S.mode);
+        toast(String(e), true);
+      }
+      return;
+    }
+    S.mode = m;
+    setSeg("seg-mode", m); renderChip(); renderRegions(); renderWsAccount(); renderLiveLanes(last); renderSmartNote();
+    persist();
+  }
+
   function wireEvents() {
     document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
     $("btn-connect").addEventListener("click", () => {
       const on = last && last.phase !== "idle" && last.phase !== "error";
       on ? doDisconnect() : doConnect();
     });
-    $("banner-btn").addEventListener("click", async () => { await doDisconnect(); await doConnect(); });
+    $("banner-btn").addEventListener("click", doRestartVpn);
     $("btn-quick-theme").addEventListener("click", () => {
       S.theme = S.theme === "light" ? "dark" : "light";
       applyTheme(S.theme); persist();
@@ -1053,39 +1341,43 @@
       try { await invoke("request_vpn_perm"); } catch (_) {}
       finally { b.disabled = false; await syncPerms(); }
     });
-    $("btn-open-vpn-settings").addEventListener("click", () => invoke("open_vpn_settings"));
+    $("btn-open-vpn-settings").addEventListener("click", () => invoke("open_vpn_settings").catch((e) => toast(String(e), true)));
+    $("btn-sys-warn").addEventListener("click", () => invoke("open_vpn_settings").catch((e) => toast(String(e), true)));
+    $("btn-open-battery").addEventListener("click", () => invoke("open_battery_settings").catch((e) => toast(String(e), true)));
     $("btn-copy-ip").addEventListener("click", () => copyText($("s-ip").textContent));
     $("btn-quick-ping").addEventListener("click", runQuickPing);
     $("chip-region").addEventListener("click", () => showTab("regions"));
     $("btn-rotate").addEventListener("click", async () => {
       const b = $("btn-rotate");
-      if (b.disabled) return;
+      if (b.disabled || Date.now() < rotateCooldownUntil) return;
       b.disabled = true;
+      rotateCooldownUntil = Date.now() + 2500;
       try { await invoke("rotate_server"); }
-      catch (e) { toast(String(e), true); }
+      catch (e) { rotateCooldownUntil = 0; toast(String(e), true); }
       finally { await poll(); }
     });
 
-    $("seg-mode").addEventListener("click", async (ev) => {
+    $("seg-mode").addEventListener("click", (ev) => {
       const b = ev.target.closest("button[data-v]"); if (!b || !S) return;
-      const m = b.dataset.v; S.mode = m;
-      setSeg("seg-mode", m); renderChip(); renderRegions(); renderWsAccount(); renderLiveLanes(last);
-      const live = last && ["connecting", "connected", "reconnecting"].includes(last.phase);
-      if (live) {
-        try { await invoke("set_mode_live", { mode: m }); if (applied) { const a = JSON.parse(applied); a[0] = m; applied = JSON.stringify(a); } }
-        catch (_) {}
-      }
-      persist();
+      switchMode(b.dataset.v);
     });
+    $("ai-go-ws").addEventListener("click", () => switchMode("aether_windscribe"));
+    $("ai-go-psi").addEventListener("click", () => switchMode("chain"));
 
-    const toggleAi = (v) => { S.ai_mode = !!v; $("sw-ai").checked = S.ai_mode; $("sw-ai-2").checked = S.ai_mode; setT("ai-desc", t(S.ai_mode ? "ai_state_on" : "ai_desc")); persist(); };
+    const toggleAi = (v) => { S.ai_mode = !!v; $("sw-ai").checked = S.ai_mode; $("sw-ai-2").checked = S.ai_mode; setT("ai-desc", t(S.ai_mode ? "ai_state_on" : "ai_desc")); renderSmartNote(); persist(); };
     $("sw-ai").addEventListener("change", (e) => toggleAi(e.target.checked));
     $("sw-ai-2").addEventListener("change", (e) => toggleAi(e.target.checked));
     $("sw-iran").addEventListener("change", (e) => { S.bypass_iran = e.target.checked; persist(); });
     $("sw-daily").addEventListener("change", (e) => { S.route_aether_defaults = e.target.checked; persist(); });
     $("sw-ads").addEventListener("change", (e) => { S.block_ads = e.target.checked; persist(); });
-    $("sw-lan").addEventListener("change", (e) => { S.lan_share = e.target.checked; persist(); });
+    $("sw-lan").addEventListener("change", (e) => { S.lan_share = e.target.checked; renderAll(); persist(); });
+    $("in-lan-password").addEventListener("change", (e) => {
+      const pw = e.target.value.trim();
+      if (pw && pw.length < 6) return toast(t("lan_password_short"), true);
+      S.lan_password = pw; persist();
+    });
     $("sw-reconn").addEventListener("change", (e) => { S.auto_reconnect = e.target.checked; persist(); });
+    $("sw-race").addEventListener("change", (e) => { S.race = e.target.checked; persist(); });
     $("sw-frag").addEventListener("change", (e) => { S.fragment = e.target.checked; persist(); });
     $("in-bridge-port").addEventListener("change", (e) => {
       const p = Number(e.target.value);
@@ -1110,6 +1402,11 @@
 
     $("rt-btn").addEventListener("click", () => runRouteTest());
     $("rt-in").addEventListener("keydown", (e) => { if (e.key === "Enter") runRouteTest(); });
+    $("rt-chips").addEventListener("click", (ev) => {
+      const b = ev.target.closest("button[data-domain]"); if (!b) return;
+      $("rt-in").value = b.dataset.domain;
+      runRouteTest(b.dataset.domain);
+    });
 
     $("rule-dest").addEventListener("click", (ev) => { const b = ev.target.closest("button[data-v]"); if (b) { ruleDest = b.dataset.v; setSeg("rule-dest", ruleDest); } });
     $("rule-filter").addEventListener("click", (ev) => {
@@ -1126,43 +1423,69 @@
     $("btn-add-rule").addEventListener("click", addRule);
     $("rule-in").addEventListener("keydown", (e) => { if (e.key === "Enter") addRule(); });
 
+    $("split-bypass-mode").addEventListener("click", (ev) => {
+      const b = ev.target.closest("button[data-v]"); if (!b || !S) return;
+      S.split_bypass_mode = b.dataset.v === "include" ? "include" : "exclude";
+      renderApps(); persist();
+    });
+    $("apps-presets").addEventListener("click", (ev) => {
+      const b = ev.target.closest("button[data-preset]"); if (!b) return;
+      applyAppPreset(b.dataset.preset);
+    });
     $("app-search").addEventListener("input", renderApps);
     $("chk-apps-sys").addEventListener("change", renderApps);
     $("chk-apps-sel").addEventListener("change", renderApps);
+    $("btn-apps-refresh").addEventListener("click", () => loadInstalledApps(true));
     $("btn-apps-clear").addEventListener("click", () => { S.split_bypass_packages = []; persist(); renderApps(); });
 
     // Windscribe actions
     $("btn-ws-login").addEventListener("click", async () => {
       const u = $("ws-user").value.trim(), p = $("ws-pass").value;
       if (!u || !p) return toast(t("ws_fill"), true);
+      const via = $("ws-via-aether").checked;
+      if (via && !(last && last.phase === "connected" && last.stage1 && last.mode !== "windscribe")) return toast(t("ws_via_need"), true);
       wsFlow = "login"; $("btn-ws-login").disabled = true;
-      try { wsLoginResult(await invoke("ws_login", { username: u, password: p, code: $("ws-2fa").value.trim(), via_aether: $("ws-via-aether").checked })); }
+      try { wsLoginResult(await invoke("ws_login", { username: u, password: p, code: $("ws-2fa").value.trim(), via_aether: via })); }
       catch (e) { toast(String(e), true); }
       $("btn-ws-login").disabled = false;
     });
     $("btn-ws-hash").addEventListener("click", async () => {
       const h = $("ws-hash").value.trim(); if (!h) return toast(t("wsh_fill"), true);
+      const via = $("ws-via-aether").checked;
+      if (via && !(last && last.phase === "connected" && last.stage1 && last.mode !== "windscribe")) return toast(t("ws_via_need"), true);
       wsFlow = "login"; $("btn-ws-hash").disabled = true;
-      try { wsLoginResult(await invoke("ws_login_hash", { hash: h, via_aether: $("ws-via-aether").checked })); }
+      try { wsLoginResult(await invoke("ws_login_hash", { hash: h, via_aether: via })); }
       catch (e) { toast(String(e), true); }
       $("btn-ws-hash").disabled = false;
     });
     $("btn-ws-signup").addEventListener("click", async () => {
+      const via = $("ws-via-aether").checked;
+      if (via && !(last && last.phase === "connected" && last.stage1 && last.mode !== "windscribe")) return toast(t("ws_via_need"), true);
       wsFlow = "signup"; $("btn-ws-signup").disabled = true;
-      try { wsLoginResult(await invoke("ws_signup", { via_aether: $("ws-via-aether").checked })); }
+      try { wsLoginResult(await invoke("ws_signup", { via_aether: via })); }
       catch (e) { toast(String(e), true); }
       $("btn-ws-signup").disabled = false;
     });
     $("btn-ws-refresh").addEventListener("click", async () => {
-      try { ws = await invoke("ws_status", { refresh: true }); renderWsAccount(); } catch (e) { toast(String(e), true); }
+      try { ws = await invoke("ws_status", { refresh: true }); renderWsAccount(); renderChip(); } catch (e) { toast(String(e), true); }
     });
     $("btn-ws-logout").addEventListener("click", async () => {
-      try { ws = await invoke("ws_logout"); wsInv = null; toast(t("ws_logged_out")); wsLoadAccounts(); } catch (e) { toast(String(e), true); }
+      try { ws = await invoke("ws_logout"); wsInv = null; toast(t("ws_logged_out")); renderChip(); wsLoadAccounts(); } catch (e) { toast(String(e), true); }
     });
     $("btn-wsa-add").addEventListener("click", () => { wsAdding = true; renderWsAccount(); });
     $("btn-wsa-cancel").addEventListener("click", () => { wsAdding = false; renderWsAccount(); });
     $("btn-wsa-refresh").addEventListener("click", async () => {
-      try { const r = await invoke("ws_accounts_refresh"); wsAccts = r.accounts || []; ws = r.account || ws; renderWsAccount(); } catch (e) { toast(String(e), true); }
+      const b = $("btn-wsa-refresh");
+      b.disabled = true;
+      try {
+        const r = await invoke("ws_accounts_refresh");
+        wsAccts = r.accounts || [];
+        if (r.account) ws = r.account;
+        renderWsAccount();
+        renderChip();
+        if (r.failed) toast(t("wsa_refresh_failed").replace("{n}", String(r.failed)), true);
+      } catch (e) { toast(String(e), true); }
+      b.disabled = false;
     });
     $("ws-autoswitch").addEventListener("change", (e) => { S.windscribe_auto_switch = e.target.checked; persist(); });
     $("ws-clean-path").addEventListener("click", (ev) => {
@@ -1177,7 +1500,22 @@
       const b = ev.target.closest("button[data-v]"); if (!b) return;
       S.windscribe_port = Number(b.dataset.v); renderWsAccount(); persist();
     });
-    $("ws-dns").addEventListener("change", (e) => { S.windscribe_dns = e.target.value.trim(); persist(); });
+    $("ws-dns").addEventListener("change", (e) => {
+      const v = e.target.value.trim();
+      if (v && (!validIp(v) || v.includes("/"))) { e.target.classList.add("bad"); return toast(t("dns_bad"), true); }
+      e.target.classList.remove("bad");
+      if (v === "198.18.0.2") toast(t("ws_dns_warn_virt"), "info");
+      S.windscribe_dns = v; persist();
+    });
+    $("in-ws-api-domains").addEventListener("change", (e) => {
+      const raw = e.target.value.split(/[\s,;]+/).filter(Boolean);
+      const clean = raw.map(normDomain);
+      if (clean.some((d) => !validLaneDomain(d))) { e.target.classList.add("bad"); return toast(t("ws_api_domains_bad"), true); }
+      e.target.classList.remove("bad");
+      S.windscribe_api_domains = [...new Set(clean)].slice(0, 16);
+      e.target.value = S.windscribe_api_domains.join(", ");
+      persist();
+    });
 
     $("btn-ws-captcha-ok").addEventListener("click", () => {
       const a = $("ws-captcha-answer").value.replace(/\s+/g, "");
@@ -1196,17 +1534,19 @@
     });
     $("btn-ws-created-close").addEventListener("click", () => { wsCreated = null; renderWsAccount(); });
 
-    // Slider CAPTCHA touch/pointer wiring
+    // Slider CAPTCHA touch/pointer wiring (require real drag >= 12px so taps never auto-submit)
     const box = $("ws-cs");
     const pos = (e) => { const r = box.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
     const down = (e) => {
       if (!csDrag || csDrag.down) return;
-      csDrag.down = true; csDrag.x0 = pos(e)[0] - csDrag.left; csDrag.trail = { x: [], y: [] };
+      csDrag.down = true; csDrag.moved = false; csDrag.startX = pos(e)[0];
+      csDrag.x0 = csDrag.startX - csDrag.left; csDrag.trail = { x: [], y: [] };
       e.currentTarget.setPointerCapture(e.pointerId); e.preventDefault();
     };
     const move = (e) => {
       if (!csDrag || !csDrag.down) return;
       const [x, y] = pos(e), tr = csDrag.trail, n = tr.x.length;
+      if (Math.abs(x - csDrag.startX) > 4) csDrag.moved = true;
       wsSliderMove(Math.max(0, Math.min(CS_W - CS_KNOB, x - csDrag.x0)));
       if (!n || Math.abs(tr.x[n - 1] - x) > 0.49 || Math.abs(tr.y[n - 1] - y) > 0.49) {
         tr.x.push(x); tr.y.push(y); if (tr.x.length > 50) { tr.x.shift(); tr.y.shift(); }
@@ -1215,7 +1555,8 @@
     const up = () => {
       if (!csDrag || !csDrag.down) return;
       csDrag.down = false;
-      if (csDrag.left >= 1) wsCaptchaSend(String(Math.round(csDrag.left / csDrag.k)), csDrag.trail);
+      if (csDrag.moved && csDrag.left >= 12) wsCaptchaSend(String(Math.round(csDrag.left / csDrag.k)), csDrag.trail);
+      else wsSliderReset();
     };
     ["ws-cs-knob", "ws-cs-piece"].forEach((id) => {
       const e = $(id);
@@ -1223,9 +1564,41 @@
       e.addEventListener("pointerup", up); e.addEventListener("pointercancel", up);
     });
 
-    $("btn-reset-mem").addEventListener("click", async () => {
-      try { await invoke("reset_memory", { warp: false }); toast(t("mem_reset_ok")); } catch (e) { toast(String(e), true); }
+    const resetAction = async (kind, warp) => {
+      const btn = $(kind === "warp" ? "btn-reset-warp" : "btn-reset-mem");
+      if (resetConfirm !== kind) {
+        resetConfirm = kind;
+        setT(btn.id, t("mem_confirm"));
+        btn.classList.add("danger");
+        clearTimeout(resetConfirmTimer);
+        resetConfirmTimer = setTimeout(() => {
+          resetConfirm = "";
+          setT("btn-reset-mem", t("reset_mem"));
+          setT("btn-reset-warp", t("reset_warp"));
+          $("btn-reset-mem").classList.remove("danger");
+          $("btn-reset-warp").classList.remove("danger");
+        }, 4000);
+        return;
+      }
+      clearTimeout(resetConfirmTimer); resetConfirm = "";
+      setT("btn-reset-mem", t("reset_mem")); setT("btn-reset-warp", t("reset_warp"));
+      $("btn-reset-mem").classList.remove("danger"); $("btn-reset-warp").classList.remove("danger");
+      try { await invoke("reset_memory", { warp }); toast(t(warp ? "mem_warp_reset_ok" : "mem_reset_ok")); }
+      catch (e) { toast(String(e), true); }
+    };
+    $("btn-reset-mem").addEventListener("click", () => resetAction("mem", false));
+    $("btn-reset-warp").addEventListener("click", () => resetAction("warp", true));
+
+    $("btn-check-update").addEventListener("click", checkForUpdates);
+    $("btn-upd-open").addEventListener("click", () => {
+      const url = lastUpdateInfo && (lastUpdateInfo.download_url || lastUpdateInfo.release_url || lastUpdateInfo.html_url);
+      if (url) invoke("open_url", { url }).catch((e) => toast(String(e), true));
     });
+    $("btn-upd-release").addEventListener("click", () => {
+      const url = lastUpdateInfo && (lastUpdateInfo.release_url || lastUpdateInfo.html_url);
+      if (url) invoke("open_url", { url }).catch((e) => toast(String(e), true));
+    });
+
     $("btn-diag").addEventListener("click", runDiag);
     $("btn-log-refresh").addEventListener("click", refreshLogs);
     $("log-search").addEventListener("input", renderLogs);
@@ -1235,12 +1608,9 @@
       $("log-levels").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
       renderLogs();
     });
-    $("btn-copy-rep").addEventListener("click", () => {
-      const lines = ["Sepehr " + ($("ver").textContent || "") + " report"];
-      if (last) lines.push(`phase=${last.phase} mode=${last.mode} exit=${last.exit_country || "-"}`);
-      if (lastReport && Array.isArray(lastReport.checks)) lastReport.checks.forEach((c) => lines.push(`[${c.ok ? "OK" : "BAD"}] ${c.name}: ${c.detail}`));
-      lines.push("--- log ---", ...logLines);
-      copyText(lines.join("\n"));
+    $("btn-copy-rep").addEventListener("click", () => copyText(buildReport()));
+    $("btn-share-rep").addEventListener("click", () => {
+      invoke("share_text", { title: "Sepehr Report", text: buildReport() }).catch((e) => toast(String(e), true));
     });
   }
 
@@ -1248,6 +1618,8 @@
     wireEvents();
     try {
       const boot = await invoke("bootstrap");
+    if (boot.settings && !Array.isArray(boot.settings.windscribe_api_domains)) boot.settings.windscribe_api_domains = [];
+    if (boot.settings && boot.settings.split_bypass_mode !== "include") boot.settings.split_bypass_mode = "exclude";
       S = boot.settings;
       regions = boot.regions || [];
       ws = boot.windscribe || { logged_in: false };
@@ -1269,6 +1641,21 @@
     });
     setInterval(() => { if (!document.hidden) poll(); }, 1000);
     setInterval(() => { if (!document.hidden && tab === "diag") refreshLogs(); }, 2500);
+  }
+
+  if (window.__SEPEHR_TEST__) {
+    window.__SEPEHR_TEST__.api = {
+      setLang: (l) => { lang = l; },
+      msgFa,
+      isInfoNotice,
+      norm,
+      normDomain,
+      validLaneDomain,
+      validIp,
+      applyUnifiedRule,
+      wsEngineLabel,
+    };
+    return;
   }
 
   init();

@@ -65,6 +65,11 @@ pub struct WsLive {
     pub ike: bool,
     /// One-shot message for the UI: why the protocol or the account differs from the request.
     pub notice: Option<String>,
+    /// Early-started DNS-only resolver stop handle for kernel tunnels (started before `Request::Up`).
+    #[cfg(target_os = "linux")]
+    pub local_dns_stop: Option<tokio::sync::watch::Sender<bool>>,
+    #[cfg(target_os = "linux")]
+    pub local_dns_stats: Option<std::sync::Arc<crate::localdns::LocalDnsStats>>,
 }
 
 impl WsLive {
@@ -78,6 +83,10 @@ impl WsLive {
     }
 
     pub fn stop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(tx) = self.local_dns_stop.take() {
+            let _ = tx.send(true);
+        }
         if let Some(u) = self.user.take() {
             u.stop();
         }
@@ -315,13 +324,11 @@ pub fn ike_params(settings: &Settings, cfg: &IkeConfig) -> UpParams {
 
 /// Windscribe credentials/parameters for the chosen location. When Aether is up it is
 /// the fallback route to the (possibly filtered) API.
-pub async fn fetch_config(settings: &Settings, aether: Option<SocketAddr>) -> Result<WgConfig> {
+pub async fn fetch_config(settings: &Settings, api_aether: Option<SocketAddr>) -> Result<WgConfig> {
     let loc = settings.windscribe_location;
-    let cfg = with_account_failover(
-        settings,
-        aether,
-        |api| async move { api.wg_config(loc).await },
-    )
+    let cfg = with_account_failover(settings, api_aether, |api| async move {
+        api.wg_config(loc).await
+    })
     .await?;
     Ok(cfg.with_port(ordered_ports(settings)[0]))
 }
@@ -329,22 +336,45 @@ pub async fn fetch_config(settings: &Settings, aether: Option<SocketAddr>) -> Re
 /// IKEv2 credentials + node for the chosen location (same account failover as WireGuard).
 pub async fn fetch_ike_config(
     settings: &Settings,
-    aether: Option<SocketAddr>,
+    api_aether: Option<SocketAddr>,
 ) -> Result<IkeConfig> {
     let loc = settings.windscribe_location;
-    with_account_failover(
-        settings,
-        aether,
-        |api| async move { api.ike_config(loc).await },
-    )
+    with_account_failover(settings, api_aether, |api| async move {
+        api.ike_config(loc).await
+    })
     .await
 }
 
-fn api_for(aether: Option<SocketAddr>) -> Api {
+fn api_for(aether: Option<SocketAddr>, settings: &Settings) -> Api {
     Api {
         route: Route::Auto,
         aether: aether.unwrap_or_else(|| ([127, 0, 0, 1], crate::STAGE1_PORT).into()),
+        timeout: Duration::from_secs(10),
         ..Api::default()
+    }
+    .with_extra_domains(&settings.windscribe_api_domains)
+}
+
+/// Background refresh of `ServerCredentials` and `Inventory` once any tunnel is up so future
+/// standalone IKEv2 connects work even when `api.windscribe.com` is filtered directly.
+pub async fn refresh_cache_bg(settings: Settings, api_aether: Option<SocketAddr>) {
+    let api = api_for(api_aether, &settings);
+    let need_ike = crate::windscribe::Stored::load()
+        .is_some_and(|st| !st.has_ike_creds() || st.ike_fetched_at == 0);
+    if need_ike {
+        match api.refresh_ike_credentials().await {
+            Ok(_) => log::info(
+                TAG,
+                "cached IKEv2 ServerCredentials for offline/filtered use",
+            ),
+            Err(e) => log::warn(
+                TAG,
+                &format!("background IKEv2 credential refresh failed: {e}"),
+            ),
+        }
+    }
+    if crate::windscribe::load_inventory().is_none_or(|i| i.locations.is_empty()) {
+        let _ = api.inventory(true).await;
     }
 }
 
@@ -360,17 +390,28 @@ where
     Fut: std::future::Future<Output = Result<T>>,
 {
     use crate::windscribe::WsError;
-    let api = api_for(aether);
+    let api = api_for(aether, settings);
     let multi = crate::wsaccounts::Vault::load().accounts.len() > 1;
     let mut switched = 0usize;
     let mut initial_limit: Option<anyhow::Error> = if settings.windscribe_auto_switch && multi {
-        // Fresh status check before touching server endpoints (catches status=2, 1700, 701 early)
-        match api.status().await {
-            Ok(st) => st.info.check_usable().err().map(Into::into),
-            Err(e @ (WsError::SessionInvalid | WsError::Disabled(_) | WsError::QuotaExceeded)) => {
-                Some(e.into())
+        // Fast local check first so filtered direct APIs never add an unnecessary 12s stall.
+        if let Some(err) =
+            crate::windscribe::Stored::load().and_then(|st| st.info.check_usable().err())
+        {
+            Some(err.into())
+        } else {
+            // Only probe remote status upfront when Aether is available (or quick 4s probe).
+            let probe_api = Api {
+                timeout: Duration::from_secs(if aether.is_some() { 8 } else { 4 }),
+                ..api.clone()
+            };
+            match probe_api.status().await {
+                Ok(st) => st.info.check_usable().err().map(Into::into),
+                Err(
+                    e @ (WsError::SessionInvalid | WsError::Disabled(_) | WsError::QuotaExceeded),
+                ) => Some(e.into()),
+                Err(_) => None,
             }
-            Err(_) => None,
         }
     } else {
         None
@@ -623,8 +664,47 @@ pub async fn start_kernel(
     settings: &Settings,
     cfg: &WgConfig,
     relay: Option<&Relay>,
-) -> Result<u16> {
+) -> Result<(u16, LocalDnsHandle)> {
     start_kernel_ports(helper, settings, cfg, relay, &ordered_ports(settings)).await
+}
+
+#[cfg(target_os = "linux")]
+type LocalDnsHandle = (
+    Option<tokio::sync::watch::Sender<bool>>,
+    Option<std::sync::Arc<crate::localdns::LocalDnsStats>>,
+);
+
+/// Start `localdns` BEFORE invoking `Request::Up` on a kernel tunnel so `198.18.0.2:53`
+/// is never redirected to a dead loopback port during port search (up to 42s!).
+#[cfg(target_os = "linux")]
+async fn start_early_local_dns(
+    settings: &Settings,
+    params: &UpParams,
+    tunnel_dns: &str,
+) -> Result<LocalDnsHandle> {
+    let Some(port) = params.dns_local else {
+        return Ok((None, None));
+    };
+    let upstream: Ipv4Addr = tunnel_dns
+        .parse()
+        .map_err(|_| anyhow!("invalid tunnel DNS IP: {tunnel_dns}"))?;
+    crate::procguard::reclaim_port(port, &["sepehr", "sepehr-desktop"]);
+    let routes = std::sync::Arc::new(RouteIndex::from_settings(settings));
+    let resolver = crate::localdns::LocalResolver::new(
+        routes,
+        SocketAddr::from((upstream, 53)),
+        crate::session::make_bypass_tx(settings),
+    );
+    let stats = resolver.stats();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    crate::localdns::serve(resolver, SocketAddr::from(([127, 0, 0, 1], port)), stop_rx)
+        .await
+        .map_err(|e| anyhow!("cannot open the local DNS resolver on 127.0.0.1:{port}: {e}"))?;
+    log::info(
+        TAG,
+        &format!("kernel tunnel: DNS-only resolver on 127.0.0.1:{port} -> {upstream} (started before TUN up)"),
+    );
+    Ok((Some(stop_tx), Some(stats)))
 }
 
 #[cfg(target_os = "linux")]
@@ -634,13 +714,17 @@ async fn start_kernel_ports(
     cfg: &WgConfig,
     relay: Option<&Relay>,
     ports: &[u16],
-) -> Result<u16> {
+) -> Result<(u16, LocalDnsHandle)> {
     let endpoint = relay.map(|r| r.local).unwrap_or_else(|| cfg.endpoint());
     let params = kernel_params(settings, cfg, endpoint, relay.is_some());
-    helper
-        .call(&Request::Up(params))
-        .await
-        .map_err(|e| anyhow!("{e}"))?;
+    let dns_s = dns_for(settings, &cfg.dns);
+    let (ld_stop, ld_stats) = start_early_local_dns(settings, &params, &dns_s).await?;
+    if let Err(e) = helper.call(&Request::Up(params)).await {
+        if let Some(tx) = ld_stop {
+            let _ = tx.send(true);
+        }
+        return Err(anyhow!("{e}"));
+    }
     let h = tokio::sync::Mutex::new(helper);
     let ip = cfg.endpoint_ip;
     let res = search_ports(
@@ -683,8 +767,11 @@ async fn start_kernel_ports(
     )
     .await;
     match res {
-        Ok(p) => Ok(p),
+        Ok(p) => Ok((p, (ld_stop, ld_stats))),
         Err(e) => {
+            if let Some(tx) = ld_stop {
+                let _ = tx.send(true);
+            }
             let _ = h.lock().await.request(&Request::Down).await;
             Err(e)
         }
@@ -782,7 +869,7 @@ async fn connect_wg(
                         None => None,
                     };
                     match start_kernel_ports(h, settings, &cfg, relay.as_ref(), &ports).await {
-                        Ok(port) => {
+                        Ok((port, (local_dns_stop, local_dns_stats))) => {
                             return Ok(WsLive {
                                 cfg: cfg.with_port(port),
                                 kernel: true,
@@ -792,6 +879,8 @@ async fn connect_wg(
                                 location,
                                 ike: false,
                                 notice: None,
+                                local_dns_stop,
+                                local_dns_stats,
                             })
                         }
                         Err(e) if kernel_unavailable(&format!("{e:#}")) => {
@@ -829,6 +918,10 @@ async fn connect_wg(
         location,
         ike: false,
         notice: None,
+        #[cfg(target_os = "linux")]
+        local_dns_stop: None,
+        #[cfg(target_os = "linux")]
+        local_dns_stats: None,
     })
 }
 
@@ -838,12 +931,19 @@ pub async fn start_ike(
     helper: &mut ipc::Client,
     settings: &Settings,
     cfg: &IkeConfig,
-) -> Result<()> {
-    helper
-        .call(&Request::Up(ike_params(settings, cfg)))
-        .await
-        .map(|_| ())
-        .map_err(|e| anyhow!("{e}"))
+) -> Result<LocalDnsHandle> {
+    let params = ike_params(settings, cfg);
+    let dns_s = dns_for(settings, &cfg.dns);
+    let (ld_stop, ld_stats) = start_early_local_dns(settings, &params, &dns_s).await?;
+    match helper.call(&Request::Up(params)).await {
+        Ok(_) => Ok((ld_stop, ld_stats)),
+        Err(e) => {
+            if let Some(tx) = ld_stop {
+                let _ = tx.send(true);
+            }
+            Err(anyhow!("{e}"))
+        }
+    }
 }
 
 fn ike_wg_stub(cfg: &IkeConfig, dns: String, port: u16) -> WgConfig {
@@ -863,7 +963,7 @@ fn ike_wg_stub(cfg: &IkeConfig, dns: String, port: u16) -> WgConfig {
 /// Everything the IKEv2 stage has to offer to the session: no WireGuard keys, so `cfg` only
 /// carries the node (for the status line and the tunnel DNS).
 #[cfg(target_os = "linux")]
-fn ike_live(cfg: &IkeConfig) -> WsLive {
+fn ike_live(cfg: &IkeConfig, local_dns: LocalDnsHandle) -> WsLive {
     WsLive {
         cfg: ike_wg_stub(cfg, cfg.dns.clone(), wsproto::IKE_PORT),
         kernel: true,
@@ -873,14 +973,22 @@ fn ike_live(cfg: &IkeConfig) -> WsLive {
         location: cfg.remote_id.clone(),
         ike: true,
         notice: None,
+        local_dns_stop: local_dns.0,
+        local_dns_stats: local_dns.1,
     }
 }
 
-#[cfg(not(target_os = "linux"))]
 async fn start_userspace_ike(settings: &Settings, cfg: &IkeConfig) -> Result<WsLive> {
+    let prefer_user_dns = settings.windscribe_dns.parse::<Ipv4Addr>().is_ok();
     let dns_s = dns_for(settings, &cfg.dns);
     let dns: Ipv4Addr = dns_s.parse().unwrap_or(Ipv4Addr::new(10, 255, 255, 1));
-    let u = crate::ikestack::IkeUser::start(cfg, dns, MTU_IKE as usize).await?;
+    let u = crate::ikestack::IkeUser::start_with_dns_override(
+        cfg,
+        dns,
+        MTU_IKE as usize,
+        prefer_user_dns,
+    )
+    .await?;
     Ok(WsLive {
         cfg: ike_wg_stub(cfg, dns_s, 4500),
         kernel: false,
@@ -890,6 +998,10 @@ async fn start_userspace_ike(settings: &Settings, cfg: &IkeConfig) -> Result<WsL
         location: cfg.remote_id.clone(),
         ike: true,
         notice: None,
+        #[cfg(target_os = "linux")]
+        local_dns_stop: None,
+        #[cfg(target_os = "linux")]
+        local_dns_stats: None,
     })
 }
 
@@ -905,22 +1017,38 @@ pub fn attempt_order(first: Protocol, ike_possible: bool) -> Vec<Protocol> {
 
 /// Everything `session::establish` needs from the Windscribe stage: choose WireGuard or IKEv2
 /// (see [`wsproto`]), connect, and fall back to the other one if the first fails.
+///
+/// `aether` is the data-plane Aether SOCKS5 address (`None` when Windscribe connects directly).
+/// API calls use [`connect_with_api_aether`] so `Aether + Windscribe (direct)` still routes
+/// Windscribe API calls through the running Aether race port when `api.windscribe.com` is filtered.
 pub async fn connect(
     settings: &Settings,
     aether: Option<SocketAddr>,
     helper: HelperRef<'_>,
     tun: bool,
 ) -> Result<WsLive> {
+    connect_with_api_aether(settings, aether, aether, helper, tun).await
+}
+
+pub async fn connect_with_api_aether(
+    settings: &Settings,
+    data_aether: Option<SocketAddr>,
+    api_aether: Option<SocketAddr>,
+    helper: HelperRef<'_>,
+    tun: bool,
+) -> Result<WsLive> {
     let mut helper = helper;
     let pref = Protocol::parse(&settings.windscribe_protocol);
-    let kernel_ok = kernel_allowed(settings, aether.is_some());
+    let kernel_ok = kernel_allowed(settings, data_aether.is_some());
     let ctx = wsproto::Context {
         tun: if cfg!(target_os = "linux") {
             tun && helper.is_some()
         } else {
             tun
         },
-        use_aether: aether.is_some() || (cfg!(target_os = "linux") && !kernel_ok),
+        use_aether: data_aether.is_some()
+            || settings.mode == Mode::AetherWindscribe
+            || (cfg!(target_os = "linux") && !kernel_ok),
         strongswan: wsproto::ike_engine_available(),
     };
     let resolved = wsproto::resolve(pref, &ctx);
@@ -934,7 +1062,7 @@ pub async fn connect(
     let mut wg_cfg: Option<WgConfig> = if ike_only {
         None
     } else {
-        Some(fetch_config(settings, aether).await?)
+        Some(fetch_config(settings, api_aether).await?)
     };
     let mut first = match resolved.decision {
         Decision::Ikev2 => Protocol::Ikev2,
@@ -942,7 +1070,7 @@ pub async fn connect(
     };
     let mut ike_cfg: Option<IkeConfig> = None;
     if resolved.decision != Decision::WireGuard {
-        match fetch_ike_config(settings, aether).await {
+        match fetch_ike_config(settings, api_aether).await {
             Ok(c) => ike_cfg = Some(c),
             Err(e) => {
                 log::warn(
@@ -959,7 +1087,7 @@ pub async fn connect(
         }
     }
     if wg_cfg.is_none() && first == Protocol::WireGuard {
-        wg_cfg = Some(fetch_config(settings, aether).await?);
+        wg_cfg = Some(fetch_config(settings, api_aether).await?);
     }
     let mut probed_wg_port: Option<u16> = None;
     if resolved.decision == Decision::Probe {
@@ -1017,10 +1145,45 @@ pub async fn connect(
             Protocol::Ikev2 => {
                 #[cfg(target_os = "linux")]
                 {
-                    let (Some(h), Some(ike)) = (helper.as_deref_mut(), ike_cfg.as_ref()) else {
+                    let Some(ike) = ike_cfg.as_ref() else {
                         continue;
                     };
-                    start_ike(h, settings, ike).await.map(|_| ike_live(ike))
+                    if wsproto::strongswan_installed() {
+                        if let Some(h) = helper.as_deref_mut() {
+                            match start_ike(h, settings, ike).await {
+                                Ok(ld) => Ok(ike_live(ike, ld)),
+                                Err(e) => {
+                                    log::warn(
+                                        TAG,
+                                        &format!(
+                                            "strongSwan IKEv2 failed ({e:#}); trying pure-Rust userspace IKEv2 fallback"
+                                        ),
+                                    );
+                                    start_userspace_ike(settings, ike).await.map(|mut w| {
+                                        w.notice = Some(
+                                            "strongSwan failed; connected with built-in userspace IKEv2"
+                                                .into(),
+                                        );
+                                        w
+                                    })
+                                }
+                            }
+                        } else {
+                            start_userspace_ike(settings, ike).await
+                        }
+                    } else {
+                        log::info(
+                            TAG,
+                            "strongSwan is not installed; using built-in pure-Rust userspace IKEv2",
+                        );
+                        start_userspace_ike(settings, ike).await.map(|mut w| {
+                            w.notice = Some(
+                                "strongSwan is not installed; connected with built-in userspace IKEv2"
+                                    .into(),
+                            );
+                            w
+                        })
+                    }
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -1032,7 +1195,7 @@ pub async fn connect(
             }
             _ => {
                 if wg_cfg.is_none() {
-                    match fetch_config(settings, aether).await {
+                    match fetch_config(settings, api_aether).await {
                         Ok(c) => wg_cfg = Some(c),
                         Err(e) => {
                             log::warn(TAG, &format!("WireGuard config failed: {e:#}"));
@@ -1046,7 +1209,7 @@ pub async fn connect(
                         connect_wg(
                             settings,
                             c,
-                            aether,
+                            data_aether,
                             helper.as_deref_mut(),
                             tun,
                             probed_wg_port,
@@ -1070,7 +1233,9 @@ pub async fn connect(
                 if !live.ike {
                     remember_port(live.port);
                 }
-                live.notice = notice.or(crate::wsaccounts::take_switch_notice());
+                live.notice = notice
+                    .or(live.notice)
+                    .or_else(crate::wsaccounts::take_switch_notice);
                 return Ok(live);
             }
             Err(e) => {
@@ -1357,7 +1522,7 @@ mod tests {
             !dbg.contains("pass\"") && !dbg.contains("\"user\""),
             "{dbg}"
         );
-        let live = ike_live(&ike);
+        let live = ike_live(&ike, (None, None));
         assert!(live.ike && live.kernel && live.protocol() == "ikev2" && live.egress().is_none());
         assert_eq!(live.cfg.endpoint_ip, ike.server);
     }
