@@ -1374,9 +1374,20 @@ fn parse_notify(n: &[u8]) -> Result<(u8, &[u8], u16, &[u8])> {
     Ok((proto, &n[4..4 + spi_len], ntype, &n[4 + spi_len..]))
 }
 
-fn build_id_rfc822(s: &str) -> Vec<u8> {
+/// Encode an IKEv2 ID payload body matching strongSwan's `identification_create_from_string()`:
+/// `ID_IPV4_ADDR (1)` for IPv4 literals, `ID_RFC822_ADDR (3)` when `@` is present, and
+/// `ID_FQDN (2)` otherwise (e.g. plain Windscribe usernames and server hostnames).
+fn build_id_for_peer(s: &str) -> Vec<u8> {
+    if let Ok(ip) = s.parse::<Ipv4Addr>() {
+        let mut b = Vec::with_capacity(8);
+        b.push(1); // ID_IPV4_ADDR
+        b.extend_from_slice(&[0u8; 3]);
+        b.extend_from_slice(&ip.octets());
+        return b;
+    }
+    let id_type = if s.contains('@') { 3 } else { 2 }; // ID_RFC822_ADDR / ID_FQDN
     let mut b = Vec::with_capacity(4 + s.len());
-    b.push(3); // ID_RFC822_ADDR
+    b.push(id_type);
     b.extend_from_slice(&[0u8; 3]);
     b.extend_from_slice(s.as_bytes());
     b
@@ -2256,6 +2267,17 @@ async fn handshake_with_roots(
             .map(|(_, b)| b.clone())
             .context("IKE_SA_INIT response missing Nonce payload")?;
 
+        log::info(
+            TAG,
+            &format!(
+                "IKE_SA_INIT ok (enc={:?}, prf={:?}, dh={dh_group}, port={}, nat_t={}, cookie={})",
+                chosen.enc,
+                chosen.prf,
+                from.port(),
+                used_natt || from.port() == natt_port,
+                cookie.is_some()
+            ),
+        );
         break (pkt, ike_resp, dh, chosen, sr, nr, ke_r);
     };
 
@@ -2350,10 +2372,20 @@ async fn handshake_with_roots(
         bail!("IKE_AUTH response msg_id {expect_id} timed out")
     }
 
-    // ---- IKE_AUTH Msg 1: IDi + N(INITIAL_CONTACT) + SAi2 + TSi + TSr + CP(CFG_REQUEST)
-    let idi_body = build_id_rfc822(&cfg.username);
+    // ---- IKE_AUTH Msg 1: IDi + [IDr] + N(INITIAL_CONTACT) + SAi2 + TSi + TSr + CP(CFG_REQUEST)
+    // Match strongSwan (RFC 7296 §1.2): IDi uses ID_FQDN for plain usernames without '@' and
+    // IDr carries the target server hostname so responders select the right peer config / cert.
+    let idi_body = build_id_for_peer(&cfg.username);
     let mut pw1 = PayloadWriter::new();
     pw1.push(PL_IDI, &idi_body);
+    let idr_req_type = if !cfg.remote_id.trim().is_empty() {
+        let idr_req = build_id_for_peer(cfg.remote_id.trim());
+        let t = idr_req[0];
+        pw1.push(PL_IDR, &idr_req);
+        Some(t)
+    } else {
+        None
+    };
     pw1.push(
         PL_NOTIFY,
         &build_notify(0, &[], NOTIFY_INITIAL_CONTACT, &[]),
@@ -2365,11 +2397,26 @@ async fn handshake_with_roots(
     let (fp1, b1) = pw1.finish(PL_IDI);
     let msg1_id = next_msg_id;
     next_msg_id += 1;
+    log::info(
+        TAG,
+        &format!(
+            "IKE_AUTH msg1 sent (idi_type={}, idr_type={}, remote_id={}, port={natt_port})",
+            idi_body[0],
+            idr_req_type
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "none".into()),
+            cfg.remote_id.trim()
+        ),
+    );
     let w1 = send_auth_msg(msg1_id, fp1, b1)?;
     let r1 = recv_auth_reply(udp, natt_addr, &w1, &ike_sa, &mut reass, msg1_id).await?;
+    log::info(
+        TAG,
+        &format!("IKE_AUTH msg1 <- {}", describe_payloads(&r1.payloads)),
+    );
 
     // Check immediate Notify errors (REDIRECT / AUTH_FAILED / etc.)
-    check_auth_notifies(&r1.payloads)?;
+    check_auth_notifies_at("IKE_AUTH msg1", &r1.payloads)?;
 
     let idr_body = r1
         .payloads
@@ -2405,6 +2452,15 @@ async fn handshake_with_roots(
         &resp_signed_octets,
         roots,
     )?;
+    log::info(
+        TAG,
+        &format!(
+            "IKE_AUTH server verified (idr_type={}, certs={}, auth_method={})",
+            idr_body.first().copied().unwrap_or(0),
+            certs.len(),
+            srv_auth.first().copied().unwrap_or(0)
+        ),
+    );
 
     // EAP exchange loop inside IKE_AUTH with explicit step-transition enforcement.
     let mut cur_payloads = r1.payloads;
@@ -2465,9 +2521,17 @@ async fn handshake_with_roots(
                 let (fpf, bf) = pwf.finish(PL_AUTH);
                 let mid = next_msg_id;
                 next_msg_id += 1;
+                log::info(TAG, &format!("IKE_AUTH msg{mid} sent (final MSK AUTH)"));
                 let wf = send_auth_msg(mid, fpf, bf)?;
                 let rf = recv_auth_reply(udp, natt_addr, &wf, &ike_sa, &mut reass, mid).await?;
-                check_auth_notifies(&rf.payloads)?;
+                log::info(
+                    TAG,
+                    &format!(
+                        "IKE_AUTH msg{mid} (final MSK AUTH) <- {}",
+                        describe_payloads(&rf.payloads)
+                    ),
+                );
+                check_auth_notifies_at("final MSK AUTH", &rf.payloads)?;
 
                 // Verify server's final MSK-derived AUTH payload!
                 let srv_msk_auth = rf
@@ -2487,14 +2551,24 @@ async fn handshake_with_roots(
             }
         };
 
+        let stage_label = eap_reply_stage(&eap_resp);
         let mut pw = PayloadWriter::new();
         pw.push(PL_EAP, &eap_resp);
         let (fp, b) = pw.finish(PL_EAP);
         let mid = next_msg_id;
         next_msg_id += 1;
+        log::info(TAG, &format!("IKE_AUTH msg{mid} sent ({stage_label})"));
         let w = send_auth_msg(mid, fp, b)?;
         let reply = recv_auth_reply(udp, natt_addr, &w, &ike_sa, &mut reass, mid).await?;
-        check_auth_notifies(&reply.payloads)?;
+        let reply_stage = format!("after {stage_label}");
+        log::info(
+            TAG,
+            &format!(
+                "IKE_AUTH msg{mid} ({reply_stage}) <- {}",
+                describe_payloads(&reply.payloads)
+            ),
+        );
+        check_auth_notifies_at(&reply_stage, &reply.payloads)?;
         cur_payloads = reply.payloads;
     };
 
@@ -2548,16 +2622,108 @@ fn sanitize_diag(raw: &[u8]) -> String {
     out.trim().to_string()
 }
 
-fn check_auth_notifies(payloads: &[(u8, Vec<u8>)]) -> Result<()> {
+fn eap_reply_stage(eap_pkt: &[u8]) -> &'static str {
+    match (eap_pkt.get(4).copied(), eap_pkt.get(5).copied()) {
+        (Some(EAP_TYPE_IDENTITY), _) => "EAP-Identity",
+        (Some(EAP_TYPE_MSCHAPV2), Some(MSCHAPV2_RESPONSE)) => "EAP-MSCHAPv2 Response",
+        (Some(EAP_TYPE_MSCHAPV2), Some(MSCHAPV2_SUCCESS)) => "EAP-MSCHAPv2 Success Ack",
+        _ => "EAP response",
+    }
+}
+
+/// Format structural IKE payload metadata for diagnostics without ever logging secrets or usernames.
+fn describe_payloads(payloads: &[(u8, Vec<u8>)]) -> String {
+    let mut parts = Vec::with_capacity(payloads.len());
+    for (pt, b) in payloads {
+        let s = match *pt {
+            PL_SA => "SA".to_string(),
+            PL_KE => "KE".to_string(),
+            PL_IDI => format!("IDi(t={})", b.first().copied().unwrap_or(0)),
+            PL_IDR => format!("IDr(t={})", b.first().copied().unwrap_or(0)),
+            PL_CERT => format!("CERT(enc={})", b.first().copied().unwrap_or(0)),
+            PL_AUTH => format!("AUTH(m={})", b.first().copied().unwrap_or(0)),
+            PL_NONCE => "NONCE".to_string(),
+            PL_NOTIFY => {
+                if let Ok((_, _, ntype, _)) = parse_notify(b) {
+                    format!("NOTIFY({ntype})")
+                } else {
+                    "NOTIFY(?)".to_string()
+                }
+            }
+            PL_DELETE => "DELETE".to_string(),
+            PL_TSI => "TSi".to_string(),
+            PL_TSR => "TSr".to_string(),
+            PL_CP => format!("CP(t={})", b.first().copied().unwrap_or(0)),
+            PL_EAP => {
+                let code = b.first().copied().unwrap_or(0);
+                let id = b.get(1).copied().unwrap_or(0);
+                match (b.get(4).copied(), b.get(5).copied()) {
+                    (Some(et), Some(op)) if et == EAP_TYPE_MSCHAPV2 => {
+                        format!("EAP(c={code},id={id},t={et},op={op})")
+                    }
+                    (Some(et), _) => format!("EAP(c={code},id={id},t={et})"),
+                    _ => format!("EAP(c={code},id={id})"),
+                }
+            }
+            other => format!("P({other})"),
+        };
+        parts.push(s);
+    }
+    if parts.is_empty() {
+        "empty".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn eap_failure_detail(payloads: &[(u8, Vec<u8>)]) -> Option<String> {
+    let eap = payloads.iter().find(|(t, _)| *t == PL_EAP)?.1.as_slice();
+    if eap.len() < 4 {
+        return None;
+    }
+    let code = eap[0];
+    let elen = u16::from_be_bytes([eap[2], eap[3]]) as usize;
+    if elen > eap.len() {
+        return None;
+    }
+    if code == EAP_FAILURE {
+        return Some("EAP-Failure".to_string());
+    }
+    if code == EAP_REQUEST && elen >= 9 && eap[4] == EAP_TYPE_MSCHAPV2 && eap[5] == MSCHAPV2_FAILURE
+    {
+        let ms_len = u16::from_be_bytes([eap[7], eap[8]]) as usize;
+        if ms_len >= 4 && 5 + ms_len <= elen {
+            let msg = sanitize_diag(&eap[9..5 + ms_len]);
+            return Some(if msg.is_empty() {
+                "EAP-MSCHAPv2 Failure".to_string()
+            } else {
+                format!("EAP-MSCHAPv2 Failure: {msg}")
+            });
+        }
+    }
+    None
+}
+
+fn check_auth_notifies_at(stage: &str, payloads: &[(u8, Vec<u8>)]) -> Result<()> {
     for (_, b) in payloads.iter().filter(|(t, _)| *t == PL_NOTIFY) {
         let (_, _, ntype, ndata) = parse_notify(b)?;
         match ntype {
             NOTIFY_AUTHENTICATION_FAILED => {
-                bail!("IKEv2 authentication failed (check Windscribe IKEv2 credentials)")
+                if let Some(eap_err) = eap_failure_detail(payloads) {
+                    bail!(
+                        "IKEv2 authentication failed at {stage} ({eap_err}; check Windscribe IKEv2 credentials)"
+                    );
+                }
+                bail!(
+                    "IKEv2 authentication failed at {stage} (check Windscribe IKEv2 credentials; payloads={})",
+                    describe_payloads(payloads)
+                )
             }
-            NOTIFY_FAILED_CP_REQUIRED => bail!("IKEv2 server refused internal IP configuration"),
-            NOTIFY_NO_PROPOSAL_CHOSEN => bail!("IKEv2 Child SA proposal rejected"),
-            NOTIFY_SINGLE_PAIR_REQUIRED => bail!("IKEv2 traffic selector rejected"),
+            NOTIFY_FAILED_CP_REQUIRED => {
+                bail!("IKEv2 server refused internal IP configuration at {stage}")
+            }
+            NOTIFY_NO_PROPOSAL_CHOSEN => bail!("IKEv2 Child SA proposal rejected at {stage}"),
+            NOTIFY_SINGLE_PAIR_REQUIRED => bail!("IKEv2 traffic selector rejected at {stage}"),
             NOTIFY_REDIRECT => {
                 let target = if ndata.len() >= 2 {
                     let gtype = ndata[0];
@@ -2577,10 +2743,12 @@ fn check_auth_notifies(payloads: &[(u8, Vec<u8>)]) -> Result<()> {
                     String::new()
                 };
                 if target.is_empty() {
-                    bail!("IKEv2 server requested REDIRECT (reconnect to pick another node)");
+                    bail!(
+                        "IKEv2 server requested REDIRECT at {stage} (reconnect to pick another node)"
+                    );
                 }
                 bail!(
-                    "IKEv2 server requested REDIRECT to {target} (reconnect to pick another node)"
+                    "IKEv2 server requested REDIRECT to {target} at {stage} (reconnect to pick another node)"
                 );
             }
             _ => {}
@@ -3407,6 +3575,69 @@ mod tests {
     use tokio::net::TcpStream;
 
     #[test]
+    fn build_id_for_peer_matches_strongswan_types() {
+        let fqdn = build_id_for_peer("ws-user-123");
+        assert_eq!(fqdn[0], 2); // ID_FQDN
+        assert_eq!(&fqdn[4..], b"ws-user-123");
+
+        let mail = build_id_for_peer("user@example.com");
+        assert_eq!(mail[0], 3); // ID_RFC822_ADDR
+        assert_eq!(&mail[4..], b"user@example.com");
+
+        let ip = build_id_for_peer("185.1.2.3");
+        assert_eq!(ip, vec![1, 0, 0, 0, 185, 1, 2, 3]); // ID_IPV4_ADDR
+    }
+
+    #[test]
+    fn check_auth_notifies_reports_stage_and_eap_failure_detail() {
+        let payloads = vec![
+            (
+                PL_NOTIFY,
+                build_notify(0, &[], NOTIFY_AUTHENTICATION_FAILED, &[]),
+            ),
+            (
+                PL_EAP,
+                vec![
+                    EAP_REQUEST,
+                    2,
+                    0,
+                    19,
+                    EAP_TYPE_MSCHAPV2,
+                    MSCHAPV2_FAILURE,
+                    1,
+                    0,
+                    14,
+                    b'E',
+                    b'=',
+                    b'6',
+                    b'9',
+                    b'1',
+                    b' ',
+                    b'R',
+                    b'=',
+                    b'0',
+                    b' ',
+                ],
+            ),
+        ];
+        let err = check_auth_notifies_at("after EAP-MSCHAPv2 Response", &payloads)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("after EAP-MSCHAPv2 Response"), "{err}");
+        assert!(err.contains("E=691 R=0"), "{err}");
+
+        let bare = vec![(
+            PL_NOTIFY,
+            build_notify(0, &[], NOTIFY_AUTHENTICATION_FAILED, &[]),
+        )];
+        let err2 = check_auth_notifies_at("IKE_AUTH msg1", &bare)
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("IKE_AUTH msg1"), "{err2}");
+        assert!(err2.contains("NOTIFY(24)"), "{err2}");
+    }
+
+    #[test]
     fn replay_window_tracks_out_of_order_and_duplicates() {
         let mut w = ReplayWindow::new();
         assert!(!w.check(0));
@@ -4018,16 +4249,45 @@ mod tests {
         let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8, &rng).unwrap();
         let mut buf = vec![0u8; 4096];
 
-        // 1) IKE_SA_INIT on NAT-T UDP/4500
+        // 1a) First IKE_SA_INIT on NAT-T UDP/4500 -> reply INVALID_KE_PAYLOAD(31) like Windscribe!
+        let (n0, peer0) = sock.recv_from(&mut buf).await.unwrap();
+        let req0 = &buf[4..n0];
+        let (spi_i0, _, _, _, _, _, _) = parse_ike_header(req0).unwrap();
+        let mut pwk = PayloadWriter::new();
+        pwk.push(
+            PL_NOTIFY,
+            &build_notify(
+                0,
+                &[],
+                NOTIFY_INVALID_KE_PAYLOAD,
+                &DH_CURVE25519.to_be_bytes(),
+            ),
+        );
+        let (kfp, kbody) = pwk.finish(PL_NOTIFY);
+        let mut ke_rej = Vec::new();
+        ke_rej.extend_from_slice(&spi_i0);
+        ke_rej.extend_from_slice(&[0u8; 8]);
+        ke_rej.extend_from_slice(&[kfp, 0x20, EXCH_IKE_SA_INIT, FLAG_RESPONSE]);
+        ke_rej.extend_from_slice(&0u32.to_be_bytes());
+        ke_rej.extend_from_slice(&((28 + kbody.len()) as u32).to_be_bytes());
+        ke_rej.extend_from_slice(&kbody);
+        sock.send_to(&wrap_non_esp(&ke_rej), peer0).await.unwrap();
+
+        // 1b) Retried IKE_SA_INIT with DH group 31 (X25519)
         let (n, peer) = sock.recv_from(&mut buf).await.unwrap();
-        let req1 = &buf[4..n];
-        let (spi_i, _, fp, _, _, _, _) = parse_ike_header(req1).unwrap();
+        let req1 = buf[4..n].to_vec();
+        let (spi_i, _, fp, _, _, _, _) = parse_ike_header(&req1).unwrap();
         let p1 = parse_payload_chain(fp, &req1[28..]).unwrap();
         let ke_i = p1
             .iter()
             .find(|(t, _)| *t == PL_KE)
             .map(|(_, b)| b.as_slice())
             .unwrap();
+        assert_eq!(
+            u16::from_be_bytes([ke_i[0], ke_i[1]]),
+            DH_CURVE25519,
+            "client must retry with requested DH 31"
+        );
         let ni = p1
             .iter()
             .find(|(t, _)| *t == PL_NONCE)
@@ -4037,14 +4297,14 @@ mod tests {
         let spi_r = [0xa1u8; 8];
         let mut nr = [0u8; 32];
         rng.fill(&mut nr).unwrap();
-        let dh_r = DhPrivate::generate(&rng, DH_ECP_256).unwrap();
+        let dh_r = DhPrivate::generate(&rng, DH_CURVE25519).unwrap();
         let ke_r_bytes = dh_r.ke_payload();
         let shared = dh_r.compute_shared(ke_i).unwrap();
 
         let mut t1 = Vec::new();
         push_transform(&mut t1, false, TR_ENCR, ENCR_AES_GCM_16, Some(256));
         push_transform(&mut t1, false, TR_PRF, PRF_HMAC_SHA2_256, None);
-        push_transform(&mut t1, true, TR_DH, DH_ECP_256, None);
+        push_transform(&mut t1, true, TR_DH, DH_CURVE25519, None);
         let sa_choice = wrap_proposal(true, 1, PROTO_IKE, &[], &t1);
 
         let mut pwr = PayloadWriter::new();
@@ -4146,6 +4406,16 @@ mod tests {
         // 2) Receive IKE_AUTH 1 -> send IDr + CERT + AUTH + EAP(MSCHAPv2 Challenge) via 2 SKF fragments!
         let (mid1, req_p1, peer) = recv_msg(&sock, &ike_srv).await;
         let idi = req_p1.iter().find(|(t, _)| *t == PL_IDI).unwrap().1.clone();
+        assert_eq!(idi[0], 2, "plain username must use ID_FQDN like strongSwan");
+        assert_eq!(&idi[4..], expect_user.as_bytes());
+        let idr_req = req_p1
+            .iter()
+            .find(|(t, _)| *t == PL_IDR)
+            .expect("IKE_AUTH msg1 must include IDr for strongSwan peer-config selection")
+            .1
+            .clone();
+        assert_eq!(idr_req[0], 2);
+        assert_eq!(&idr_req[4..], remote_id.as_bytes());
         let sa_req = req_p1.iter().find(|(t, _)| *t == PL_SA).unwrap().1.clone();
         let in_spi_client: [u8; 4] = sa_req[8..12].try_into().unwrap();
 
@@ -4232,8 +4502,24 @@ mod tests {
 
         // 5) Receive client MSK AUTH -> verify + send final AUTH + Child SA + TSi/TSr + CP(ip4)
         let (mid4, req_p4, peer) = recv_msg(&sock, &ike_srv).await;
-        let _ = (idi, req_p4);
         let auth_key = prf(PrfAlg::HmacSha256, msk.as_ref(), b"Key Pad for IKEv2");
+        let client_auth = req_p4
+            .iter()
+            .find(|(t, _)| *t == PL_AUTH)
+            .unwrap()
+            .1
+            .as_slice();
+        assert_eq!(client_auth[0], AUTH_SHARED_KEY_MIC);
+        let mut init_signed = Vec::new();
+        init_signed.extend_from_slice(&req1);
+        init_signed.extend_from_slice(&nr);
+        init_signed.extend_from_slice(&prf(PrfAlg::HmacSha256, &ike_srv.sk_pr, &idi));
+        let exp_client_mac = prf(PrfAlg::HmacSha256, &auth_key, &init_signed);
+        assert_eq!(
+            &client_auth[4..],
+            exp_client_mac.as_slice(),
+            "client MSK AUTH must match InitiatorSignedOctets over retried DH-31 IKE_SA_INIT"
+        );
         let srv_final_mac = prf(PrfAlg::HmacSha256, &auth_key, &signed_oct);
         let mut f_auth = vec![AUTH_SHARED_KEY_MIC, 0, 0, 0];
         f_auth.extend_from_slice(&srv_final_mac);

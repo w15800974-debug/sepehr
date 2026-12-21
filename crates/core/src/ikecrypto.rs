@@ -735,6 +735,27 @@ mod tests {
         let auth_rsp =
             mschapv2_authenticator_response("clientPass", &nt, &peer_chal, &auth_chal, "User");
         assert_eq!(auth_rsp, "S=407A5589115FD0D6209F510FE9C04566932CDA56");
+
+        // Verify RFC 3079 MSK layout: RecvKey(16) || SendKey(16) || 0u8[32]
+        let msk = mschapv2_derive_msk("clientPass", &nt);
+        let pw_hash = nt_password_hash("clientPass");
+        let pw_hash_hash = md4_digest(&*pw_hash);
+        let master = sha1(&[&pw_hash_hash, &*nt, b"This is the MPPE Master Key"]);
+        let recv_key = sha1(&[
+            &master[..16],
+            &[0x00; 40],
+            b"On the client side, this is the receive key; on the server side, it is the send key.",
+            &[0xf2; 40],
+        ]);
+        let send_key = sha1(&[
+            &master[..16],
+            &[0x00; 40],
+            b"On the client side, this is the send key; on the server side, it is the receive key.",
+            &[0xf2; 40],
+        ]);
+        assert_eq!(&msk[..16], &recv_key[..16]);
+        assert_eq!(&msk[16..32], &send_key[..16]);
+        assert_eq!(&msk[32..], &[0u8; 32]);
     }
 
     #[test]
