@@ -1649,8 +1649,6 @@ async fn establish(
     // On Linux, `wsmode::start_kernel`/`start_ike` already started `localdns` before `Request::Up`.
     #[cfg(target_os = "linux")]
     let local_dns_already_up = ws.as_ref().is_some_and(|w| w.local_dns_stop.is_some());
-    #[cfg(not(target_os = "linux"))]
-    let local_dns_already_up = false;
     let ws_tunnel_dns: Option<Ipv4Addr> = ws
         .as_ref()
         .and_then(|w| wsmode::dns_for(settings, &w.cfg.dns).parse().ok());

@@ -294,7 +294,7 @@ const MODP2048_HEX: &str = concat!(
     "15728E5A8AACAA68FFFFFFFFFFFFFFFF"
 );
 
-fn modp2048_params() -> DynResidueParams<32> {
+fn modp2048_params() -> DynResidueParams<{ U2048::LIMBS }> {
     let p = U2048::from_be_hex(MODP2048_HEX);
     DynResidueParams::new(&p)
 }
