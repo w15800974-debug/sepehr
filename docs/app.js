@@ -14,7 +14,7 @@
   var REPO = 'w15800974-debug/sepehr';
   var REPO_URL = 'https://github.com/' + REPO;
   var RELEASES = REPO_URL + '/releases/latest';
-  var FALLBACK_VER = '0.11.0';
+  var FALLBACK_VER = '0.11.1';
 
   /* ================= i18n ================= */
   var lang = root.lang === 'en' ? 'en' : 'fa';
@@ -42,7 +42,7 @@
     mo_sub: 'Switching live between Aether and Aether + Psiphon or Aether + Windscribe never drops Aether.',
     sc_title: 'System proxy or full TUN tunnel?', sc_sub: 'All four modes support both. See what happens to each app’s traffic.',
     ap_browser: 'Browser', ap_tg: 'Telegram', ap_game: 'Game / CLI',
-    ft_eyebrow: 'Real features up to v0.11.0', ft_title: 'Everything a serious client needs',
+    ft_eyebrow: 'Real features up to v0.11.1', ft_title: 'Everything a serious client needs',
     ft_sub: 'From WireGuard and IKEv2 engines to a 5-step updater — all in one light, native app.',
     b1_t: 'WireGuard & IKEv2 engines', b1_p: 'WireGuard on the Linux kernel or a fast userspace stack (256 KiB RX / 128 KiB TX windows, 2 MiB UDP buffers), plus IKEv2 via strongSwan with built-in pure-Rust fallback.',
     b2_t: 'One-click AI Mode', b2_p: 'AI services leave through a clean IP without spending Windscribe or Psiphon data on everything else.',

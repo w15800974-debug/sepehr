@@ -3488,7 +3488,7 @@ dependencies = [
 
 [[package]]
 name = "sepehr-android"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -3500,7 +3500,7 @@ dependencies = [
 
 [[package]]
 name = "sepehr-cli"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -3511,7 +3511,7 @@ dependencies = [
 
 [[package]]
 name = "sepehr-core"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -3537,7 +3537,7 @@ dependencies = [
 
 [[package]]
 name = "sepehr-desktop"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "sepehr-core",
  "serde",
@@ -3550,7 +3550,7 @@ dependencies = [
 
 [[package]]
 name = "sepehr-helper"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "libc",

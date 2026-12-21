@@ -56,16 +56,16 @@
 
 ```bash
 # Debian / Ubuntu (پیشنهادی؛ شامل Polkit برای TUN)
-sudo apt install ./sepehr_0.11.0_amd64.deb
+sudo apt install ./sepehr_0.11.1_amd64.deb
 
 # Fedora
-sudo dnf install ./sepehr-0.11.0-1.x86_64.rpm
+sudo dnf install ./sepehr-0.11.1-1.x86_64.rpm
 
 # tar.gz (با install.sh / uninstall.sh)
-tar xzf sepehr-0.11.0-linux-x86_64.tar.gz && cd sepehr-0.11.0-linux-x86_64 && sudo ./install.sh
+tar xzf sepehr-0.11.1-linux-x86_64.tar.gz && cd sepehr-0.11.1-linux-x86_64 && sudo ./install.sh
 
 # AppImage (فقط GUI؛ نیازمند libwebkit2gtk-4.1 روی سیستم)
-chmod +x Sepehr-0.11.0-x86_64.AppImage && ./Sepehr-0.11.0-x86_64.AppImage
+chmod +x Sepehr-0.11.1-x86_64.AppImage && ./Sepehr-0.11.1-x86_64.AppImage
 ```
 
 بسته‌ها `sepehr-helper.socket` را فعال می‌کنند و کاربر نصب‌کننده را به گروه `sepehr` اضافه می‌کنند (یک بار خارج و وارد شوید).
@@ -149,7 +149,7 @@ node apps/android/app/src/main/assets/ui/check.js
 scripts/build-engines.sh       # aether (Rust)، psiphon-tunnel-core (Go)، hev-socks5-tunnel (C)
 cargo build --release -p sepehr-cli -p sepehr-helper
 cargo build --release -p sepehr-desktop --features custom-protocol
-scripts/package.sh v0.11.0
+scripts/package.sh v0.11.1
 
 # اندروید (نیازمند Android SDK 35 + NDK 27.2 + cargo-ndk + Go؛ به‌طور خودکار در GitHub Actions اجرا می‌شود)
 scripts/build-android-libs.sh
@@ -204,10 +204,10 @@ Download the `.apk` matching your device from [Releases](../../releases) and ver
 #### Linux
 
 ```bash
-sudo apt install ./sepehr_0.11.0_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
-sudo dnf install ./sepehr-0.11.0-1.x86_64.rpm               # Fedora
-tar xzf sepehr-0.11.0-linux-x86_64.tar.gz && cd sepehr-0.11.0-linux-x86_64 && sudo ./install.sh
-chmod +x Sepehr-0.11.0-x86_64.AppImage && ./Sepehr-0.11.0-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
+sudo apt install ./sepehr_0.11.1_amd64.deb                  # Debian/Ubuntu (recommended; Polkit for TUN)
+sudo dnf install ./sepehr-0.11.1-1.x86_64.rpm               # Fedora
+tar xzf sepehr-0.11.1-linux-x86_64.tar.gz && cd sepehr-0.11.1-linux-x86_64 && sudo ./install.sh
+chmod +x Sepehr-0.11.1-x86_64.AppImage && ./Sepehr-0.11.1-x86_64.AppImage   # GUI only; needs libwebkit2gtk-4.1
 ```
 
 The packages enable `sepehr-helper.socket` and add the installing user to the group `sepehr` (log in again once).

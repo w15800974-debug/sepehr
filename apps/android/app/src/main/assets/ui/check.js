@@ -76,8 +76,8 @@ if (/id="ws-via-aether"[^>]*\bchecked\b/i.test(html)) {
 if (!/id="ws-hash"[^>]*type="password"/i.test(html)) {
   fail("#ws-hash must use type=\"password\"");
 }
-if (!/id="ver"[^>]*>0\.11\.0\b/.test(html)) {
-  fail("#ver fallback must be 0.11.0");
+if (!/id="ver"[^>]*>0\.11\.1\b/.test(html)) {
+  fail("#ver fallback must be 0.11.1");
 }
 for (const k of ["st_disconnecting", "sw_rotating", "ws_via_need", "ws_ike_cached", "ws_api_domains", "apps_mode_exclude", "apps_mode_include", "reset_warp", "battery_perm_label", "upd_check", "share_report", "smart_single", "o_race", "lan_password"]) {
   if (!faKeys.has(k)) fail("Missing required v0.11.0 i18n key: " + k);

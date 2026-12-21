@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.11.1 — Android Pure-Rust IKEv2 `IKE_AUTH` Compatibility Fix
+
+### Fixed — Pure-Rust Userspace IKEv2 (`crates/core/src/ikestack.rs`, `ikecrypto.rs`)
+* **Matched strongSwan `IDi` / `IDr` encoding in `IKE_AUTH` Msg 1 (commit `5c4caef`)**:
+  * Replaced unconditional `ID_RFC822_ADDR` (type `3`) with `build_id_for_peer()` matching strongSwan's `identification_create_from_string()`: `ID_IPV4_ADDR` (`1`) for IPv4 literals, `ID_RFC822_ADDR` (`3`) only when `@` is present, and `ID_FQDN` (`2`) for plain Windscribe usernames and server hostnames.
+  * Added `PL_IDR` (`IDr`) to `IKE_AUTH` Msg 1 carrying `cfg.remote_id` (matching Linux `swanctl.conf` `remote { id = <node.host> }`) so Windscribe strongSwan responders select the matching peer configuration/certificate instead of rejecting with `NOTIFY_AUTHENTICATION_FAILED`.
+* **Actionable stage-by-stage `IKE_AUTH` diagnostics (zero secrets logged)**:
+  * Logs `IKE_SA_INIT ok (enc, prf, dh, port, nat_t, cookie)`, `IKE_AUTH msg1 sent (idi_type, idr_type, remote_id, port)`, structural payload summaries (`describe_payloads`), `IKE_AUTH server verified`, and EAP step transitions without ever logging usernames, passwords, nonces, keys, or MSK.
+  * Updated `check_auth_notifies_at(stage, ...)` to extract sanitized `EAP_FAILURE` / `MSCHAPV2_FAILURE` details before generic `NOTIFY_AUTHENTICATION_FAILED`, and to report the exact exchange stage (`IKE_AUTH msg1`, `after EAP-Identity`, `after EAP-MSCHAPv2 Response`, `after MSCHAPv2 Success Ack`, `final MSK AUTH`).
+* **Strengthened tests**: Added RFC 3079 `mschapv2_derive_msk` byte-layout verification, `build_id_for_peer` and `check_auth_notifies_at` unit tests, and upgraded the E2E mock responder to reproduce `INVALID_KE_PAYLOAD (19 -> 31)`, enforce `IDi`/`IDr` types, and verify the client's `AUTH_SHARED_KEY_MIC` over the retried DH-31 `IKE_SA_INIT`.
+
 ## 0.11.0 — Root-Cause Windscribe/IKEv2 Fix, Hardened Pure-Rust IKEv2, Security & Unified Linux + Android Release
 
 ### Fixed — Windscribe & IKEv2 Reliability (Linux & Android)
