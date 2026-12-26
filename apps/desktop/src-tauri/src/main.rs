@@ -631,7 +631,7 @@ async fn install_ike_prereqs(app: State<'_, App>, handle: AppHandle) -> Result<V
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (app, handle);
-        return Ok(json!({
+        Ok(json!({
             "via": "built-in",
             "readiness": {
                 "installed": true,
@@ -641,7 +641,7 @@ async fn install_ike_prereqs(app: State<'_, App>, handle: AppHandle) -> Result<V
                 "can_install": false,
                 "md4_provider": "built-in"
             }
-        }));
+        }))
     }
     #[cfg(target_os = "linux")]
     {
@@ -1013,7 +1013,7 @@ async fn restart_app(handle: AppHandle) -> Result<(), String> {
         shutdown_async(&handle).await;
         let _ = std::process::Command::new(bin).spawn();
         handle.exit(0);
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(windows))]
     {
