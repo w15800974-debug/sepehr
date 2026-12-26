@@ -19,12 +19,14 @@ function Assert-ExitCode([string]$Step) {
     }
 }
 
-$Work = Join-Path ([System.IO.Path]::GetTempPath()) ("sepehr-engines-" + [System.Guid]::NewGuid().ToString("N"))
+# Keep work directory extremely short so MSBuild/CMake (boring-sys) stays well under Windows MAX_PATH (260 chars).
+$WorkBase = if (Test-Path "D:\") { "D:\" } else { "$env:SystemDrive\" }
+$Work = Join-Path $WorkBase ("s" + [System.Guid]::NewGuid().ToString("N").Substring(0, 4))
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 
 try {
     Write-Host "::group::aether $AetherTag"
-    $AetherRepo = Join-Path $Work "aether-repo"
+    $AetherRepo = Join-Path $Work "a"
     git clone --quiet --depth 1 --branch $AetherTag "https://github.com/CluvexStudio/Aether.git" $AetherRepo
     Assert-ExitCode "git clone Aether"
     $AetherHead = (git -C $AetherRepo rev-parse HEAD).Trim()
@@ -45,7 +47,7 @@ try {
     Write-Host "::endgroup::"
 
     Write-Host "::group::psiphon-tunnel-core"
-    $PsiphonRepo = Join-Path $Work "psiphon"
+    $PsiphonRepo = Join-Path $Work "p"
     git clone --quiet --depth 50 --branch shirokhorshid "https://github.com/CluvexStudio/psiphon-tunnel-core.git" $PsiphonRepo
     Assert-ExitCode "git clone psiphon"
     git -C $PsiphonRepo checkout --quiet $PsiphonCommit 2>$null
@@ -76,8 +78,8 @@ try {
     Write-Host "::endgroup::"
 
     Write-Host "::group::wintun 0.14.1"
-    $WintunZip = Join-Path $Work "wintun.zip"
-    $WintunExtract = Join-Path $Work "wintun-extract"
+    $WintunZip = Join-Path $Work "w.zip"
+    $WintunExtract = Join-Path $Work "w"
     Invoke-WebRequest -Uri $WintunUrl -OutFile $WintunZip -UseBasicParsing
     $ActualSha = (Get-FileHash -Algorithm SHA256 $WintunZip).Hash.ToLowerInvariant()
     if ($ActualSha -ne $WintunSha256) {
