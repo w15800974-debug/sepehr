@@ -727,9 +727,9 @@ async fn run_relay(
                     }
                 }
             }
-            if !sock.is_active() && flow.eof_out && flow.pending_tx.is_empty() {
-                dead_tcp.push(key);
-            } else if sock.state() == tcp::State::Closed {
+            if (!sock.is_active() && flow.eof_out && flow.pending_tx.is_empty())
+                || sock.state() == tcp::State::Closed
+            {
                 dead_tcp.push(key);
             }
         }
@@ -871,16 +871,18 @@ impl WinTun {
         let mut changed = false;
         for s in ips {
             if let Ok(ip) = s.parse::<Ipv4Addr>() {
-                if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() {
-                    if add_route(ip, 32, self.phys.gateway, self.phys.if_index, 5) {
-                        self.routes.push(RouteEntry {
-                            prefix: ip.to_string(),
-                            prefix_len: 32,
-                            gateway: self.phys.gateway.to_string(),
-                            if_index: self.phys.if_index,
-                        });
-                        changed = true;
-                    }
+                if !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && add_route(ip, 32, self.phys.gateway, self.phys.if_index, 5)
+                {
+                    self.routes.push(RouteEntry {
+                        prefix: ip.to_string(),
+                        prefix_len: 32,
+                        gateway: self.phys.gateway.to_string(),
+                        if_index: self.phys.if_index,
+                    });
+                    changed = true;
                 }
             }
         }

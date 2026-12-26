@@ -5,6 +5,7 @@
 //!   * the Wintun virtual adapter (`Sepehr`) and `smoltcp` L3 <-> SOCKS5 relay,
 //!   * IP Helper bypass routes & split `/1` capture routes,
 //!   * a `FWPM_SESSION_FLAG_DYNAMIC` WFP firewall session (auto-cleaned on crash).
+//!
 //! Monitors the launching parent process handle; if the GUI/CLI dies or disconnects, it
 //! tears everything down cleanly and exits.
 use crate::win_tun::{cleanup_stale, WinTun};
