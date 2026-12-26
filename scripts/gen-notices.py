@@ -5,8 +5,8 @@ inp = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path("dist-in"
 aether_ver = os.environ.get("AETHER_TAG", "v2.4.0").lstrip("v")
 def commit(n):
     p = inp / n
-    return p.read_text().strip() if p.exists() else "unknown"
-meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked"], text=True))
+    return p.read_text(encoding="utf-8").strip() if p.exists() else "unknown"
+meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked"], text=True, encoding="utf-8", errors="replace"))
 ws = set(meta["workspace_members"])
 rows = sorted({(p["name"], p["version"], p.get("license") or "see crate", p.get("repository") or "") for p in meta["packages"] if p["id"] not in ws})
 out = ["# Third-party notices", "",

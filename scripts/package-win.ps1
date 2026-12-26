@@ -36,6 +36,7 @@ foreach ($f in $RequiredBins) {
 # Generate THIRD_PARTY_NOTICES.md (UTF-8 without BOM)
 $NoticesPath = Join-Path $Build "THIRD_PARTY_NOTICES.md"
 $env:PYTHONIOENCODING = "utf-8"
+$env:PYTHONUTF8 = "1"
 $Py = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "python3" }
 $NoticesText = & $Py (Join-Path $Root "scripts\gen-notices.py") $In
 if ($LASTEXITCODE -ne 0) {
@@ -131,7 +132,7 @@ Function .onInit
   `${EndIf}
   `${If} `$0 == ""
     `${IfNot} `${Silent}
-      MessageBox MB_ICONEXCLAMATION|MB_OK "Microsoft Edge WebView2 Runtime was not detected.`n`nSepehr Desktop needs WebView2 Runtime to display its interface (it is preinstalled on Windows 11 and updated Windows 10). You can download it from https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+      MessageBox MB_ICONEXCLAMATION|MB_OK "Microsoft Edge WebView2 Runtime was not detected.`$\r`$\n`$\r`$\nSepehr Desktop needs WebView2 Runtime to display its interface (it is preinstalled on Windows 11 and updated Windows 10). You can download it from https://go.microsoft.com/fwlink/p/?LinkId=2124703"
     `${EndIf}
   `${EndIf}
 FunctionEnd
