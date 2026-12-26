@@ -94,8 +94,27 @@ fn now() -> String {
             return format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
         }
     }
-    let s = secs % 86_400;
-    format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+    #[cfg(windows)]
+    {
+        let mut st = windows_sys::Win32::Foundation::SYSTEMTIME {
+            wYear: 0,
+            wMonth: 0,
+            wDayOfWeek: 0,
+            wDay: 0,
+            wHour: 0,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
+        };
+        // SAFETY: valid writable SYSTEMTIME pointer.
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
+        return format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond);
+    }
+    #[cfg(not(windows))]
+    {
+        let s = secs % 86_400;
+        format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+    }
 }
 
 fn push(level: char, tag: &str, msg: &str) {

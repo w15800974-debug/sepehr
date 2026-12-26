@@ -170,6 +170,8 @@ impl IkeUser {
     ) -> Result<IkeUser> {
         let udp = UdpSocket::bind("0.0.0.0:0").await?;
         wgudp::tune_udp_socket(&udp, UDP_SOCK_BUF);
+        #[cfg(windows)]
+        crate::winnet::bind_udp_to_physical(&udp, cfg.server);
         // Clamp effective tunnel MTU <= 1320 so ESP+UDP outer datagrams avoid mobile/PPPoE fragmentation.
         let max_mtu = mtu.min(1320);
         let hs = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&udp, cfg, dns))

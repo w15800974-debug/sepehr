@@ -261,13 +261,20 @@ async fn open(ctx: &Ctx, target: &Target, from_lan: bool) -> Result<TcpStream, u
             if from_lan && is_private(addr.ip()) {
                 return Err(0x02);
             }
-            match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr)).await {
-                Ok(Ok(s)) => {
+            #[cfg(windows)]
+            let conn = crate::winnet::connect_tcp_physical(addr, Duration::from_secs(10)).await;
+            #[cfg(not(windows))]
+            let conn = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
+                .await
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"))
+                .and_then(|r| r);
+            match conn {
+                Ok(s) => {
                     s.set_nodelay(true).ok();
                     Ok(s)
                 }
-                Ok(Err(_)) => Err(0x05),
-                Err(_) => Err(0x06),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(0x06),
+                Err(_) => Err(0x05),
             }
         }
         Lane::Aether => {

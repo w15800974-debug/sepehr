@@ -11,7 +11,7 @@
 use crate::bridge::{self, BridgeConfig, BridgeHandle, Stats};
 use crate::config::{Mode, Routing, Settings};
 use crate::engine::{self, Engine, EngineSpec, Failure};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::ipc::{self, Request};
 #[cfg(target_os = "linux")]
 use crate::localdns::{self, LocalResolver};
@@ -19,23 +19,25 @@ use crate::memory::{self, Memory};
 use crate::plan::{self, Context, Dpi, Knowledge, Quality, Tactic};
 use crate::psiphon::{self, Psiphon, PsiphonSpec};
 use crate::routes::{self, RouteIndex};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::sysproxy;
 #[cfg(target_os = "linux")]
 use crate::tunshim::BypassMsg;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "android")]
 use crate::tunshim::Shim;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::tunshim::{self, Shim};
 use crate::uplink::{self, Uplink};
 #[cfg(target_os = "linux")]
 use crate::wgudp::{Relay, Upstream};
 use crate::wsmode::{self, WsLive};
+#[cfg(target_os = "linux")]
+use crate::LOCAL_DNS_PORT;
 use crate::{
     log, netwatch, paths, probe_period, procguard, regions, SHIM_PORT, STAGE1_PORT, TUN_MTU,
 };
-#[cfg(target_os = "linux")]
-use crate::{FWMARK, LOCAL_DNS_PORT, TUN_NAME};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use crate::{FWMARK, TUN_NAME};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
@@ -252,7 +254,7 @@ struct Live {
     stats: Arc<Stats>,
     uplink: Arc<Uplink>,
     shim: Option<Arc<Shim>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     helper: Option<ipc::Client>,
     #[cfg(target_os = "android")]
     android_tun: Option<Arc<dyn AndroidTun>>,
@@ -265,9 +267,8 @@ struct Live {
     stage1: SocketAddr,
     /// The Windscribe stage (kernel or userspace), when the mode uses it.
     ws: Option<WsLive>,
-    /// The hev-socks5-tunnel parameters of the TUN (kept to restore it after a live
-    /// switch back from Kernel WireGuard).
-    #[cfg(target_os = "linux")]
+    /// The TUN parameters (kept to restore or live-update on hot-switches).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     tun_params: Option<ipc::UpParams>,
     /// v0.6.0: the Aether lane of the bridges (Aether's SOCKS5 while two engines run, else `None`).
     aether_lane: Arc<RwLock<Option<SocketAddr>>>,
@@ -300,7 +301,7 @@ impl Live {
     async fn teardown(mut self) {
         let _ = self.stop_uplink.send(true);
         // 1. routing first, so the user never has a dead proxy/route
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             if self.system_proxy {
                 let _ = sysproxy::restore();
@@ -309,10 +310,13 @@ impl Live {
                 if self.tun {
                     let _ = h.request(&Request::Down).await;
                 }
+                #[cfg(target_os = "linux")]
                 let _ = h.request(&Request::UnblockUdp).await;
                 drop(h);
             }
         }
+        #[cfg(windows)]
+        crate::winnet::set_physical_if_index(0);
         #[cfg(target_os = "android")]
         if let Some(t) = self.android_tun.take() {
             t.stop();
@@ -369,7 +373,7 @@ async fn run(
     let mut settings = settings;
     let mut crx = cancel.subscribe();
     // an earlier crash may have left the system proxy on
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     sysproxy::recover(false);
     let (nev_tx, mut nev_rx) = tokio::sync::mpsc::channel(8);
     let nw = tokio::spawn(netwatch::watch(nev_tx));
@@ -490,7 +494,7 @@ fn reset_status(s: &mut Status, phase: Phase, message: &str) {
 
 async fn finish(nw: tokio::task::JoinHandle<()>, tx: &watch::Sender<Status>) {
     nw.abort();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     sysproxy::recover(false);
     publish(tx, |s| {
         if s.phase == Phase::Error {
@@ -658,7 +662,7 @@ async fn hot_add_psiphon(
     if let Some(sh) = &live.shim {
         sh.set_udp_upstream(shim_udp_upstream(true, live.stage1)); // Psiphon has no UDP
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     if live.tun {
         if let Some(h) = live.helper.as_mut() {
             if let Err(e) = h.call(&Request::SetChain { chain: true }).await {
@@ -702,7 +706,7 @@ async fn hot_remove_psiphon(
     if let Some(sh) = &live.shim {
         sh.set_udp_upstream(shim_udp_upstream(false, live.stage1));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     if live.tun {
         if let Some(h) = live.helper.as_mut() {
             if let Err(e) = h.call(&Request::SetChain { chain: false }).await {
@@ -797,8 +801,8 @@ fn publish_ws(tx: &watch::Sender<Status>, ws: Option<&WsLive>) {
     });
 }
 
-/// Put the hev-socks5-tunnel TUN back (after Kernel WireGuard replaced it).
-#[cfg(target_os = "linux")]
+/// Put the hev-socks5-tunnel (Linux) or Wintun (Windows) TUN back.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 async fn restore_hev_tun(live: &mut Live) -> Result<()> {
     let params = live
         .tun_params
@@ -808,10 +812,21 @@ async fn restore_hev_tun(live: &mut Live) -> Result<()> {
         .helper
         .as_mut()
         .ok_or_else(|| anyhow!("the helper is gone"))?;
-    h.call(&Request::Up(params))
+    let data = h
+        .call(&Request::Up(params))
         .await
-        .map(|_| ())
-        .map_err(|e| anyhow!("could not restore the TUN: {e}"))
+        .map_err(|e| anyhow!("could not restore the TUN: {e}"))?;
+    #[cfg(windows)]
+    if let Some(idx) = data
+        .as_ref()
+        .and_then(|d| d.get("phys_if_index"))
+        .and_then(|v| v.as_u64())
+    {
+        crate::winnet::set_physical_if_index(idx as u32);
+    }
+    #[cfg(not(windows))]
+    let _ = data;
+    Ok(())
 }
 
 /// Addresses that must never enter `sepehr0` (v0.6.1): when the userspace WireGuard engine
@@ -914,16 +929,40 @@ async fn hot_add_windscribe(
         }
     }
     // userspace engine as stage 2 behind the bridge
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let mut tun_reloaded = false;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let prev_keep_direct = live
+        .tun_params
+        .as_ref()
+        .map(|p| p.keep_direct.clone())
+        .unwrap_or_default();
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     if live.tun && !want_via_aether {
         if let (Some(params), Some(h)) = (live.tun_params.as_mut(), live.helper.as_mut()) {
-            params.keep_direct = vec![format!("{}/32", cfg.endpoint_ip)];
+            let ws_cidr = format!("{}/32", cfg.endpoint_ip);
+            if cfg!(windows) {
+                if !params.keep_direct.contains(&ws_cidr) {
+                    params.keep_direct.push(ws_cidr);
+                }
+            } else {
+                params.keep_direct = vec![ws_cidr];
+            }
             params.chain = true;
-            h.call(&Request::Up(params.clone()))
+            let data = h
+                .call(&Request::Up(params.clone()))
                 .await
                 .map_err(|e| anyhow!("TUN setup failed for direct Windscribe: {e}"))?;
+            #[cfg(windows)]
+            if let Some(idx) = data
+                .as_ref()
+                .and_then(|d| d.get("phys_if_index"))
+                .and_then(|v| v.as_u64())
+            {
+                crate::winnet::set_physical_if_index(idx as u32);
+            }
+            #[cfg(not(windows))]
+            let _ = data;
             tun_reloaded = true;
         }
     }
@@ -953,10 +992,10 @@ async fn hot_add_windscribe(
                 ),
             );
             want_via_aether = true;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             if tun_reloaded {
                 if let (Some(params), Some(h)) = (live.tun_params.as_mut(), live.helper.as_mut()) {
-                    params.keep_direct.clear();
+                    params.keep_direct = prev_keep_direct.clone();
                     params.chain = true;
                     let _ = h.call(&Request::Up(params.clone())).await;
                 }
@@ -970,14 +1009,14 @@ async fn hot_add_windscribe(
     let (user, relay, port) = match started {
         Ok(v) => v,
         Err(e) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             let mut restart = false;
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             let restart = false;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             if tun_reloaded {
                 if let Some(params) = live.tun_params.as_mut() {
-                    params.keep_direct.clear();
+                    params.keep_direct = prev_keep_direct.clone();
                     params.chain = false;
                 }
                 restart = restore_hev_tun(live).await.is_err();
@@ -996,14 +1035,14 @@ async fn hot_add_windscribe(
             if let Some(r) = relay {
                 r.stop();
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             let mut restart = false;
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             let restart = false;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             if tun_reloaded {
                 if let Some(params) = live.tun_params.as_mut() {
-                    params.keep_direct.clear();
+                    params.keep_direct = prev_keep_direct.clone();
                     params.chain = false;
                 }
                 restart = restore_hev_tun(live).await.is_err();
@@ -1017,7 +1056,7 @@ async fn hot_add_windscribe(
     if let Some(sh) = &live.shim {
         sh.set_udp_upstream(shim_udp_upstream(true, stage1)); // no UDP inside the userspace tunnel
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     if live.tun && !tun_reloaded {
         if let Some(h) = live.helper.as_mut() {
             if let Err(e) = h.call(&Request::SetChain { chain: true }).await {
@@ -1099,15 +1138,28 @@ async fn hot_remove_windscribe(
         if let Some(sh) = &live.shim {
             sh.set_udp_upstream(shim_udp_upstream(false, live.stage1));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         if live.tun {
-            let had_keep_direct = live
-                .tun_params
+            let ws_cidr = live
+                .ws
                 .as_ref()
-                .is_some_and(|p| !p.keep_direct.is_empty());
-            if had_keep_direct {
+                .map(|w| format!("{}/32", w.cfg.endpoint_ip));
+            let had_ws_keep_direct = live.tun_params.as_ref().is_some_and(|p| {
+                if cfg!(windows) {
+                    ws_cidr.as_ref().is_some_and(|c| p.keep_direct.contains(c))
+                } else {
+                    !p.keep_direct.is_empty()
+                }
+            });
+            if had_ws_keep_direct {
                 if let Some(params) = live.tun_params.as_mut() {
-                    params.keep_direct.clear();
+                    if cfg!(windows) {
+                        if let Some(c) = &ws_cidr {
+                            params.keep_direct.retain(|x| x != c);
+                        }
+                    } else {
+                        params.keep_direct.clear();
+                    }
                     params.chain = false;
                 }
                 if let Err(e) = restore_hev_tun(live).await {
@@ -1449,8 +1501,8 @@ async fn establish(
     procguard::reclaim_port(settings.bridge_port, &["sepehr", "sepehr-desktop"]);
     procguard::reclaim_port(SHIM_PORT, &["sepehr", "sepehr-desktop"]);
 
-    // TUN: get the privileged helper first on Linux (so the Polkit prompt is not at the end)
-    #[cfg(target_os = "linux")]
+    // TUN: get the privileged helper first on Linux / Windows (so Polkit/UAC is not at the end)
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let mut helper = None;
     #[cfg(target_os = "linux")]
     {
@@ -1473,6 +1525,13 @@ async fn establish(
             }
         }
     }
+    #[cfg(windows)]
+    if tun {
+        say(tx, Phase::Connecting, "requesting the privileged helper…");
+        let mut c = ipc::Client::connect_or_launch().await?;
+        c.call(&Request::Ping).await?;
+        helper = Some(c);
+    }
 
     // ---- stage 1 -----------------------------------------------------------
     // the address of Aether's SOCKS5: 1819, or (v0.5.4) the race port of the winning instance
@@ -1494,18 +1553,20 @@ async fn establish(
     // on any later failure: tear down what exists
     async fn abort(
         engine: &mut Option<Engine>,
-        #[cfg(target_os = "linux")] helper: &mut Option<ipc::Client>,
+        #[cfg(any(target_os = "linux", target_os = "windows"))] helper: &mut Option<ipc::Client>,
         #[cfg(target_os = "android")] android_tun: &mut Option<Arc<dyn AndroidTun>>,
         psi: &mut Option<Psiphon>,
         ws: &mut Option<WsLive>,
     ) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             if let Some(mut h) = helper.take() {
                 let _ = h.request(&Request::Down).await;
             }
             let _ = sysproxy::restore();
         }
+        #[cfg(windows)]
+        crate::winnet::set_physical_if_index(0);
         #[cfg(target_os = "android")]
         if let Some(t) = android_tun.take() {
             t.stop();
@@ -1546,7 +1607,7 @@ async fn establish(
             Ok(port) => port,
             Err(e) => {
                 p.stop().await;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 abort(&mut engine, &mut helper, &mut psi, &mut ws).await;
                 #[cfg(target_os = "android")]
                 abort(&mut engine, &mut android_tun, &mut psi, &mut ws).await;
@@ -1634,7 +1695,7 @@ async fn establish(
                 ws = Some(w);
             }
             Err(e) => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 abort(&mut engine, &mut helper, &mut psi, &mut ws).await;
                 #[cfg(target_os = "android")]
                 abort(&mut engine, &mut android_tun, &mut psi, &mut ws).await;
@@ -1668,22 +1729,39 @@ async fn establish(
     };
     #[cfg(not(target_os = "linux"))]
     let local_dns: Option<Ipv4Addr> = None;
+    #[cfg(target_os = "linux")]
+    let local_dns_active = local_dns_already_up || local_dns.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let local_dns_active = false;
     let aether_lane = Arc::new(RwLock::new(routes::aether_lane_for(mode, stage1)));
     publish(tx, |s| {
         s.smart = routes::smart_state(settings, mode).id().into();
     });
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut keep_direct = ws
+        .as_ref()
+        .map(|w| keep_direct_for_ws(w.cfg.endpoint_ip, ws_userspace, ws_via_aether))
+        .unwrap_or_default();
+    #[cfg(windows)]
+    if use_aether && tun {
+        // Bypass Aether's winning peer IP(s) via the physical gateway so Aether never loops into Wintun.
+        for ip in engine::extract_peer_ips_from_dir(&paths::aether_dir(), "aether") {
+            let cidr = format!("{ip}/32");
+            if !keep_direct.contains(&cidr) {
+                keep_direct.push(cidr);
+            }
+        }
+    }
     let plan = Plan {
         kernel,
         use_aether,
         stage1,
         local_dns,
+        local_dns_active,
         aether_lane: aether_lane.clone(),
         // When the userspace engine connects directly (without Aether), its UDP socket to the
         // node has no fwmark and must never be routed into `sepehr0`.
-        keep_direct: ws
-            .as_ref()
-            .map(|w| keep_direct_for_ws(w.cfg.endpoint_ip, ws_userspace, ws_via_aether))
-            .unwrap_or_default(),
+        keep_direct,
         // Skip duplicate connection gate when stage 1 Aether already passed it and is final egress.
         stage1_gate: if !chain && !use_ws { stage1_gate } else { None },
         ws_tunnel_dns,
@@ -1696,7 +1774,7 @@ async fn establish(
         health.clone(),
         tun,
         no_udp, // the TUN shim rejects IPv6 + QUIC and wgstack/Psiphon carry no UDP (0x07)
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         &mut helper,
         #[cfg(target_os = "android")]
         android_tun.as_deref(),
@@ -1723,7 +1801,7 @@ async fn establish(
                 stats,
                 uplink: uplink_h,
                 shim,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 helper,
                 #[cfg(target_os = "android")]
                 android_tun,
@@ -1734,13 +1812,13 @@ async fn establish(
                 chain,
                 stage1,
                 ws,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 tun_params: _tun_params,
                 aether_lane,
             })
         }
         Err(e) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             abort(&mut engine, &mut helper, &mut psi, &mut ws).await;
             #[cfg(target_os = "android")]
             abort(&mut engine, &mut android_tun, &mut psi, &mut ws).await;
@@ -1761,6 +1839,9 @@ struct Plan {
     /// resolver inside the tunnel it forwards to (v0.5.7).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     local_dns: Option<Ipv4Addr>,
+    /// True whenever `localdns` is running (either started early before `Up` or during `finish_establish`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    local_dns_active: bool,
     /// v0.6.0: shared Aether lane of every bridge (see [`sync_aether_lane`]).
     aether_lane: Arc<RwLock<Option<SocketAddr>>>,
     /// Pre-verified gate result when stage 1 Aether is the final egress (avoids duplicate gate).
@@ -1770,9 +1851,9 @@ struct Plan {
     ws_tunnel_dns: Option<Ipv4Addr>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 type TunParamsOut = Option<ipc::UpParams>;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 type TunParamsOut = Option<()>;
 
 type Built = (
@@ -1793,7 +1874,7 @@ async fn finish_establish(
     health: Arc<psiphon::Health>,
     tun: bool,
     no_udp: bool,
-    #[cfg(target_os = "linux")] helper: &mut Option<ipc::Client>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))] helper: &mut Option<ipc::Client>,
     #[cfg(target_os = "android")] android_tun: Option<&dyn AndroidTun>,
     plan: &Plan,
 ) -> Result<Built> {
@@ -1959,11 +2040,23 @@ async fn finish_establish(
             Phase::Connecting,
             "checking the connection with a real request…",
         );
+        if kernel {
+            // Wait quietly for a freshly brought-up kernel tunnel (especially strongSwan XFRM)
+            // to start forwarding packets, and warm localdns before `getaddrinfo` runs.
+            let _ = engine::wait_kernel_dataplane(Duration::from_secs(8)).await;
+            #[cfg(target_os = "linux")]
+            if plan.local_dns_active {
+                let _ = tokio::join!(
+                    engine::warm_local_dns(LOCAL_DNS_PORT, "cp.cloudflare.com"),
+                    engine::warm_local_dns(LOCAL_DNS_PORT, "www.cloudflare.com"),
+                );
+            }
+        }
         let mut info = None;
         let mut last_err = String::new();
         for attempt in 0..3 {
             let gate = if kernel {
-                // Kernel WireGuard is already the system route: no proxy in between
+                // Kernel WireGuard / IKEv2 is already the system route: no proxy in between
                 engine::connection_gate_direct(Duration::from_secs(20)).await
             } else {
                 engine::connection_gate(bridge_addr, Duration::from_secs(20)).await
@@ -1979,7 +2072,12 @@ async fn finish_establish(
                         TAG,
                         &format!("gate attempt {} failed: {last_err}", attempt + 1),
                     );
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let pause = if kernel && attempt == 0 {
+                        Duration::from_millis(500)
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    tokio::time::sleep(pause).await;
                 }
             }
         }
@@ -1991,18 +2089,21 @@ async fn finish_establish(
     };
 
     // ---- routing ------------------------------------------------------------
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "windows")),
+        allow(unused_mut)
+    )]
     let mut system_proxy = false;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let mut tun_params = None;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let tun_params: TunParamsOut = None;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     if tun && !no_bridge {
         if !kernel {
             say(tx, Phase::Connecting, "bringing up the TUN interface…");
         }
-        // hev always talks to the shim: DNS, ad block and (Aether-only) UDP relay live there
+        // hev (Linux) / Wintun (Windows) always talks to the shim: DNS, ad block and UDP relay live there
         let relay = tun_relay();
         let mut bypass: Vec<String> = [
             "10.0.0.0/8",
@@ -2027,7 +2128,11 @@ async fn finish_establish(
             kill_switch: settings.kill_switch,
             bypass_cidrs: bypass,
             bypass_uids: settings.split_bypass_uids.clone(),
-            hev_bin: paths::find_binary("hev-socks5-tunnel").map(|p| p.display().to_string()),
+            hev_bin: if cfg!(target_os = "linux") {
+                paths::find_binary("hev-socks5-tunnel").map(|p| p.display().to_string())
+            } else {
+                None
+            },
             keep_direct: plan.keep_direct.clone(),
             wg: None,
             ike: None,
@@ -2037,9 +2142,20 @@ async fn finish_establish(
             let h = helper
                 .as_mut()
                 .ok_or_else(|| anyhow!("TUN mode needs the helper"))?;
-            h.call(&Request::Up(params.clone()))
+            let data = h
+                .call(&Request::Up(params.clone()))
                 .await
                 .map_err(|e| anyhow!("TUN setup failed: {e}"))?;
+            #[cfg(windows)]
+            if let Some(idx) = data
+                .as_ref()
+                .and_then(|d| d.get("phys_if_index"))
+                .and_then(|v| v.as_u64())
+            {
+                crate::winnet::set_physical_if_index(idx as u32);
+            }
+            #[cfg(not(windows))]
+            let _ = data;
         }
         tun_params = Some(params);
     } else if tun {

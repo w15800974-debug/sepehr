@@ -323,7 +323,14 @@ pub async fn run_with_context(ctx: &DiagContext) -> Report {
         ("libhev_socks5_tunnel.so", true),
         ("libc++_shared.so", true),
     ];
-    #[cfg(not(target_os = "android"))]
+    #[cfg(windows)]
+    let bins = [
+        (engine::EXE_NAME, true),
+        (crate::psiphon::EXE_NAME, true),
+        (crate::ipc::HELPER_BIN, true),
+        ("wintun.dll", true),
+    ];
+    #[cfg(target_os = "linux")]
     let bins = [
         (engine::EXE_NAME, true),
         (crate::psiphon::EXE_NAME, true),
@@ -674,6 +681,41 @@ pub async fn run_with_context(ctx: &DiagContext) -> Report {
             )
         };
         r.add("WebRTC / STUN exposure", ok, msg);
+    }
+    #[cfg(windows)]
+    {
+        r.add(
+            "WebView2 Runtime",
+            crate::winnet::webview2_installed(),
+            if crate::winnet::webview2_installed() {
+                "installed"
+            } else {
+                "missing — install Microsoft Edge WebView2 Evergreen Runtime"
+            },
+        );
+        r.add(
+            "administrator elevation",
+            true,
+            if crate::winnet::is_admin() {
+                "running elevated"
+            } else {
+                "normal user (System Proxy needs no admin; TUN prompts UAC via sepehr-helper.exe)"
+            },
+        );
+        r.add(
+            "IKEv2 engine",
+            true,
+            "built-in pure-Rust IKEv2 (EAP-MSCHAPv2) ready",
+        );
+        r.add(
+            "system proxy backup",
+            true,
+            if paths::sysproxy_backup().exists() {
+                "present (will be restored on disconnect)"
+            } else {
+                "none (registry untouched)"
+            },
+        );
     }
     #[cfg(target_os = "linux")]
     r.add(

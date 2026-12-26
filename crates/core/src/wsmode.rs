@@ -193,13 +193,13 @@ pub fn probe_ports(first: u16, cached: Option<u16>) -> Vec<u16> {
 }
 
 /// Is the Kernel WireGuard path worth trying at all? (`wg` installed and the module
-/// present or loadable on Linux; always false on Android).
+/// present or loadable on Linux; always false on Android/Windows).
 pub fn kernel_possible() -> bool {
-    #[cfg(target_os = "android")]
+    #[cfg(not(target_os = "linux"))]
     {
         false
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "linux")]
     {
         if crate::paths::find_binary("wg").is_none() {
             return false;
@@ -378,6 +378,21 @@ pub async fn refresh_cache_bg(settings: Settings, api_aether: Option<SocketAddr>
     }
 }
 
+/// Carries the underlying `cause` for error-chain inspection without repeating it in `{:#}`.
+#[derive(Debug)]
+pub(crate) struct AccountFailoverError {
+    pub(crate) cause: anyhow::Error,
+    pub(crate) detail: String,
+}
+
+impl std::fmt::Display for AccountFailoverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#} ({})", self.cause, self.detail)
+    }
+}
+
+impl std::error::Error for AccountFailoverError {}
+
 /// Run `f` with the active account; if that account is out of data (or its session is gone) and
 /// auto-switch is on, move to the next account that has data and try again (v0.5.0).
 pub async fn with_account_failover<T, F, Fut>(
@@ -424,31 +439,50 @@ where
         match res {
             Ok(v) => return Ok(v),
             Err(e) => {
-                let gone =
-                    matches!(e.downcast_ref::<WsError>(), Some(WsError::NotLoggedIn)) && multi;
+                let gone = e
+                    .chain()
+                    .any(|c| matches!(c.downcast_ref::<WsError>(), Some(WsError::NotLoggedIn)))
+                    && multi;
                 if !(settings.windscribe_auto_switch
                     && (crate::wsaccounts::is_account_limit(&e) || gone)
                     && switched < crate::wsaccounts::MAX_ACCOUNTS)
                 {
                     return Err(e);
                 }
-                if matches!(
-                    e.downcast_ref::<WsError>(),
-                    Some(WsError::SessionInvalid | WsError::Disabled(_))
-                ) {
+                let vault = crate::wsaccounts::Vault::load();
+                let current = vault.active.clone();
+                let has_other = vault.accounts.iter().any(|a| a.id != current);
+                if e.chain().any(|c| {
+                    matches!(
+                        c.downcast_ref::<WsError>(),
+                        Some(WsError::SessionInvalid | WsError::Disabled(_))
+                    )
+                }) {
                     crate::wsaccounts::mark_invalid_active();
                 }
-                switched += 1;
-                log::warn(
-                    TAG,
-                    &format!("account cannot connect ({e:#}); trying the next one"),
-                );
-                match crate::wsaccounts::switch_to_next(&api).await {
-                    Ok(name) => {
-                        crate::wsaccounts::note_switch(&name);
-                        log::info(TAG, &format!("switched to the Windscribe account {name}"));
+                if !has_other {
+                    return Err(AccountFailoverError {
+                        cause: e,
+                        detail: "no other Windscribe account has data left".into(),
                     }
-                    Err(why) => return Err(anyhow!("{e:#} ({why})")),
+                    .into());
+                }
+                switched += 1;
+                match crate::wsaccounts::switch_to_next_from(&api, &current).await {
+                    Ok(name) => {
+                        log::warn(
+                            TAG,
+                            &format!("account cannot connect ({e:#}); switched to {name}"),
+                        );
+                        crate::wsaccounts::note_switch(&name);
+                    }
+                    Err(why) => {
+                        return Err(AccountFailoverError {
+                            cause: e,
+                            detail: why,
+                        }
+                        .into())
+                    }
                 }
             }
         }
@@ -800,25 +834,33 @@ pub fn windscribe_via_aether(settings: &Settings, mode: Mode) -> bool {
 
 /// Should a failed direct Windscribe connect in `Aether + Windscribe` retry through Aether?
 /// True for network/DPI/port failures; false for account/credential/quota errors that Aether
-/// cannot fix.
+/// cannot fix. Inspects the full error chain so wrapped failover errors stay recognized.
 pub fn should_fallback_to_aether(err: &anyhow::Error) -> bool {
     use crate::windscribe::WsError;
+    if let Some(af) = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<AccountFailoverError>())
+    {
+        return should_fallback_to_aether(&af.cause);
+    }
     if crate::wsaccounts::is_account_limit(err) {
         return false;
     }
-    !matches!(
-        err.downcast_ref::<WsError>(),
-        Some(
-            WsError::BadCredentials
-                | WsError::Need2fa
-                | WsError::Bad2fa
-                | WsError::Disabled(_)
-                | WsError::SessionInvalid
-                | WsError::NotLoggedIn
-                | WsError::QuotaExceeded
-                | WsError::KeyLimit
+    !err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<WsError>(),
+            Some(
+                WsError::BadCredentials
+                    | WsError::Need2fa
+                    | WsError::Bad2fa
+                    | WsError::Disabled(_)
+                    | WsError::SessionInvalid
+                    | WsError::NotLoggedIn
+                    | WsError::QuotaExceeded
+                    | WsError::KeyLimit
+            )
         )
-    )
+    })
 }
 
 /// May Kernel WireGuard carry this session (v0.6.0 / v0.6.1)? Not when the three lanes are wanted
@@ -1072,6 +1114,11 @@ pub async fn connect_with_api_aether(
     if resolved.decision != Decision::WireGuard {
         match fetch_ike_config(settings, api_aether).await {
             Ok(c) => ike_cfg = Some(c),
+            Err(e) if !should_fallback_to_aether(&e) => {
+                // Account disabled / invalid / out of quota / bad credentials: trying WireGuard
+                // on the exact same unusable account would only repeat the warning and delay failure.
+                return Err(e);
+            }
             Err(e) => {
                 log::warn(
                     TAG,
@@ -1197,6 +1244,9 @@ pub async fn connect_with_api_aether(
                 if wg_cfg.is_none() {
                     match fetch_config(settings, api_aether).await {
                         Ok(c) => wg_cfg = Some(c),
+                        Err(e) if !should_fallback_to_aether(&e) => {
+                            return Err(e);
+                        }
                         Err(e) => {
                             log::warn(TAG, &format!("WireGuard config failed: {e:#}"));
                             last_err = e;
@@ -1348,6 +1398,7 @@ mod tests {
             .join("windscribe-wg-port")
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_cached_port_is_saved_privately_and_read_back() {
         use std::os::unix::fs::PermissionsExt;
@@ -1729,6 +1780,17 @@ mod tests {
             WsError::BadCredentials
         )));
         assert!(!should_fallback_to_aether(&anyhow!(WsError::NotLoggedIn)));
+        let wrapped: anyhow::Error = AccountFailoverError {
+            cause: WsError::Disabled("account status 2".into()).into(),
+            detail: "no other Windscribe account has data left".into(),
+        }
+        .into();
+        assert_eq!(
+            format!("{wrapped:#}"),
+            "Windscribe: account disabled: account status 2 (no other Windscribe account has data left)"
+        );
+        assert!(crate::wsaccounts::is_account_limit(&wrapped));
+        assert!(!should_fallback_to_aether(&wrapped));
     }
 
     #[test]

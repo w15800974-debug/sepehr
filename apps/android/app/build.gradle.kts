@@ -6,7 +6,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val baseVersionCode = 1200
+val baseVersionCode = 1300
 
 android {
     namespace = "org.sepehr.app"
@@ -17,7 +17,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = baseVersionCode
-        versionName = "0.12.0"
+        versionName = "0.13.0"
     }
 
     val ksPath = System.getenv("SEPEHR_KEYSTORE_PATH")

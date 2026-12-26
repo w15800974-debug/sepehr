@@ -67,6 +67,56 @@ jobs:
           name: sepehr-linux-x86_64
           path: dist/*
 
+  windows-x86_64:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+      - uses: lukka/get-cmake@latest
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+      - name: Build Aether, Psiphon and fetch verified Wintun
+        shell: pwsh
+        run: ./scripts/build-engines-win.ps1
+      - name: Build sepehr, sepehr-helper and the desktop app
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p sepehr-cli -p sepehr-helper
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked -p sepehr-desktop --features custom-protocol
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path dist-in | Out-Null
+          foreach ($b in @("sepehr.exe", "sepehr-helper.exe", "sepehr-desktop.exe")) {
+            Copy-Item -Force "target\release\$b" "dist-in\$b"
+          }
+      - name: Package (NSIS setup.exe + portable.zip)
+        shell: pwsh
+        run: |
+          $v = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.0.0-dev" }
+          ./scripts/package-win.ps1 -Version $v
+      - name: Smoke test Windows binaries and packages
+        shell: pwsh
+        run: |
+          ./dist-in/sepehr.exe version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./dist-in/aether.exe help | Select-Object -First 3
+          Get-ChildItem dist-win\*-windows-x64-setup.exe, dist-win\*-windows-x64-portable.zip | Format-Table Name, Length -AutoSize
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sepehr-windows-x86_64
+          path: dist-win/*
+
   android:
     if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.include_android)
     runs-on: ubuntu-latest
@@ -87,8 +137,8 @@ jobs:
           path: dist-android/*
 
   release:
-    needs: [linux-x86_64, android]
-    if: always() && startsWith(github.ref, 'refs/tags/') && needs.linux-x86_64.result == 'success' && needs.android.result == 'success'
+    needs: [linux-x86_64, windows-x86_64, android]
+    if: always() && startsWith(github.ref, 'refs/tags/') && needs.linux-x86_64.result == 'success' && needs.windows-x86_64.result == 'success' && needs.android.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -102,6 +152,10 @@ jobs:
           name: sepehr-linux-x86_64
           path: release-out
       - uses: actions/download-artifact@v4
+        with:
+          name: sepehr-windows-x86_64
+          path: release-out
+      - uses: actions/download-artifact@v4
         if: needs.android.result == 'success'
         with:
           name: sepehr-android-apks
@@ -113,7 +167,7 @@ jobs:
           cd release-out
           rm -f SHA256SUMS.txt SHA256SUMS-android.txt
           shopt -s nullglob
-          files=(*.AppImage *.deb *.rpm *.tar.gz)
+          files=(*.AppImage *.deb *.rpm *.tar.gz *.exe *.zip)
           if [ "${{ needs.android.result }}" = "success" ]; then
             files+=(*.apk)
           fi
@@ -132,6 +186,8 @@ jobs:
             echo "release-out/*.deb"
             echo "release-out/*.rpm"
             echo "release-out/*.tar.gz"
+            echo "release-out/*.exe"
+            echo "release-out/*.zip"
             if [ "${{ needs.android.result }}" = "success" ]; then
               echo "release-out/*.apk"
             fi

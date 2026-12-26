@@ -49,11 +49,11 @@ pub fn ike_engine_available() -> bool {
 
 /// Is strongSwan's `swanctl` installed? (`sbin` is often missing from a user's `PATH`.)
 pub fn strongswan_installed() -> bool {
-    #[cfg(target_os = "android")]
+    #[cfg(not(target_os = "linux"))]
     {
         false
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "linux")]
     {
         [
             "/usr/sbin",

@@ -29,6 +29,8 @@ pub enum InstallKind {
     Deb,
     Rpm,
     AppImage,
+    Nsis,
+    Portable,
     Manual,
 }
 
@@ -83,25 +85,39 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
 // --------------------------------------------------------- install kind --
 
 pub fn detect_install_kind() -> InstallKind {
-    if std::env::var_os("APPIMAGE").is_some() {
-        return InstallKind::AppImage;
+    #[cfg(windows)]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if dir.join("uninstall.exe").is_file() {
+                    return InstallKind::Nsis;
+                }
+            }
+        }
+        return InstallKind::Portable;
     }
-    let ok = |cmd: &str, args: &[&str]| {
-        std::process::Command::new(cmd)
-            .args(args)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    };
-    if Path::new("/var/lib/dpkg/info/sepehr.list").exists() || ok("dpkg", &["-s", "sepehr"]) {
-        return InstallKind::Deb;
+    #[cfg(not(windows))]
+    {
+        if std::env::var_os("APPIMAGE").is_some() {
+            return InstallKind::AppImage;
+        }
+        let ok = |cmd: &str, args: &[&str]| {
+            std::process::Command::new(cmd)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        if Path::new("/var/lib/dpkg/info/sepehr.list").exists() || ok("dpkg", &["-s", "sepehr"]) {
+            return InstallKind::Deb;
+        }
+        if ok("rpm", &["-q", "sepehr"]) {
+            return InstallKind::Rpm;
+        }
+        InstallKind::Manual
     }
-    if ok("rpm", &["-q", "sepehr"]) {
-        return InstallKind::Rpm;
-    }
-    InstallKind::Manual
 }
 
 /// The release asset that belongs to this installation (x86_64 builds only).
@@ -110,6 +126,8 @@ pub fn pick_asset(kind: InstallKind, assets: &[(String, String)]) -> Option<(Str
         InstallKind::Deb => n.ends_with("_amd64.deb"),
         InstallKind::Rpm => n.ends_with(".x86_64.rpm"),
         InstallKind::AppImage => n.ends_with("-x86_64.AppImage"),
+        InstallKind::Nsis => n.ends_with("-windows-x64-setup.exe"),
+        InstallKind::Portable => n.ends_with("-windows-x64-portable.zip"),
         InstallKind::Manual => n.ends_with("-linux-x86_64.tar.gz"),
     };
     assets.iter().find(|(n, _)| want(n)).cloned()
@@ -433,6 +451,7 @@ pub fn lexical_abs(path: &str) -> Result<PathBuf> {
 /// writable by others, a symlink / hardlink / device / FIFO instead of a plain file, and a file
 /// that the caller does not own. The returned handle is what gets hashed and copied, so the
 /// check and the use are about the same inode.
+#[cfg(unix)]
 pub fn open_package(path: &str, name: &str, caller_uid: u32) -> Result<std::fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let p = lexical_abs(path)?;
@@ -760,6 +779,7 @@ fn prepare_cache_dir(dir: &Path) -> Result<()> {
 const INSTALL_WAIT: Duration = Duration::from_secs(15 * 60);
 
 /// Version of the installed Sepehr package (`dpkg-query` / `rpm`), `None` when unknown.
+#[cfg(unix)]
 fn installed_version(kind: InstallKind) -> Option<String> {
     let (cmd, args): (&str, &[&str]) = match kind {
         InstallKind::Deb => ("dpkg-query", &["-W", "-f=${Version}", "sepehr"]),
@@ -773,6 +793,7 @@ fn installed_version(kind: InstallKind) -> Option<String> {
 }
 
 /// What the helper made of the request.
+#[cfg(unix)]
 enum Helper {
     Done,
     /// Not reachable / not allowed / too old: use `pkexec` instead.
@@ -780,6 +801,7 @@ enum Helper {
     Failed(anyhow::Error),
 }
 
+#[cfg(unix)]
 async fn install_via_helper(pkg: &Path, info: &UpdateInfo, proxy: Option<SocketAddr>) -> Helper {
     use crate::ipc::{Client, Request, HELPER_SOCKET};
     let mut c = match Client::connect_to(Path::new(HELPER_SOCKET)).await {
@@ -829,6 +851,7 @@ async fn install_via_helper(pkg: &Path, info: &UpdateInfo, proxy: Option<SocketA
 }
 
 /// The old way: one `pkexec` (password prompt) per run.
+#[cfg(unix)]
 fn install_via_pkexec(kind: InstallKind, p: &str) -> Result<()> {
     let run_code = |args: &[&str]| {
         std::process::Command::new("pkexec")
@@ -1007,6 +1030,7 @@ async fn install_inner(
         e
     };
     match kind {
+        #[cfg(unix)]
         InstallKind::AppImage => {
             use std::os::unix::fs::PermissionsExt;
             let mut e = ev(Stage::Installing);
@@ -1018,6 +1042,7 @@ async fn install_inner(
             report(ready("appimage"));
             Ok(format!("{} installed - restart Sepehr", target.display()))
         }
+        #[cfg(unix)]
         InstallKind::Deb | InstallKind::Rpm => {
             let mut e = ev(Stage::Installing);
             e.via = "helper".into();
@@ -1046,6 +1071,28 @@ async fn install_inner(
             let _ = std::fs::remove_file(&pkg);
             report(ready(via));
             Ok("package installed - restart Sepehr".into())
+        }
+        InstallKind::Nsis => {
+            let marker = cache_dir().join("pending-installer.path");
+            std::fs::write(&marker, pkg.to_string_lossy().as_bytes())?;
+            report(ready("nsis"));
+            Ok(format!(
+                "{} verified (SHA-256) - click Restart to install",
+                pkg.display()
+            ))
+        }
+        InstallKind::Portable => {
+            let marker = cache_dir().join("pending-portable.path");
+            std::fs::write(&marker, pkg.to_string_lossy().as_bytes())?;
+            report(ready("portable"));
+            Ok(format!(
+                "{} verified (SHA-256) - saved to updates folder",
+                pkg.display()
+            ))
+        }
+        #[cfg(not(unix))]
+        InstallKind::Deb | InstallKind::Rpm | InstallKind::AppImage => {
+            bail!("unsupported package kind on this OS")
         }
         InstallKind::Manual => bail!("manual installation"),
     }
@@ -1363,11 +1410,13 @@ mod tests {
 
     // ------------------------------- v0.5.6: what the helper accepts to install --
 
+    #[cfg(unix)]
     fn uid() -> u32 {
         // SAFETY: getuid has no preconditions.
         unsafe { libc::getuid() }
     }
 
+    #[cfg(unix)]
     fn private_dir(tag: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let d = std::env::temp_dir().join(format!("sepehr-pkg-{tag}-{}", std::process::id()));
@@ -1377,6 +1426,7 @@ mod tests {
         d
     }
 
+    #[cfg(unix)]
     fn write_private(path: &Path, data: &[u8]) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(path, data).unwrap();
@@ -1454,6 +1504,7 @@ mod tests {
         assert!(loopback_proxy("").is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn unsafe_paths_are_refused() {
         for bad in [
@@ -1475,6 +1526,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_plain_owned_file_is_accepted_and_hashed() {
         let d = private_dir("ok");
@@ -1488,6 +1540,7 @@ mod tests {
         std::fs::remove_dir_all(d).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlink_instead_of_the_package_is_refused() {
         let d = private_dir("lnk");
@@ -1500,6 +1553,7 @@ mod tests {
         std::fs::remove_dir_all(d).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_directory_is_refused() {
         let d = private_dir("dirlnk");
@@ -1514,6 +1568,7 @@ mod tests {
         std::fs::remove_dir_all(d).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn hardlinks_wrong_names_and_foreign_owners_are_refused() {
         let d = private_dir("misc");
@@ -1540,6 +1595,7 @@ mod tests {
         std::fs::remove_dir_all(d).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn writable_directories_and_files_are_refused() {
         use std::os::unix::fs::PermissionsExt;
@@ -1565,6 +1621,7 @@ mod tests {
         std::fs::remove_dir_all(d).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn v062_downloaded_package_and_cache_dir_are_secured_regardless_of_umask() {
         use std::os::unix::fs::PermissionsExt;
@@ -1640,6 +1697,7 @@ mod tests {
         let report: Reporter = &|_| {};
         is_send(&run_update(None, report));
         is_send(&download_and_install(&UpdateInfo::default(), None, report));
+        #[cfg(target_os = "linux")]
         is_send(&crate::ikesetup::install());
     }
 }

@@ -29,7 +29,7 @@ pub fn notify_network_changed() {
 }
 
 /// Fingerprint of the physical network: default route + oper state of its interface.
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub fn fingerprint() -> String {
     let route = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
     let mut parts: Vec<String> = crate::default_gateway_entries(&route)
@@ -44,8 +44,13 @@ pub fn fingerprint() -> String {
     parts.join("|")
 }
 
+#[cfg(windows)]
+pub fn fingerprint() -> String {
+    crate::winnet::physical_fingerprint()
+}
+
 /// A hint from an event source; the fingerprint decides whether it matters.
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Poke {
     /// Route / link change reported by the kernel (`ip monitor`).
@@ -56,7 +61,7 @@ enum Poke {
 
 /// `ip -4 monitor route link`: ignore empty lines and irrelevant noise (Sepehr TUN, loopback,
 /// multicast/broadcast/local/link-local lines).
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn classify_ip_monitor(_state: &mut bool, line: &str) -> Option<Poke> {
     let t = line.trim();
     if t.is_empty() {
@@ -89,7 +94,7 @@ fn classify_ip_monitor(_state: &mut bool, line: &str) -> Option<Poke> {
 
 /// `busctl monitor` output for logind's `PrepareForSleep(b)`: the header line
 /// names the member, a later line carries `BOOLEAN true|false;`.
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn classify_prepare_for_sleep(awaiting: &mut bool, line: &str) -> Option<Poke> {
     if line.contains("Member=PrepareForSleep") {
         *awaiting = true;
@@ -104,10 +109,10 @@ fn classify_prepare_for_sleep(awaiting: &mut bool, line: &str) -> Option<Poke> {
 
 /// Aborts the event-source tasks (and, through `kill_on_drop`, their child
 /// processes) when the watcher goes away.
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
 struct Sources(Vec<tokio::task::JoinHandle<()>>);
 
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
 impl Drop for Sources {
     fn drop(&mut self) {
         for h in &self.0 {
@@ -116,10 +121,10 @@ impl Drop for Sources {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
 type Classifier = fn(&mut bool, &str) -> Option<Poke>;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn spawn_source(
     cmd: &str,
     args: &[&str],
@@ -156,7 +161,7 @@ fn spawn_source(
 /// Event-driven where the system allows it (rtnetlink via `ip monitor`, logind
 /// `PrepareForSleep` via `busctl`), with the old polling loop always running
 /// as a safe fallback (slower when an event source is alive).
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
     let (poke_tx, mut poke_rx) = tokio::sync::mpsc::unbounded_channel::<Poke>();
     let mut sources = Sources(vec![]);
@@ -239,6 +244,54 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
     }
 }
 
+/// Windows network/resume watcher polling physical default route + wall-clock wake jumps.
+#[cfg(windows)]
+pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
+    let mut emitted_fp = fingerprint();
+    let mut last_fp = emitted_fp.clone();
+    let mut last_wall = SystemTime::now();
+    let mut last_mono = Instant::now();
+    let mut stable_since = Instant::now();
+    let mut pending = false;
+    loop {
+        let wait = if pending {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(3)
+        };
+        tokio::time::sleep(wait).await;
+        let wall_gap = SystemTime::now()
+            .duration_since(last_wall)
+            .unwrap_or_default();
+        let mono_gap = last_mono.elapsed();
+        last_wall = SystemTime::now();
+        last_mono = Instant::now();
+        if wall_gap > mono_gap + Duration::from_secs(30) {
+            crate::windscribe::reset_reachability_cache();
+            if tx.send(Event::Resumed).await.is_err() {
+                return;
+            }
+            emitted_fp = fingerprint();
+            last_fp = emitted_fp.clone();
+            pending = false;
+            continue;
+        }
+        let fp = fingerprint();
+        if fp != last_fp {
+            last_fp = fp;
+            stable_since = Instant::now();
+            pending = last_fp != emitted_fp;
+        } else if pending && stable_since.elapsed() >= Duration::from_secs(3) {
+            pending = false;
+            emitted_fp = last_fp.clone();
+            crate::windscribe::reset_reachability_cache();
+            if tx.send(Event::NetworkChanged).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// Android network/resume watcher driven by `ConnectivityManager` callbacks + sleep detection.
 #[cfg(target_os = "android")]
 pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
@@ -292,7 +345,7 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
     }
 }
 
-#[cfg(all(test, not(target_os = "android")))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

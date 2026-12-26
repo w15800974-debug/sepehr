@@ -362,12 +362,21 @@ pub fn reveal_hash(id: &str) -> Option<String> {
 }
 
 /// Is a login or a connect failure a reason to move on to another account?
+/// Walks the full error chain so wrapped failover errors keep matching.
 pub fn is_account_limit(e: &anyhow::Error) -> bool {
     use crate::windscribe::WsError;
-    matches!(
-        e.downcast_ref::<WsError>(),
-        Some(WsError::QuotaExceeded) | Some(WsError::SessionInvalid) | Some(WsError::Disabled(_))
-    )
+    if let Some(af) = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<crate::wsmode::AccountFailoverError>())
+    {
+        return is_account_limit(&af.cause);
+    }
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<WsError>(),
+            Some(WsError::QuotaExceeded | WsError::SessionInvalid | WsError::Disabled(_))
+        )
+    })
 }
 
 /// Refresh every account's plan and usage concurrently without holding the vault lock across
@@ -455,11 +464,24 @@ pub async fn refresh_all(api: &crate::windscribe::Api) -> usize {
 /// Called when the active account ran out of data (or its session is gone).
 pub async fn switch_to_next(api: &crate::windscribe::Api) -> Result<String, String> {
     let current = Vault::load().active;
+    switch_to_next_from(api, &current).await
+}
+
+/// Like [`switch_to_next`], using an explicit `current` account ID so callers that already
+/// flagged `current` invalid (clearing `Vault::active`) still skip refreshing when no other
+/// account exists in the vault.
+pub async fn switch_to_next_from(
+    api: &crate::windscribe::Api,
+    current: &str,
+) -> Result<String, String> {
+    if !Vault::load().accounts.iter().any(|a| a.id != current) {
+        return Err("no other Windscribe account has data left".to_string());
+    }
     // other accounts may have been reset since we last looked
     refresh_all(api).await;
     let v = Vault::load();
     let next = v
-        .next_usable(&current)
+        .next_usable(current)
         .ok_or_else(|| "no other Windscribe account has data left".to_string())?;
     let st = activate(&next)?;
     Ok(st.username)
@@ -576,6 +598,7 @@ mod tests {
         assert!(!text.contains("secrethash"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn vault_file_is_private_and_roundtrips() {
         use std::os::unix::fs::PermissionsExt;

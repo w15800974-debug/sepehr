@@ -14,7 +14,7 @@
   var REPO = 'w15800974-debug/sepehr';
   var REPO_URL = 'https://github.com/' + REPO;
   var RELEASES = REPO_URL + '/releases/latest';
-  var FALLBACK_VER = '0.11.1';
+  var FALLBACK_VER = '0.13.0';
 
   /* ================= i18n ================= */
   var lang = root.lang === 'en' ? 'en' : 'fa';
@@ -22,9 +22,9 @@
   var EN = {
     skip: 'Skip to content', brand: 'Sepehr',
     nav_sim: 'Routing simulator', nav_modes: 'Modes', nav_feat: 'Features', nav_dl: 'Download', nav_faq: 'FAQ',
-    badge: 'Official Android + Linux release',
-    h1a: 'Native, open-source', h1b: 'smart circumvention', h1c: 'for Linux & Android',
-    lead: 'Sepehr is a native Linux & rootless Android (8–16) client for Aether, with optional Psiphon and Windscribe modes, smart 3-lane routing and a one-click AI Mode — shared Rust core.',
+    badge: 'Official Linux + Windows + Android release',
+    h1a: 'Native, open-source', h1b: 'smart circumvention', h1c: 'for Linux, Windows & Android',
+    lead: 'Sepehr is a native Linux, Windows 10/11 (x64) & rootless Android (8–16) client for Aether, with optional Psiphon and Windscribe modes, smart 3-lane routing and a one-click AI Mode — shared Rust core.',
     cta_dl: 'Download latest release', cta_gh: 'View on GitHub',
     lg_direct: 'Direct', lg_aether: 'Aether', lg_clean: 'Clean-IP', lg_block: 'Blocked',
     st_modes: 'connection modes', st_lanes: 'smart lanes', st_regions: 'Psiphon regions', st_open: 'fully open source',
@@ -42,7 +42,7 @@
     mo_sub: 'Switching live between Aether and Aether + Psiphon or Aether + Windscribe never drops Aether.',
     sc_title: 'System proxy or full TUN tunnel?', sc_sub: 'All four modes support both. See what happens to each app’s traffic.',
     ap_browser: 'Browser', ap_tg: 'Telegram', ap_game: 'Game / CLI',
-    ft_eyebrow: 'Real features up to v0.11.1', ft_title: 'Everything a serious client needs',
+    ft_eyebrow: 'Real features up to v0.13.0', ft_title: 'Everything a serious client needs',
     ft_sub: 'From WireGuard and IKEv2 engines to a 5-step updater — all in one light, native app.',
     b1_t: 'WireGuard & IKEv2 engines', b1_p: 'WireGuard on the Linux kernel or a fast userspace stack (256 KiB RX / 128 KiB TX windows, 2 MiB UDP buffers), plus IKEv2 via strongSwan with built-in pure-Rust fallback.',
     b2_t: 'One-click AI Mode', b2_p: 'AI services leave through a clean IP without spending Windscribe or Psiphon data on everything else.',
@@ -58,17 +58,17 @@
     dl_eyebrow: 'Download & install', dl_title: 'Latest release, straight from GitHub',
     dl_sub: 'Release info is read live from GitHub Releases. If the API is rate-limited, the releases page is used instead.',
     dl_latest: 'Latest release', dl_all: 'All files on GitHub', copy: 'Copy',
-    dl_note: 'Android (rootless, API 26–35): install the APK matching your device (arm64-v8a for most phones). Linux packages enable sepehr-helper.socket and add your user to the sepehr group (Ubuntu 24.04+ / glibc >= 2.38).',
+    dl_note: 'Windows 10/11 (x64): NSIS installer (.exe) or Portable (.zip) — system proxy needs no admin; TUN uses Wintun with dynamic WFP auto-cleanup. Android (rootless, API 26–35): install the APK matching your device (arm64-v8a for most phones). Linux packages enable sepehr-helper.socket and add your user to the sepehr group (Ubuntu 24.04+ / glibc >= 2.38).',
     cli_t: 'A complete CLI for power users',
     faq_eyebrow: 'Frequently asked', faq_title: 'Honest and transparent',
-    q1: 'What exactly is Sepehr?', a1: 'A native Linux & Android client for Aether (anti-DPI with MASQUE, WireGuard, gool and mim) with optional Psiphon and Windscribe modes, sharing a Rust core across Tauri v2 and rootless Android VpnService.',
+    q1: 'What exactly is Sepehr?', a1: 'A native Linux, Windows 10/11 & Android client for Aether (anti-DPI with MASQUE, WireGuard, gool and mim) with optional Psiphon and Windscribe modes, sharing a Rust core across Tauri v2 and rootless Android VpnService.',
     q2: 'What does it deliberately not have?', a2: 'Tor, Xray/V2Ray, manual configs, an AI chat, preset profiles and autostart at boot — deliberately left out to stay simple and dependable.',
-    q3: 'Do I need root for TUN?', a3: 'Never! On Android it uses standard VpnService and userspace WireGuard with zero root. On Linux, TUN uses sepehr-helper (Polkit/systemd) from .deb/.rpm/.tar.gz.',
-    q4: 'Are downloaded files verified?', a4: 'Yes. Releases publish SHA256SUMS.txt covering both Linux packages and Android APKs, and the Linux updater verifies SHA-256 before installing.',
-    q5: 'Which distributions does it run on?', a5: 'Releases are built on Ubuntu 24.04, so glibc ≥ 2.38 is required: Ubuntu 24.04+, Debian 13, Fedora 39+ and Arch.',
-    foot_tag: 'Native, open-source, smart Linux & Android circumvention.',
+    q3: 'Do I need root/admin for TUN?', a3: 'System proxy mode needs no admin on Linux or Windows, and Android TUN is completely rootless (VpnService). On Linux TUN uses sepehr-helper (Polkit/systemd); on Windows TUN uses sepehr-helper.exe (Wintun + dynamic WFP session that auto-cleans on exit or crash).',
+    q4: 'Are downloaded files verified?', a4: 'Yes. Releases publish SHA256SUMS.txt covering Linux, Windows and Android builds, and the desktop updater verifies SHA-256 before installing.',
+    q5: 'Which distributions does it run on?', a5: 'Linux releases are built on Ubuntu 24.04, so glibc ≥ 2.38 is required (Ubuntu 24.04+, Debian 13, Fedora 39+, Arch). Windows releases target Windows 10/11 x64.',
+    foot_tag: 'Native, open-source, smart Linux, Windows & Android circumvention.',
     f_repo: 'GitHub repository', f_rel: 'Releases', f_chg: 'Changelog', f_iss: 'Report an issue', f_lic: 'MIT license',
-    f_copy: '© 2026 Sepehr contributors · MIT license', f_font: 'Vazirmatn font (OFL) · made with ♥ for Linux & Android'
+    f_copy: '© 2026 Sepehr contributors · MIT license', f_font: 'Vazirmatn font (OFL) · made with ♥ for Linux, Windows & Android'
   };
   var D = {
     st_idle: ['قطع', 'Off'], st_conn: ['در حال اتصال', 'Connecting'], st_on: ['متصل', 'Connected'],
@@ -102,6 +102,8 @@
     acc_out: ['تمام', 'out'], acc_act: ['فعال', 'active'],
     up1: ['بررسی ریلیز', 'Check release'], up2: ['دانلود', 'Download'], up3: ['راستی‌آزمایی SHA-256', 'Verify SHA-256'], up4: ['نصب', 'Install'], up5: ['راه‌اندازی مجدد', 'Restart'],
     dl_btn: ['دانلود', 'Download'], dl_page: ['صفحهٔ ریلیز', 'Release page'], dl_loading: ['در حال خواندن…', 'Loading…'],
+    os_win_setup: ['ویندوز ۱۰/۱۱ (نصب‌کننده)', 'Windows 10/11 (Setup)'],
+    os_win_port: ['ویندوز ۱۰/۱۱ (Portable)', 'Windows 10/11 (Portable)'],
     os_apk_arm64: ['اندروید arm64-v8a', 'Android arm64-v8a'],
     os_apk_armv7: ['اندروید armeabi-v7a', 'Android 32-bit'],
     os_apk_x86_64: ['اندروید x86_64', 'Android x86_64'],
@@ -146,7 +148,7 @@
     });
     $$('.brand-name small').forEach(function (s) { s.textContent = lang === 'en' ? 'سپهر' : 'Sepehr'; });
     var lbl = $('#langLbl'); if (lbl) lbl.textContent = lang === 'en' ? 'فا' : 'EN';
-    doc.title = lang === 'en' ? 'Sepehr — native, open-source Linux & Android circumvention' : 'سپهر — فیلترشکن بومی، متن‌باز و هوشمند لینوکس و اندروید | Sepehr';
+    doc.title = lang === 'en' ? 'Sepehr — native, open-source Linux, Windows & Android circumvention' : 'سپهر — فیلترشکن بومی، متن‌باز و هوشمند لینوکس، ویندوز و اندروید | Sepehr';
     try { localStorage.setItem('sepehr-lang', lang); } catch (e) {}
     if (!silent) langHooks.forEach(function (f) { f(); });
   }
@@ -748,6 +750,8 @@
     var grid = $('#dlGrid'); if (!grid) return;
     var state = { ver: FALLBACK_VER, tag: 'v' + FALLBACK_VER, date: null, assets: {}, live: false, tab: 'apk' };
     var KINDS = [
+      { id: 'win_setup', os: 'os_win_setup', ext: 'setup.exe', re: /-windows-x64-setup\.exe$/i, icon: 'monitor', cmd: function (v, n) { return '.\\' + (n || 'Sepehr-' + v + '-windows-x64-setup.exe'); } },
+      { id: 'win_port', os: 'os_win_port', ext: 'portable.zip', re: /-windows-x64-portable\.zip$/i, icon: 'package', cmd: function (v, n) { n = n || 'sepehr-' + v + '-windows-x64-portable.zip'; return 'Expand-Archive ' + n + ' -DestinationPath .\\Sepehr && .\\Sepehr\\sepehr-desktop.exe'; } },
       { id: 'apk_arm64', os: 'os_apk_arm64', ext: 'arm64-v8a.apk', re: /arm64-v8a\.apk$/i, cmd: function (v, n) { return 'adb install -r ' + (n || 'sepehr-android-arm64-v8a.apk'); } },
       { id: 'apk_armv7', os: 'os_apk_armv7', ext: 'armeabi-v7a.apk', re: /armeabi-v7a\.apk$/i, cmd: function (v, n) { return 'adb install -r ' + (n || 'sepehr-android-armeabi-v7a.apk'); } },
       { id: 'apk_x86_64', os: 'os_apk_x86_64', ext: 'x86_64.apk', re: /x86_64\.apk$/i, cmd: function (v, n) { return 'adb install -r ' + (n || 'sepehr-android-x86_64.apk'); } },
@@ -781,6 +785,8 @@
     }
     var tabsEl = $('#installTabs'), cmdEl = $('#installCmd');
     var INSTALL_TABS = [
+      { id: 'win_setup', label: 'Windows .exe' },
+      { id: 'win_port', label: 'Windows .zip' },
       { id: 'apk', label: '.apk' },
       { id: 'deb', label: '.deb' },
       { id: 'rpm', label: '.rpm' },

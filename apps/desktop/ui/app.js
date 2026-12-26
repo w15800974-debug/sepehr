@@ -762,7 +762,7 @@
         : mb(ev.downloaded) + " MB · " + mb(ev.speed_bps) + " MB/s";
     } else if (st === "verifying") txt.textContent = t("upd_msg_verifying");
     else if (st === "installing") txt.textContent = t(ev.via === "pkexec" ? "upd_via_pkexec" : ev.via === "appimage" ? "upd_via_appimage" : "upd_via_helper");
-    else if (st === "ready") txt.textContent = t("upd_msg_ready");
+    else if (st === "ready") txt.textContent = t(ev.via === "nsis" ? "upd_via_nsis" : ev.via === "portable" ? "upd_via_portable" : "upd_msg_ready");
     else if (st === "checking") txt.textContent = t("upd_msg_checking");
     $("upd-stats").replaceChildren(nums, txt);
     const err = $("upd-err");
@@ -2265,6 +2265,9 @@
   async function init() {
     wire();
     const boot = await invoke("bootstrap");
+    if (boot && boot.platform === "windows") {
+      document.documentElement.dataset.os = "windows";
+    }
     S = boot.settings;
     ["favorites", "windscribe_favorites", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "dns_servers", "route_aether_domains", "route_clean_domains", "windscribe_api_domains"].forEach((k) => { if (!Array.isArray(S[k])) S[k] = []; });
     regions = boot.regions;

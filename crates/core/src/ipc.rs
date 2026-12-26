@@ -1,18 +1,24 @@
 //! Protocol and client for `sepehr-helper`, the small privileged daemon.
 //!
-//! The GUI/CLI never run as root. All they do is send one JSON line per
-//! request over a Unix socket. The connection itself is a **lease**: when it
+//! * Linux: Unix domain socket (`/run/sepehr/helper.sock`, Polkit/systemd).
+//! * Windows: on-demand elevated `sepehr-helper.exe` via UAC (`runas`) over an
+//!   authenticated Named Pipe (`\\.\pipe\sepehr-helper-<id>`).
+//!
+//! The GUI/CLI never run as root/admin. The connection itself is a **lease**: when it
 //! closes (clean exit *or* crash) the helper tears the TUN, routes, DNS and
 //! firewall rules down again.
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 pub const HELPER_SOCKET: &str = "/run/sepehr/helper.sock";
 pub const HELPER_BIN: &str = "sepehr-helper";
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(unix)]
 const MAX_STDERR_TAIL: usize = 4096;
 
 /// Warn if the running `sepehr-helper` version differs from `crate::VERSION` (or is missing).
@@ -207,9 +213,17 @@ impl Response {
     }
 }
 
+#[cfg(unix)]
 pub struct Client {
     r: BufReader<tokio::net::unix::OwnedReadHalf>,
     w: tokio::net::unix::OwnedWriteHalf,
+    poisoned: bool,
+}
+
+#[cfg(windows)]
+pub struct Client {
+    r: BufReader<tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeClient>>,
+    w: tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeClient>,
     poisoned: bool,
 }
 
@@ -247,6 +261,7 @@ async fn read_line_limited<R: AsyncBufReadExt + Unpin>(
     }
 }
 
+#[cfg(unix)]
 async fn drain_stderr_tail(mut err: tokio::process::ChildStderr) -> String {
     let mut tail = Vec::new();
     let mut buf = [0u8; 512];
@@ -267,7 +282,48 @@ async fn drain_stderr_tail(mut err: tokio::process::ChildStderr) -> String {
     String::from_utf8_lossy(&tail).trim().to_string()
 }
 
+#[cfg(windows)]
+fn rand_hex16() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut b = [0u8; 16];
+    let _ = SystemRandom::new().fill(&mut b);
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(windows)]
+fn launch_elevated_helper(bin: &Path, launch_file: &Path) -> Result<()> {
+    use crate::winnet::{is_admin, to_wide};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let verb = to_wide(if is_admin() { "open" } else { "runas" });
+    let file = to_wide(&bin.to_string_lossy());
+    let params = to_wide(&format!(
+        "serve --launch \"{}\"",
+        launch_file.to_string_lossy()
+    ));
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = 0x0000_0040; // SEE_MASK_NOCLOSEPROCESS
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = SW_HIDE;
+    // SAFETY: valid null-terminated UTF-16 pointers live for the call.
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        return Err(anyhow!(
+            "administrator elevation (UAC) was cancelled or failed"
+        ));
+    }
+    if !info.hProcess.is_null() {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(info.hProcess) };
+    }
+    Ok(())
+}
+
 impl Client {
+    #[cfg(unix)]
     pub async fn connect_to(path: &Path) -> Result<Client> {
         let s = UnixStream::connect(path).await?;
         let (r, w) = s.into_split();
@@ -278,8 +334,73 @@ impl Client {
         })
     }
 
+    #[cfg(windows)]
+    async fn connect_pipe(pipe_path: &str, token: &str) -> Result<Client> {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let pipe = ClientOptions::new().open(pipe_path)?;
+        let (r, mut w) = tokio::io::split(pipe);
+        let mut auth = serde_json::json!({ "token": token })
+            .to_string()
+            .into_bytes();
+        auth.push(b'\n');
+        w.write_all(&auth).await?;
+        let mut r = BufReader::new(r);
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_line_limited(&mut r, MAX_RESPONSE_BYTES),
+        )
+        .await??;
+        let resp: Response = serde_json::from_slice(&line)?;
+        if !resp.ok {
+            return Err(anyhow!(resp
+                .error
+                .unwrap_or_else(|| "helper rejected authentication".into())));
+        }
+        Ok(Client {
+            r,
+            w,
+            poisoned: false,
+        })
+    }
+
+    /// Connect to a running helper (Linux systemd/pkexec) or launch an elevated
+    /// `sepehr-helper.exe` via UAC (Windows).
+    #[cfg(windows)]
+    pub async fn connect_or_launch() -> Result<Client> {
+        let bin = crate::paths::find_binary(HELPER_BIN)
+            .ok_or_else(|| anyhow!("sepehr-helper.exe was not found next to the app"))?;
+        let pipe_id = rand_hex16();
+        let token = rand_hex16();
+        let pipe_path = format!(r"\\.\pipe\sepehr-helper-{pipe_id}");
+        let launch_dir = crate::paths::runtime_dir();
+        crate::paths::ensure_dir(&launch_dir)?;
+        let launch_file = launch_dir.join(format!("helper-launch-{pipe_id}.json"));
+        let payload = serde_json::json!({
+            "pipe": pipe_path,
+            "token": token,
+            "parent_pid": std::process::id(),
+            "app_dir": bin.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        });
+        crate::paths::write_private(&launch_file, &serde_json::to_vec(&payload)?)?;
+        crate::log::info("helper", "starting elevated sepehr-helper.exe (UAC)");
+        if let Err(e) = launch_elevated_helper(&bin, &launch_file) {
+            let _ = std::fs::remove_file(&launch_file);
+            return Err(e);
+        }
+        for _ in 0..240 {
+            if let Ok(c) = Self::connect_pipe(&pipe_path, &token).await {
+                let _ = std::fs::remove_file(&launch_file);
+                return Ok(c);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let _ = std::fs::remove_file(&launch_file);
+        Err(anyhow!("timed out waiting for sepehr-helper.exe"))
+    }
+
     /// Connect to a running helper (systemd socket activation or an earlier
     /// pkexec launch); otherwise ask Polkit to start one for this user.
+    #[cfg(unix)]
     pub async fn connect_or_launch() -> Result<Client> {
         let sock = Path::new(HELPER_SOCKET);
         if let Ok(c) = Self::connect_to(sock).await {
@@ -470,6 +591,7 @@ mod tests {
         assert!(check_version(Some(&serde_json::json!({"uid": 1000}))).is_some());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn client_poisons_on_timeout_and_rejects_oversized_response() {
         let dir = std::env::temp_dir().join(format!("sepehr-ipc-lim-{}", std::process::id()));
@@ -506,6 +628,7 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn client_talks_json_lines() {
         let dir = std::env::temp_dir().join(format!("sepehr-ipc-{}", std::process::id()));

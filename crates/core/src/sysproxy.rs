@@ -1,11 +1,13 @@
-//! System proxy mode (no root): GNOME/Cinnamon via `gsettings`, KDE Plasma 5/6
-//! via `kwriteconfig5/6`, plus ready-made `export` lines for terminals/XFCE.
+//! System proxy mode (no root / no admin):
+//! * Linux: GNOME/Cinnamon via `gsettings`, KDE Plasma 5/6 via `kwriteconfig5/6`.
+//! * Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` + WinINet notify.
 //!
 //! The previous values are written to a backup file *before* anything is
 //! changed, so [`recover`] can restore them even after a crash.
 use crate::{log, paths};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(not(windows))]
 use std::process::Command;
 
 const TAG: &str = "sysproxy";
@@ -20,13 +22,18 @@ pub const LOCAL_BYPASS: &[&str] = &[
     "*.local",
 ];
 
+#[cfg(windows)]
+pub const WINDOWS_BYPASS: &str = "<local>;localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;169.254.*;*.local";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Desktop {
     Gnome,
     Kde,
+    Windows,
     Other,
 }
 
+#[cfg(not(windows))]
 pub fn detect() -> Desktop {
     let xdg = std::env::var("XDG_CURRENT_DESKTOP")
         .unwrap_or_default()
@@ -42,10 +49,17 @@ pub fn detect() -> Desktop {
     }
 }
 
+#[cfg(windows)]
+pub fn detect() -> Desktop {
+    Desktop::Windows
+}
+
+#[cfg(not(windows))]
 fn have(bin: &str) -> bool {
     crate::paths::find_binary(bin).is_some()
 }
 
+#[cfg(not(windows))]
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(cmd).args(args).output().ok()?;
     if out.status.success() {
@@ -127,6 +141,7 @@ pub fn kde_settings(host: &str, http_port: u16, socks_port: u16) -> Vec<Entry> {
     ]
 }
 
+#[cfg(not(windows))]
 fn kde_tools() -> Option<(&'static str, &'static str)> {
     if have("kwriteconfig6") {
         Some(("kwriteconfig6", "kreadconfig6"))
@@ -137,6 +152,7 @@ fn kde_tools() -> Option<(&'static str, &'static str)> {
     }
 }
 
+#[cfg(not(windows))]
 fn kde_notify() {
     let _ = Command::new("dbus-send")
         .args([
@@ -149,8 +165,10 @@ fn kde_notify() {
         .status();
 }
 
+#[cfg(unix)]
 struct FileLock(std::fs::File);
 
+#[cfg(unix)]
 impl FileLock {
     fn acquire() -> Result<Self> {
         use std::os::unix::io::AsRawFd;
@@ -171,6 +189,7 @@ impl FileLock {
     }
 }
 
+#[cfg(unix)]
 impl Drop for FileLock {
     fn drop(&mut self) {
         use std::os::unix::io::AsRawFd;
@@ -181,6 +200,223 @@ impl Drop for FileLock {
     }
 }
 
+#[cfg(windows)]
+struct FileLock;
+
+#[cfg(windows)]
+static WIN_PROXY_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+impl FileLock {
+    fn acquire() -> Result<Self> {
+        Ok(Self)
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use super::{Backup, Desktop, Entry, WINDOWS_BYPASS};
+    use crate::winnet::to_wide;
+    use anyhow::{anyhow, Result};
+    use windows_sys::Win32::Networking::WinInet::{
+        InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ,
+    };
+
+    const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    fn open(access: u32) -> Result<HKEY> {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let sub = to_wide(SUBKEY);
+        // SAFETY: valid root HKEY and null-terminated UTF-16 subkey.
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, access, &mut hkey) };
+        if rc != 0 {
+            return Err(anyhow!("cannot open Internet Settings registry key ({rc})"));
+        }
+        Ok(hkey)
+    }
+
+    fn read_dword(hkey: HKEY, name: &str) -> Option<u32> {
+        let n = to_wide(name);
+        let mut ty = 0u32;
+        let mut val = 0u32;
+        let mut len = std::mem::size_of::<u32>() as u32;
+        // SAFETY: valid buffers passed to RegQueryValueExW.
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                n.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                (&mut val as *mut u32).cast(),
+                &mut len,
+            )
+        };
+        (rc == 0 && ty == REG_DWORD).then_some(val)
+    }
+
+    fn read_sz(hkey: HKEY, name: &str) -> Option<String> {
+        let n = to_wide(name);
+        let mut ty = 0u32;
+        let mut len = 0u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                n.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut len,
+            )
+        };
+        if rc != 0 || ty != REG_SZ || len < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                n.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+
+    fn write_dword(hkey: HKEY, name: &str, val: u32) -> bool {
+        let n = to_wide(name);
+        let rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                n.as_ptr(),
+                0,
+                REG_DWORD,
+                (&val as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        rc == 0
+    }
+
+    fn write_sz(hkey: HKEY, name: &str, val: &str) -> bool {
+        let n = to_wide(name);
+        let w = to_wide(val);
+        let rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                n.as_ptr(),
+                0,
+                REG_SZ,
+                w.as_ptr().cast(),
+                (w.len() * 2) as u32,
+            )
+        };
+        rc == 0
+    }
+
+    fn delete_val(hkey: HKEY, name: &str) -> bool {
+        let n = to_wide(name);
+        let rc = unsafe { RegDeleteValueW(hkey, n.as_ptr()) };
+        // ERROR_FILE_NOT_FOUND (2) means already absent.
+        rc == 0 || rc == 2
+    }
+
+    fn notify() {
+        // SAFETY: NULL handle notifies all WinINet clients of system proxy changes.
+        unsafe {
+            let _ = InternetSetOptionW(
+                std::ptr::null_mut(),
+                INTERNET_OPTION_SETTINGS_CHANGED,
+                std::ptr::null(),
+                0,
+            );
+            let _ = InternetSetOptionW(
+                std::ptr::null_mut(),
+                INTERNET_OPTION_REFRESH,
+                std::ptr::null(),
+                0,
+            );
+        }
+    }
+
+    pub fn backup_current() -> Result<Backup> {
+        let hkey = open(KEY_READ)?;
+        let entries = vec![
+            Entry {
+                scope: "dword".into(),
+                key: "ProxyEnable".into(),
+                value: read_dword(hkey, "ProxyEnable").map(|v| v.to_string()),
+            },
+            Entry {
+                scope: "sz".into(),
+                key: "ProxyServer".into(),
+                value: read_sz(hkey, "ProxyServer"),
+            },
+            Entry {
+                scope: "sz".into(),
+                key: "ProxyOverride".into(),
+                value: read_sz(hkey, "ProxyOverride"),
+            },
+        ];
+        unsafe { RegCloseKey(hkey) };
+        Ok(Backup {
+            desktop: Desktop::Windows,
+            kde_tool: String::new(),
+            entries,
+        })
+    }
+
+    pub fn apply_proxy(host: &str, http_port: u16) -> Result<()> {
+        let hkey = open(KEY_SET_VALUE)?;
+        let server = format!("{host}:{http_port}");
+        let ok = write_sz(hkey, "ProxyServer", &server)
+            && write_sz(hkey, "ProxyOverride", WINDOWS_BYPASS)
+            && write_dword(hkey, "ProxyEnable", 1);
+        unsafe { RegCloseKey(hkey) };
+        if !ok {
+            return Err(anyhow!("failed to update Windows proxy registry values"));
+        }
+        notify();
+        Ok(())
+    }
+
+    pub fn restore_backup(b: &Backup) -> bool {
+        let Ok(hkey) = open(KEY_SET_VALUE) else {
+            return false;
+        };
+        let mut all_ok = true;
+        // Restore ProxyServer/ProxyOverride before ProxyEnable.
+        let (enable, rest): (Vec<_>, Vec<_>) =
+            b.entries.iter().partition(|e| e.key == "ProxyEnable");
+        for e in rest.into_iter().chain(enable) {
+            let ok = match (&e.value, e.scope.as_str()) {
+                (Some(v), "dword") => v
+                    .parse::<u32>()
+                    .ok()
+                    .is_some_and(|d| write_dword(hkey, &e.key, d)),
+                (Some(v), _) => write_sz(hkey, &e.key, v),
+                (None, _) => delete_val(hkey, &e.key),
+            };
+            if !ok {
+                all_ok = false;
+            }
+        }
+        unsafe { RegCloseKey(hkey) };
+        notify();
+        all_ok
+    }
+}
+
 fn write_backup(b: &Backup) -> Result<()> {
     paths::write_private(&paths::sysproxy_backup(), &serde_json::to_vec_pretty(b)?)?;
     Ok(())
@@ -188,11 +424,26 @@ fn write_backup(b: &Backup) -> Result<()> {
 
 /// Turn the system proxy on. Returns a human description of what was done.
 pub fn apply(host: &str, http_port: u16, socks_port: u16) -> Result<String> {
+    #[cfg(windows)]
+    let _g = WIN_PROXY_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let _lock = FileLock::acquire()?;
     // never overwrite an existing backup: it holds the user's real settings
     if paths::sysproxy_backup().exists() {
         let _ = restore_unlocked();
     }
+    #[cfg(windows)]
+    {
+        let _ = socks_port;
+        let prev = win::backup_current()?;
+        write_backup(&prev)?;
+        if let Err(e) = win::apply_proxy(host, http_port) {
+            let _ = restore_unlocked();
+            return Err(e);
+        }
+        log::info(TAG, "Windows system proxy enabled (WinINet registry)");
+        return Ok("wininet".into());
+    }
+    #[cfg(not(windows))]
     match detect() {
         Desktop::Gnome => {
             if !have("gsettings") {
@@ -266,7 +517,7 @@ pub fn apply(host: &str, http_port: u16, socks_port: u16) -> Result<String> {
             log::info(TAG, &format!("KDE proxy set via {w}"));
             Ok(w.into())
         }
-        Desktop::Other => Err(anyhow!(
+        Desktop::Windows | Desktop::Other => Err(anyhow!(
             "no supported desktop found; use the env exports instead"
         )),
     }
@@ -274,6 +525,8 @@ pub fn apply(host: &str, http_port: u16, socks_port: u16) -> Result<String> {
 
 /// Restore the backed-up values and delete the backup only if every restore succeeded. Idempotent.
 pub fn restore() -> Result<()> {
+    #[cfg(windows)]
+    let _g = WIN_PROXY_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let _lock = FileLock::acquire()?;
     restore_unlocked()
 }
@@ -287,7 +540,15 @@ fn restore_unlocked() -> Result<()> {
         let _ = std::fs::remove_file(&path);
         return Ok(());
     };
+    #[cfg(windows)]
+    let all_ok = if b.desktop == Desktop::Windows {
+        win::restore_backup(&b)
+    } else {
+        true
+    };
+    #[cfg(not(windows))]
     let mut all_ok = true;
+    #[cfg(not(windows))]
     match b.desktop {
         Desktop::Gnome => {
             // mode last-wins: restore mode after hosts so the proxy is never half-configured
@@ -343,7 +604,7 @@ fn restore_unlocked() -> Result<()> {
             }
             kde_notify();
         }
-        Desktop::Other => {}
+        Desktop::Windows | Desktop::Other => {}
     }
     if all_ok {
         let _ = std::fs::remove_file(&path);
@@ -370,12 +631,21 @@ pub fn recover(session_alive: bool) -> bool {
     false
 }
 
-/// Lines for `eval "$(sepehr env)"` or XFCE/terminal use.
+/// Lines for `eval "$(sepehr env)"` (Unix) or PowerShell `Invoke-Expression` (Windows).
 pub fn env_exports(host: &str, http_port: u16, socks_port: u16) -> String {
     let no_proxy = LOCAL_BYPASS.join(",");
-    format!(
-        "export http_proxy=http://{host}:{http_port}\nexport https_proxy=http://{host}:{http_port}\nexport HTTP_PROXY=http://{host}:{http_port}\nexport HTTPS_PROXY=http://{host}:{http_port}\nexport all_proxy=socks5h://{host}:{socks_port}\nexport ALL_PROXY=socks5h://{host}:{socks_port}\nexport no_proxy={no_proxy}\nexport NO_PROXY={no_proxy}\n"
-    )
+    #[cfg(windows)]
+    {
+        format!(
+            "$env:http_proxy=\"http://{host}:{http_port}\"\n$env:https_proxy=\"http://{host}:{http_port}\"\n$env:HTTP_PROXY=\"http://{host}:{http_port}\"\n$env:HTTPS_PROXY=\"http://{host}:{http_port}\"\n$env:all_proxy=\"socks5h://{host}:{socks_port}\"\n$env:ALL_PROXY=\"socks5h://{host}:{socks_port}\"\n$env:no_proxy=\"{no_proxy}\"\n$env:NO_PROXY=\"{no_proxy}\"\n"
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        format!(
+            "export http_proxy=http://{host}:{http_port}\nexport https_proxy=http://{host}:{http_port}\nexport HTTP_PROXY=http://{host}:{http_port}\nexport HTTPS_PROXY=http://{host}:{http_port}\nexport all_proxy=socks5h://{host}:{socks_port}\nexport ALL_PROXY=socks5h://{host}:{socks_port}\nexport no_proxy={no_proxy}\nexport NO_PROXY={no_proxy}\n"
+        )
+    }
 }
 
 #[cfg(test)]

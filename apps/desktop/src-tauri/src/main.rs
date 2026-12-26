@@ -10,11 +10,15 @@
 //! * If a session is already owned by the CLI, the GUI *attaches* to it through the
 //!   control socket: it shows the live status and can disconnect it.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use sepehr_core::config::{Mode, Settings};
+#[cfg(target_os = "linux")]
+use sepehr_core::ikesetup;
 use sepehr_core::session::{Command, Phase, Session, Status};
 use sepehr_core::{
-    control, diagnose, engine, ikesetup, lan, memory, paths, regions, routes, sysproxy, updater,
-    windscribe, wsaccounts, wsproto,
+    control, diagnose, engine, lan, memory, paths, regions, routes, sysproxy, updater, windscribe,
+    wsaccounts, wsproto,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -166,6 +170,7 @@ fn save_window_geom(window: &tauri::Window, force: bool) {
 
 fn tray_notify(title: &str, body: &str) {
     sepehr_core::log::warn("tray", &format!("{title}: {body}"));
+    #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("notify-send")
         .args(["--app-name=Sepehr", title, body])
         .stdin(std::process::Stdio::null())
@@ -174,6 +179,7 @@ fn tray_notify(title: &str, body: &str) {
         .spawn();
 }
 
+#[cfg(target_os = "linux")]
 fn shell_quote(a: &str) -> String {
     format!("'{}'", a.replace('\'', "'\\''"))
 }
@@ -232,6 +238,7 @@ fn bootstrap(app: State<'_, App>) -> Value {
         "regions": list,
         "windscribe": windscribe::public_view(),
         "version": sepehr_core::VERSION,
+        "platform": std::env::consts::OS,
         // the window may have been closed (and rebuilt) while an update was running
         "update_busy": app.update_busy.load(Ordering::SeqCst),
         "update_ready": app.update_ready.load(Ordering::SeqCst),
@@ -573,52 +580,99 @@ async fn ws_status(app: State<'_, App>, refresh: bool) -> Result<Value, String> 
 fn ws_accounts(app: State<'_, App>) -> Value {
     let mut v = wsaccounts::public_list();
     v["strongswan"] = json!(wsproto::strongswan_installed());
-    v["install_hint"] = json!(wsproto::INSTALL_HINT);
+    v["install_hint"] = json!(if cfg!(target_os = "linux") {
+        wsproto::INSTALL_HINT
+    } else {
+        ""
+    });
     // v0.5.6: what exactly is missing and whether the one-click install can run here
-    v["ike"] = json!(ikesetup::readiness());
+    #[cfg(target_os = "linux")]
+    {
+        v["ike"] = json!(ikesetup::readiness());
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        v["ike"] = json!({
+            "installed": true,
+            "ready": true,
+            "missing": [],
+            "manager": Value::Null,
+            "can_install": false,
+            "md4_provider": "built-in"
+        });
+    }
     v["ike_busy"] = json!(app.ike_busy.load(Ordering::SeqCst));
     v
 }
 
-/// Is IKEv2 ready on this system? (`swanctl`, plugins, package manager) - read from disk, so it
-/// works without root.
+/// Is IKEv2 ready on this system? (`swanctl`, plugins, package manager on Linux; built-in pure-Rust on Windows)
 #[tauri::command]
-fn ike_status() -> ikesetup::Readiness {
-    ikesetup::readiness()
+fn ike_status() -> Value {
+    #[cfg(target_os = "linux")]
+    {
+        json!(ikesetup::readiness())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        json!({
+            "installed": true,
+            "ready": true,
+            "missing": [],
+            "manager": Value::Null,
+            "can_install": false,
+            "md4_provider": "built-in"
+        })
+    }
 }
 
-/// One-click install of the IKEv2 prerequisites: through `sepehr-helper` (no password), with
-/// `pkexec` as the fallback. Live state goes to the UI as `ike-install` events
-/// (`installing` / `ready` / `error`).
+/// One-click install of the IKEv2 prerequisites on Linux; no-op on Windows (built-in pure-Rust).
 #[tauri::command]
 async fn install_ike_prereqs(app: State<'_, App>, handle: AppHandle) -> Result<Value, String> {
-    let Some(_busy) = Busy::take(&app.ike_busy) else {
-        return Err("the installation is already running".into());
-    };
-    let _ = handle.emit("ike-install", json!({ "state": "installing" }));
-    let result = match ikesetup::install().await {
-        Ok(via) => {
-            let r = ikesetup::readiness();
-            if r.installed {
-                Ok(json!({ "via": via, "readiness": r }))
-            } else {
-                Err("the packages were installed but swanctl is still missing".to_string())
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, handle);
+        return Ok(json!({
+            "via": "built-in",
+            "readiness": {
+                "installed": true,
+                "ready": true,
+                "missing": [],
+                "manager": Value::Null,
+                "can_install": false,
+                "md4_provider": "built-in"
+            }
+        }));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(_busy) = Busy::take(&app.ike_busy) else {
+            return Err("the installation is already running".into());
+        };
+        let _ = handle.emit("ike-install", json!({ "state": "installing" }));
+        let result = match ikesetup::install().await {
+            Ok(via) => {
+                let r = ikesetup::readiness();
+                if r.installed {
+                    Ok(json!({ "via": via, "readiness": r }))
+                } else {
+                    Err("the packages were installed but swanctl is still missing".to_string())
+                }
+            }
+            Err(e) => Err(format!("{e:#}")),
+        };
+        match &result {
+            Ok(v) => {
+                let _ = handle.emit(
+                    "ike-install",
+                    json!({ "state": "ready", "via": v["via"].clone() }),
+                );
+            }
+            Err(m) => {
+                let _ = handle.emit("ike-install", json!({ "state": "error", "error": m }));
             }
         }
-        Err(e) => Err(format!("{e:#}")),
-    };
-    match &result {
-        Ok(v) => {
-            let _ = handle.emit(
-                "ike-install",
-                json!({ "state": "ready", "via": v["via"].clone() }),
-            );
-        }
-        Err(m) => {
-            let _ = handle.emit("ike-install", json!({ "state": "error", "error": m }));
-        }
+        result
     }
-    result
 }
 
 /// Refresh plan and usage of every saved account (one request each).
@@ -925,35 +979,74 @@ fn clean_deleted_exe_path(path: &std::path::Path) -> std::path::PathBuf {
 /// cleanly), then `exec` the new version.
 #[tauri::command]
 async fn restart_app(handle: AppHandle) -> Result<(), String> {
-    let bin = resolve_restart_binary(&handle)?;
-    shutdown_async(&handle).await;
-    let pid = std::process::id().to_string();
-    let mut cmd = std::process::Command::new("sh");
-    cmd.arg("-c")
-        .arg(
-            "pid=\"$1\"; bin=\"$2\"; i=0; \
-             while [ \"$i\" -lt 100 ] && kill -0 \"$pid\" 2>/dev/null; do \
-               case \"$(sed -n 's/.*) \\([A-Z]\\).*/\\1/p' \"/proc/$pid/stat\" 2>/dev/null)\" in \
-                 Z) break ;; \
-               esac; \
-               if sleep 0.1 2>/dev/null; then i=$((i + 1)); else sleep 1; i=$((i + 10)); fi; \
-             done; \
-             exec \"$bin\"",
-        )
-        .arg("sepehr-restart")
-        .arg(&pid)
-        .arg(&bin)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        let updates = paths::data_dir().join("updates");
+        let nsis_marker = updates.join("pending-installer.path");
+        let portable_marker = updates.join("pending-portable.path");
+        if let Ok(inst_path) = std::fs::read_to_string(&nsis_marker) {
+            let inst_path = inst_path.trim().to_string();
+            let _ = std::fs::remove_file(&nsis_marker);
+            shutdown_async(&handle).await;
+            if std::path::Path::new(&inst_path).is_file() {
+                let mut c = std::process::Command::new(&inst_path);
+                c.arg("/S")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                let _ = c.spawn();
+                handle.exit(0);
+                return Ok(());
+            }
+        }
+        if let Ok(zip_path) = std::fs::read_to_string(&portable_marker) {
+            let zip_path = zip_path.trim().to_string();
+            let _ = std::fs::remove_file(&portable_marker);
+            if std::path::Path::new(&zip_path).is_file() {
+                let _ = std::process::Command::new("explorer")
+                    .arg(format!("/select,{zip_path}"))
+                    .spawn();
+                return Ok(());
+            }
+        }
+        let bin = resolve_restart_binary(&handle)?;
+        shutdown_async(&handle).await;
+        let _ = std::process::Command::new(bin).spawn();
+        handle.exit(0);
+        return Ok(());
     }
-    cmd.spawn().map_err(|e| e.to_string())?;
-    handle.exit(0);
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let bin = resolve_restart_binary(&handle)?;
+        shutdown_async(&handle).await;
+        let pid = std::process::id().to_string();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(
+                "pid=\"$1\"; bin=\"$2\"; i=0; \
+                 while [ \"$i\" -lt 100 ] && kill -0 \"$pid\" 2>/dev/null; do \
+                   case \"$(sed -n 's/.*) \\([A-Z]\\).*/\\1/p' \"/proc/$pid/stat\" 2>/dev/null)\" in \
+                     Z) break ;; \
+                   esac; \
+                   if sleep 0.1 2>/dev/null; then i=$((i + 1)); else sleep 1; i=$((i + 10)); fi; \
+                 done; \
+                 exec \"$bin\"",
+            )
+            .arg("sepehr-restart")
+            .arg(&pid)
+            .arg(&bin)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        cmd.spawn().map_err(|e| e.to_string())?;
+        handle.exit(0);
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -990,9 +1083,13 @@ fn run_bypass_app(command: String, args: Option<Vec<String>>) -> Result<(), Stri
     if extra.iter().any(|a| a.contains('\0')) {
         return Err("command arguments contain invalid characters".into());
     }
+    #[cfg(target_os = "linux")]
     let tun = sepehr_core::TUN_IFACES
         .iter()
         .any(|iface| std::path::Path::new(&format!("/sys/class/net/{iface}")).exists());
+    #[cfg(not(target_os = "linux"))]
+    let tun = false;
+    #[cfg(target_os = "linux")]
     let mut cmd = if tun {
         let mut parts = Vec::with_capacity(extra.len() + 1);
         parts.push(shell_quote(program));
@@ -1005,6 +1102,13 @@ fn run_bypass_app(command: String, args: Option<Vec<String>>) -> Result<(), Stri
             .arg(format!("exec {}", parts.join(" ")));
         c
     } else {
+        let mut c = std::process::Command::new(program);
+        c.args(&extra);
+        c
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut cmd = {
+        let _ = tun;
         let mut c = std::process::Command::new(program);
         c.args(&extra);
         c

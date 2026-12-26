@@ -76,8 +76,8 @@ if (/id="ws-via-aether"[^>]*\bchecked\b/i.test(html)) {
 if (!/id="ws-hash"[^>]*type="password"/i.test(html)) {
   fail("#ws-hash must use type=\"password\"");
 }
-if (!/id="ver"[^>]*>0\.12\.0\b/.test(html)) {
-  fail("#ver fallback must be 0.12.0");
+if (!/id="ver"[^>]*>0\.13\.0\b/.test(html)) {
+  fail("#ver fallback must be 0.13.0");
 }
 // v0.12.0: Celestial Gold tokens, routing pill sub-tabs, and synced theme/lang controls
 for (const id of ["routing-subtabs", "rpanel-smart", "rpanel-rules", "rpanel-apps", "seg-theme", "seg-lang"]) {

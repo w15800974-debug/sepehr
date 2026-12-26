@@ -144,6 +144,8 @@ impl Up {
             Upstream::Direct => {
                 let s = UdpSocket::bind("0.0.0.0:0").await?;
                 tune_udp_socket(&s, UDP_SOCK_BUF);
+                #[cfg(windows)]
+                crate::winnet::bind_udp_to_physical(&s, Ipv4Addr::new(1, 1, 1, 1));
                 Ok(Up::Direct(s))
             }
             Upstream::Socks5(proxy) => {

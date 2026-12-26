@@ -43,6 +43,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::task::JoinSet;
 
+const UPSTREAM_TIMEOUT_FIRST: Duration = Duration::from_millis(1500);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(2500);
 const TCP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECT_ACK_TIMEOUT: Duration = Duration::from_millis(150);
@@ -218,19 +219,22 @@ impl LocalResolver {
         }
 
         let key = (q.name.clone(), q.qtype, q.qclass);
-        let follower = {
+        enum Flight {
+            Leader(FlightTx),
+            Follower(FlightRx),
+        }
+        let flight = {
             let mut g = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rx) = g.get(&key) {
-                Some(rx.clone())
+                Flight::Follower(rx.clone())
             } else {
                 let (tx, rx) = watch::channel(None);
                 g.insert(key.clone(), rx);
-                let _ = tx;
-                None
+                Flight::Leader(tx)
             }
         };
-        if let Some(mut rx) = follower {
-            loop {
+        let tx = match flight {
+            Flight::Follower(mut rx) => loop {
                 if let Some(outcome) = rx.borrow().clone() {
                     return match outcome {
                         FlightOutcome::Answered(ans) => {
@@ -253,15 +257,9 @@ impl LocalResolver {
                     self.stats.failed.fetch_add(1, Ordering::Relaxed);
                     return dns::servfail(query);
                 }
-            }
-        }
-
-        // Wait — retrieve our sender cleanly: insert directly when becoming leader.
-        let (tx, rx) = watch::channel(None);
-        {
-            let mut g = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            g.insert(key.clone(), rx);
-        }
+            },
+            Flight::Leader(tx) => tx,
+        };
         let guard = FlightGuard {
             map: &self.inflight,
             key,
@@ -296,11 +294,16 @@ impl LocalResolver {
         let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
         sock.connect(self.upstream).await.ok()?;
         let mut buf = vec![0u8; 4096];
-        for _ in 0..UPSTREAM_TRIES {
+        for attempt in 0..UPSTREAM_TRIES {
             if sock.send(query).await.is_err() {
                 return None;
             }
-            let got = tokio::time::timeout(UPSTREAM_TIMEOUT, async {
+            let wait = if attempt == 0 {
+                UPSTREAM_TIMEOUT_FIRST
+            } else {
+                UPSTREAM_TIMEOUT
+            };
+            let got = tokio::time::timeout(wait, async {
                 loop {
                     let n = sock.recv(&mut buf).await.ok()?;
                     // only the answer to *this* query (id + QR bit)

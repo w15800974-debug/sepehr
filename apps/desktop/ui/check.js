@@ -33,7 +33,8 @@ if (!/wsCountry/.test(js) || !/faName\(\(loc\.cc/.test(js)) fail("Windscribe loc
 if (!/invoke\("ws_login"/.test(js) || !/need_2fa/.test(js)) fail("the login form must support the 2FA step");
 if (!/layoutChain/.test(js)) fail("the chain topology must adapt to the direct Windscribe mode");
 for (const k of ["mode_windscribe", "mode_aether_windscribe", "ws_via_aether", "ws_unlimited"]) if (!fa.includes(k)) fail("missing i18n key " + k);
-if (/windows|darwin|macos/i.test(js)) fail("Linux-only: no Windows/macOS code in the UI");
+// Desktop targets Linux & Windows with the shared Celestial Gold UI
+if (/darwin|macos/i.test(js)) fail("no macOS code in the desktop UI");
 
 // v0.4.0+: `hidden` must always win over class display rules
 if (!/\[hidden\]\s*\{\s*display\s*:\s*none\s*!important/.test(css)) fail("style.css needs [hidden] { display: none !important; }");

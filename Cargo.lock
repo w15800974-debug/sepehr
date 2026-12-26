@@ -3488,7 +3488,7 @@ dependencies = [
 
 [[package]]
 name = "sepehr-android"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -3500,7 +3500,7 @@ dependencies = [
 
 [[package]]
 name = "sepehr-cli"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -3511,7 +3511,7 @@ dependencies = [
 
 [[package]]
 name = "sepehr-core"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -3532,12 +3532,13 @@ dependencies = [
  "smoltcp",
  "tokio",
  "webpki-roots",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
 [[package]]
 name = "sepehr-desktop"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "sepehr-core",
  "serde",
@@ -3550,12 +3551,15 @@ dependencies = [
 
 [[package]]
 name = "sepehr-helper"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "libc",
  "sepehr-core",
  "serde_json",
+ "smoltcp",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

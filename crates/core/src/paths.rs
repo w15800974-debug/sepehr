@@ -25,13 +25,29 @@ pub fn set_app_dirs(files_dir: PathBuf, libexec_dir: PathBuf) {
 
 #[cfg(not(target_os = "android"))]
 fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from("/var/tmp"))
+    #[cfg(windows)]
+    {
+        if let Some(p) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            return p;
+        }
+        if let (Some(d), Some(p)) = (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH")) {
+            let mut s = d;
+            s.push(p);
+            return PathBuf::from(s);
+        }
+        return PathBuf::from(r"C:\Users\Public");
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| PathBuf::from("/var/tmp"))
+    }
 }
 
-/// `$SEPEHR_DATA_DIR`, Android `filesDir/sepehr`, `$XDG_DATA_HOME/sepehr`, or `~/.local/share/sepehr`.
+/// `$SEPEHR_DATA_DIR`, Android `filesDir/sepehr`, Windows `%LOCALAPPDATA%\sepehr`,
+/// `$XDG_DATA_HOME/sepehr`, or `~/.local/share/sepehr`.
 pub fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("SEPEHR_DATA_DIR") {
         return PathBuf::from(d);
@@ -47,7 +63,15 @@ pub fn data_dir() -> PathBuf {
     {
         PathBuf::from("/data/local/tmp/sepehr")
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home().join("AppData").join("Local"));
+        base.join("sepehr")
+    }
+    #[cfg(all(not(target_os = "android"), not(windows)))]
     {
         let base = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
@@ -255,18 +279,30 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
-/// Find a bundled helper binary by name.
+/// Find a bundled helper binary by name (on Windows also checks `<name>.exe`).
 pub fn find_binary(name: &str) -> Option<PathBuf> {
-    for d in libexec_dirs() {
+    let check_dir = |d: &Path| -> Option<PathBuf> {
         let p = d.join(name);
         if is_executable(&p) {
+            return Some(p);
+        }
+        #[cfg(windows)]
+        if !name.contains('.') {
+            let exe = d.join(format!("{name}.exe"));
+            if is_executable(&exe) {
+                return Some(exe);
+            }
+        }
+        None
+    };
+    for d in libexec_dirs() {
+        if let Some(p) = check_dir(&d) {
             return Some(p);
         }
     }
     if let Some(path) = std::env::var_os("PATH") {
         for d in std::env::split_paths(&path) {
-            let p = d.join(name);
-            if is_executable(&p) {
+            if let Some(p) = check_dir(&d) {
                 return Some(p);
             }
         }
@@ -332,6 +368,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn find_binary_requires_execute_bit() {
         use std::os::unix::fs::PermissionsExt;

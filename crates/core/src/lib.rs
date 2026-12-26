@@ -12,7 +12,7 @@
 
 pub mod bridge;
 pub mod config;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod control;
 pub mod diagnose;
 pub mod dns;
@@ -21,7 +21,7 @@ pub mod ikecrypto;
 #[cfg(target_os = "linux")]
 pub mod ikesetup;
 pub mod ikestack;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod ipc;
 pub mod lan;
 #[cfg(target_os = "linux")]
@@ -39,15 +39,17 @@ pub mod routes;
 pub mod session;
 pub mod signals;
 pub mod socks;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod sysproxy;
 pub mod tunshim;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod updater;
 pub mod uplink;
 pub mod wgstack;
 pub mod wgudp;
 pub mod windscribe;
+#[cfg(windows)]
+pub mod winnet;
 pub mod wsaccounts;
 pub mod wsmode;
 pub mod wsproto;

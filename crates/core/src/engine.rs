@@ -49,7 +49,7 @@ impl EngineSpec {
             "-4".into(),
             "--quick-reconnect".into(),
         ]);
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "linux")]
         if let Some(m) = self.mark {
             a.push("--mark".into());
             a.push(format!("0x{m:x}"));
@@ -174,6 +174,42 @@ pub fn adopt_race_gateway(dir: &Path, winner_identity_or_prefix: &str) -> usize 
         }
     }
     n
+}
+
+/// Extract IPv4 peer addresses stored in Aether's `*-lastconn.toml` files (used on Windows TUN
+/// so Aether's own encrypted carrier packets route directly over the physical NIC).
+pub fn extract_peer_ips_from_dir(dir: &Path, identity_prefix: &str) -> Vec<std::net::Ipv4Addr> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    let stem = identity_prefix.trim_end_matches(".toml");
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.contains("lastconn") || !name.ends_with(".toml") {
+            continue;
+        }
+        if !stem.is_empty() && !name.starts_with(stem) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(e.path()) else {
+            continue;
+        };
+        for raw in text.split(|c: char| !c.is_ascii_digit() && c != '.' && c != ':') {
+            if let Ok(SocketAddr::V4(v4)) = raw.parse::<SocketAddr>() {
+                let ip = *v4.ip();
+                if !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_private()
+                    && !out.contains(&ip)
+                {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out.truncate(16);
+    out
 }
 
 /// Copy the gateway caches a race lane proved to the session identity names
@@ -419,10 +455,21 @@ fn client_for(proxy: Option<SocketAddr>) -> Result<reqwest::Client> {
     Ok(client)
 }
 
+/// Build a fresh direct (no-proxy) HTTP client so kernel-tunnel gates never reuse stale pooled
+/// sockets left over from an earlier interface or session.
+pub fn build_direct_client(connect_timeout: Duration) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .no_proxy()
+        .user_agent(format!("sepehr/{}", crate::VERSION))
+        .build()?)
+}
+
 fn client_via(addr: SocketAddr) -> Result<reqwest::Client> {
     client_for(Some(addr))
 }
 
+#[cfg(test)]
 fn client_direct() -> Result<reqwest::Client> {
     client_for(None)
 }
@@ -475,10 +522,70 @@ pub async fn connection_gate(addr: SocketAddr, timeout: Duration) -> Result<Gate
     run_gate(client_via(addr)?, timeout).await
 }
 
-/// The same gate for a full-system tunnel (Kernel WireGuard): the request simply uses the
-/// system routing, which now points into the tunnel. No proxy is involved.
+/// The same gate for a full-system tunnel (Kernel WireGuard / strongSwan IKEv2): uses a fresh
+/// direct client so no stale pooled socket from an earlier interface can stall the check.
 pub async fn connection_gate_direct(timeout: Duration) -> Result<GateInfo> {
-    run_gate(client_direct()?, timeout).await
+    let connect_to = timeout.min(Duration::from_secs(10));
+    run_gate(build_direct_client(connect_to)?, timeout).await
+}
+
+/// Wait silently until a freshly brought-up kernel tunnel actually passes TCP packets.
+///
+/// On strongSwan XFRM interfaces (`sepehrike0`), the very first packet sent immediately after
+/// `swanctl --initiate` + route/DNS setup can be lost while the SA/NAT path settles; Linux's TCP
+/// SYN backoff then stalls a single 10 s `connect_timeout` gate attempt. Short 1.5 s retries let
+/// us abandon a dropped initial SYN immediately and catch the live tunnel in ~1–2 s with no false
+/// warning. Returns `true` as soon as a handshake succeeds (or `false` if `budget` expires).
+pub async fn wait_kernel_dataplane(budget: Duration) -> bool {
+    let targets: [SocketAddr; 2] = [([1, 1, 1, 1], 80).into(), ([1, 0, 0, 1], 443).into()];
+    let deadline = Instant::now() + budget;
+    let mut round = 0usize;
+    while Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let per = left.min(Duration::from_millis(1_500));
+        let target = targets[round % targets.len()];
+        round += 1;
+        if let Ok(Ok(stream)) =
+            tokio::time::timeout(per, tokio::net::TcpStream::connect(target)).await
+        {
+            drop(stream);
+            return true;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        tokio::time::sleep(rem.min(Duration::from_millis(200))).await;
+    }
+    false
+}
+
+/// Send one best-effort DNS query to the local DNS-only resolver to warm the XFRM DNS path and
+/// resolver cache before `getaddrinfo` runs for the HTTP gate.
+pub async fn warm_local_dns(port: u16, host: &str) {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let Ok(sock) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+        return;
+    };
+    let q = crate::dns::build_query(0x5E0E, host, crate::dns::TYPE_A);
+    let mut buf = [0u8; 1024];
+    for _ in 0..2 {
+        if sock.send_to(&q, addr).await.is_err() {
+            return;
+        }
+        let ok = tokio::time::timeout(Duration::from_millis(1_500), async {
+            loop {
+                let (n, _) = sock.recv_from(&mut buf).await.ok()?;
+                if crate::dns::reply_matches(&q, &buf[..n]) && (buf[3] & 0x0F) == 0 {
+                    return Some(());
+                }
+            }
+        })
+        .await;
+        if matches!(ok, Ok(Some(()))) {
+            return;
+        }
+    }
 }
 
 /// Latency probe without a proxy: one TCP handshake through the system routing, in ms.

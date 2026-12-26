@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.13.0 — Native Windows 10/11 (x64) Support & Linux IKEv2 Polish
+
+### Fixed — Linux Windscribe IKEv2 Real-Log Issues
+* **Eliminated 10 s `gate attempt 1` timeout on Linux IKEv2 (`crates/core/src/session.rs`, `engine.rs`, `localdns.rs`)**:
+  * Fixed a singleflight race in `LocalResolver::answer()` that could drop the leader sender between lock acquisitions and return spurious `SERVFAIL` on concurrent queries, and tightened the first upstream DNS attempt timeout (`1.5 s` before `2.5 s` retry).
+  * Replaced the cached global client inside `engine::connection_gate_direct()` with a fresh non-pooled client so sockets from a previous interface/tunnel are never reused.
+  * Added a short silent dataplane readiness probe (`engine::wait_kernel_dataplane(8s)`) and parallel local DNS warm-up (`cp.cloudflare.com` and `www.cloudflare.com`) before running the connection gate after kernel tunnel bring-up, plus `Plan.local_dns_active` tracking when `localdns` starts early before `Request::Up`. Reduced post-attempt-0 retry pause from `2 s` to `500 ms`.
+* **Eliminated duplicate warning and wasted retry on disabled Windscribe accounts (`crates/core/src/wsmode.rs`, `wsaccounts.rs`)**:
+  * Introduced `AccountFailoverError` so typed `WsError` causes stay accessible through `anyhow::Error::chain()`, updated `is_account_limit()` and `should_fallback_to_aether()` to inspect the full error chain, and added `wsaccounts::switch_to_next_from()` to return immediately when no other account exists (skipping redundant `refresh_all()`).
+  * `with_account_failover()` now stops immediately with a single clear message when no alternative account has data left, and `connect_with_api_aether()` no longer falls back from IKEv2 to WireGuard when the failure is a disabled/quota account error.
+
+### Added — Full Native Windows 10/11 (x64) Support
+* **All 4 connection modes & 3-lane smart routing on Windows**: `Aether`, `Aether + Psiphon`, `Windscribe` (pure-Rust WireGuard + pure-Rust IKEv2 — no `wireguard-tools`, strongSwan, or `hev-socks5-tunnel` needed), and `Aether + Windscribe`, with Smart 3-Lane Routing, AI Mode, Iran bypass, and DNS-level ad blocking.
+* **System Proxy (no admin) & Crash-Safe Wintun TUN (`crates/core/src/sysproxy.rs`, `winnet.rs`, `crates/helper/src/win_*.rs`)**:
+  * System proxy edits `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` with full backup/restore and WinINet refresh notifications (`InternetSetOptionW`).
+  * Privileged helper `sepehr-helper.exe` launches on demand via UAC (`runas`) over a token-authenticated Named Pipe with parent-PID watchdog, dynamically loads official signed `wintun.dll` `0.14.1` (SHA-256 verified), runs a pure-Rust `smoltcp` L3-to-SOCKS5 relay to `tunshim`, installs journaled IP Helper routes (cleaned by `sepehr-helper.exe cleanup`), and arms a `FWPM_SESSION_FLAG_DYNAMIC` Windows Filtering Platform session that the kernel automatically removes on exit, crash, or power loss.
+* **Windows Desktop UI, Tray & Packaging (`apps/desktop/`, `scripts/build-engines-win.ps1`, `scripts/package-win.ps1`)**:
+  * Preserves the Celestial Gold dark/light design system, Persian RTL / English LTR (`FA_COUNTRIES.IL = "فلسطین اشغالی"`), smart tray icon, and SHA-256-verified updater (`Sepehr-<v>-windows-x64-setup.exe` NSIS installer + `sepehr-<v>-windows-x64-portable.zip`).
+  * Added Windows icon (`icon.ico`), WebView2/Wintun diagnostics, Windows physical-interface polling watcher (`netwatch.rs`), loopback token-authenticated control IPC (`control.rs`), and Windows-safe `procguard.rs` process groups.
+* **Unified CI & Multi-Platform Release (`ci.yml`, `release.yml`, `docs/`)**:
+  * Added `windows-latest` CI and release jobs alongside Linux and Android, producing one unified `SHA256SUMS.txt` covering Linux (`.AppImage`, `.deb`, `.rpm`, `.tar.gz`), Windows (`-setup.exe`, `-portable.zip`), 4 signed Android APKs, and `THIRD_PARTY_NOTICES.md`.
+  * Updated the `docs/` download hub for Windows 10/11 (x64) alongside Linux and Android.
+  * Bumped Android version to `0.13.0` (`baseVersionCode = 1300`).
+
 ## 0.12.0 — Celestial Gold UI/UX Redesign (Linux Desktop & Android)
 
 ### Redesigned from Scratch — Unified **Celestial Gold** Design System

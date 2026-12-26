@@ -39,6 +39,10 @@ impl WgUser {
         let tunn = make_tunn(cfg)?;
         let udp = UdpSocket::bind("0.0.0.0:0").await?;
         crate::wgudp::tune_udp_socket(&udp, UDP_SOCK_BUF);
+        #[cfg(windows)]
+        if let SocketAddr::V4(v4) = endpoint {
+            crate::winnet::bind_udp_to_physical(&udp, *v4.ip());
+        }
         udp.connect(endpoint).await?;
         let driver = WgDriver {
             tunn,

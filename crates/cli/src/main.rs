@@ -187,9 +187,13 @@ fn bypass_cmd(args: &[String]) -> Result<i32> {
     if args.is_empty() {
         bail!("usage: sepehr bypass <command> [arguments…]");
     }
+    #[cfg(target_os = "linux")]
     let tun = sepehr_core::TUN_IFACES
         .iter()
         .any(|i| std::path::Path::new(&format!("/sys/class/net/{i}")).exists());
+    #[cfg(not(target_os = "linux"))]
+    let tun = false;
+    #[cfg(target_os = "linux")]
     let mut cmd = if tun {
         let line = format!(
             "exec {}",
@@ -202,6 +206,13 @@ fn bypass_cmd(args: &[String]) -> Result<i32> {
         c.arg("sepehr").arg("-c").arg(line);
         c
     } else {
+        let mut c = std::process::Command::new(&args[0]);
+        c.args(&args[1..]);
+        c
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut cmd = {
+        let _ = tun;
         let mut c = std::process::Command::new(&args[0]);
         c.args(&args[1..]);
         c
@@ -472,14 +483,28 @@ async fn connect(args: &[String]) -> Result<i32> {
     .await?;
     let mut rx = session.subscribe();
     let cancel = session.cancel_handle();
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown_sig = async {
+        #[cfg(unix)]
+        {
+            if let (Ok(mut si), Ok(mut st)) = (
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()),
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()),
+            ) {
+                tokio::select! {
+                    _ = si.recv() => {},
+                    _ = st.recv() => {},
+                }
+                return;
+            }
+        }
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    tokio::pin!(shutdown_sig);
     let mut last = String::new();
     let mut announced = false;
     loop {
         tokio::select! {
-            _ = sigint.recv() => { println!("\ndisconnecting…"); let _ = cancel.send(true); break; }
-            _ = sigterm.recv() => { let _ = cancel.send(true); break; }
+            _ = &mut shutdown_sig => { println!("\ndisconnecting…"); let _ = cancel.send(true); break; }
             r = rx.changed() => {
                 if r.is_err() { break; }
                 let st = rx.borrow().clone();
@@ -504,7 +529,9 @@ async fn connect(args: &[String]) -> Result<i32> {
 }
 
 async fn detach_and_wait(args: &[String], settings: &Settings) -> Result<i32> {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe()?;
     let mut child_args: Vec<String> = vec!["connect".into()];
@@ -533,11 +560,11 @@ async fn detach_and_wait(args: &[String], settings: &Settings) -> Result<i32> {
         );
     }
     paths::ensure_dir(&paths::data_dir())?;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(paths::log_file())?;
+    let mut log_opts = std::fs::OpenOptions::new();
+    log_opts.create(true).append(true);
+    #[cfg(unix)]
+    log_opts.mode(0o600);
+    let log = log_opts.open(paths::log_file())?;
     let log2 = log.try_clone()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.args(&child_args)
@@ -545,12 +572,18 @@ async fn detach_and_wait(args: &[String], settings: &Settings) -> Result<i32> {
         .stdout(log)
         .stderr(log2)
         .env("SEPEHR_LOG_STDERR", "1");
+    #[cfg(unix)]
     // SAFETY: setsid between fork and exec is async-signal-safe.
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
             Ok(())
         });
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 | 0x0000_0200);
     }
     let child = cmd.spawn()?;
     println!(
@@ -740,11 +773,13 @@ async fn mode_cmd(m: Option<&str>) -> Result<i32> {
     }
 }
 
+#[cfg(unix)]
 struct TermiosGuard {
     fd: libc::c_int,
     orig: libc::termios,
 }
 
+#[cfg(unix)]
 impl TermiosGuard {
     fn disable_echo() -> Option<Self> {
         let fd = libc::STDIN_FILENO;
@@ -766,12 +801,23 @@ impl TermiosGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for TermiosGuard {
     fn drop(&mut self) {
         // SAFETY: restores the original terminal attributes captured on construction.
         unsafe {
             libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
         }
+    }
+}
+
+#[cfg(not(unix))]
+struct TermiosGuard;
+
+#[cfg(not(unix))]
+impl TermiosGuard {
+    fn disable_echo() -> Option<Self> {
+        None
     }
 }
 
@@ -1409,38 +1455,52 @@ async fn ping_cmd() -> Result<i32> {
 }
 
 fn ike_status_cmd() -> Result<i32> {
-    let r = sepehr_core::ikesetup::readiness();
-    let userspace = sepehr_core::wsproto::ike_engine_available();
-    println!(
-        "strongswan installed : {}",
-        if r.installed { "yes" } else { "no" }
-    );
-    println!(
-        "strongswan ready     : {}",
-        if r.ready { "yes" } else { "no" }
-    );
-    if !r.missing.is_empty() {
-        println!("missing              : {}", r.missing.join(", "));
+    #[cfg(target_os = "linux")]
+    {
+        let r = sepehr_core::ikesetup::readiness();
+        let userspace = sepehr_core::wsproto::ike_engine_available();
+        println!(
+            "strongswan installed : {}",
+            if r.installed { "yes" } else { "no" }
+        );
+        println!(
+            "strongswan ready     : {}",
+            if r.ready { "yes" } else { "no" }
+        );
+        if !r.missing.is_empty() {
+            println!("missing              : {}", r.missing.join(", "));
+        }
+        println!(
+            "package manager      : {}",
+            r.manager.map(|m| m.id()).unwrap_or("none")
+        );
+        println!(
+            "can auto-install     : {}",
+            if r.can_install { "yes" } else { "no" }
+        );
+        println!(
+            "userspace fallback   : {}",
+            if userspace { "yes" } else { "no" }
+        );
     }
-    println!(
-        "package manager      : {}",
-        r.manager.map(|m| m.id()).unwrap_or("none")
-    );
-    println!(
-        "can auto-install     : {}",
-        if r.can_install { "yes" } else { "no" }
-    );
-    println!(
-        "userspace fallback   : {}",
-        if userspace { "yes" } else { "no" }
-    );
+    #[cfg(not(target_os = "linux"))]
+    {
+        println!("built-in pure-Rust IKEv2 : ready (no external packages required)");
+    }
     Ok(0)
 }
 
 async fn install_ike_cmd() -> Result<i32> {
-    println!("installing strongSwan IKEv2 prerequisites…");
-    let via = sepehr_core::ikesetup::install().await?;
-    println!("installed via {via}");
+    #[cfg(target_os = "linux")]
+    {
+        println!("installing strongSwan IKEv2 prerequisites…");
+        let via = sepehr_core::ikesetup::install().await?;
+        println!("installed via {via}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        println!("built-in pure-Rust IKEv2 is already ready — nothing to install");
+    }
     Ok(0)
 }
 
@@ -1610,10 +1670,19 @@ async fn logs(args: &[String]) -> Result<i32> {
     if !follow {
         return Ok(0);
     }
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let stop_sig = async {
+        #[cfg(unix)]
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        {
+            let _ = s.recv().await;
+            return;
+        }
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    tokio::pin!(stop_sig);
     loop {
         tokio::select! {
-            _ = sigint.recv() => break,
+            _ = &mut stop_sig => break,
             _ = tokio::time::sleep(Duration::from_secs(1)) => {
                 if let Ok(cur) = fetch(n.max(200)).await {
                     let overlap = (0..=prev.len().min(cur.len()))
