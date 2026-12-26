@@ -27,10 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, HMODULE};
+use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, DeleteIpForwardEntry2,
     InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
@@ -42,7 +41,7 @@ use windows_sys::Win32::Networking::WinSock::{
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
-use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 const ADAPTER_NAME: &str = "Sepehr";
 const ADAPTER_TYPE: &str = "Sepehr";
@@ -596,7 +595,7 @@ async fn run_relay(
                         let target =
                             Target::Ip(SocketAddr::V4(SocketAddrV4::new(dst_ip, dst_port)));
                         tokio::spawn(async move {
-                            let Ok(mut stream) =
+                            let Ok(stream) =
                                 socks::connect_via(relay_socks, &target, Duration::from_secs(8))
                                     .await
                             else {

@@ -9,7 +9,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use windows_sys::core::GUID;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmFreeMemory0,
+    FwpmEngineClose0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmFreeMemory0,
     FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0,
     FwpmTransactionCommit0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_FLAGS,
     FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_PROTOCOL,
@@ -18,9 +18,20 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT,
     FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0,
     FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_MATCH_FLAGS_NONE_SET,
-    FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_MASK, FWP_V4_ADDR_MASK_TYPE,
+    FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
     FWP_VALUE0, FWP_VALUE0_0,
 };
+
+#[link(name = "fwpuclnt")]
+extern "system" {
+    fn FwpmEngineOpen0(
+        server_name: *const u16,
+        authn_service: u32,
+        auth_identity: *const c_void,
+        session: *const FWPM_SESSION0,
+        engine_handle: *mut *mut c_void,
+    ) -> u32;
+}
 
 const RPC_C_AUTHN_DEFAULT: u32 = u32::MAX;
 const IPPROTO_TCP: u8 = 6;
@@ -120,12 +131,12 @@ fn cond_app_id(blob: *mut FWP_BYTE_BLOB) -> FWPM_FILTER_CONDITION0 {
     }
 }
 
-fn cond_v4_mask(mask: *mut FWP_V4_ADDR_MASK) -> FWPM_FILTER_CONDITION0 {
+fn cond_v4_mask(mask: *mut FWP_V4_ADDR_AND_MASK) -> FWPM_FILTER_CONDITION0 {
     FWPM_FILTER_CONDITION0 {
         fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
         matchType: FWP_MATCH_EQUAL,
         conditionValue: FWP_CONDITION_VALUE0 {
-            r#type: FWP_V4_ADDR_MASK_TYPE,
+            r#type: FWP_V4_ADDR_MASK,
             Anonymous: FWP_CONDITION_VALUE0_0 { v4AddrMask: mask },
         },
     }
@@ -394,11 +405,11 @@ impl WfpGuard {
                         .chain(bypass_cidrs.iter().map(String::as_str))
                         {
                             if let Some((addr, mask)) = parse_cidr(cidr) {
-                                masks.push(FWP_V4_ADDR_MASK { addr, mask });
+                                masks.push(FWP_V4_ADDR_AND_MASK { addr, mask });
                             }
                         }
                         for m in &mut masks {
-                            let c = [cond_v4_mask(m as *mut FWP_V4_ADDR_MASK)];
+                            let c = [cond_v4_mask(m as *mut FWP_V4_ADDR_AND_MASK)];
                             add_filter(
                                 engine,
                                 &nm_lan,

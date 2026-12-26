@@ -3556,6 +3556,7 @@ dependencies = [
  "anyhow",
  "libc",
  "sepehr-core",
+ "serde",
  "serde_json",
  "smoltcp",
  "tokio",

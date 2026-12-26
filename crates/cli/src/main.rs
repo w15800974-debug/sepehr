@@ -172,6 +172,7 @@ async fn real_main() -> Result<i32> {
 }
 
 /// Single-quote a word for `sh -c`.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn shell_quote(a: &str) -> String {
     format!("'{}'", a.replace('\'', "'\\''"))
 }
@@ -837,6 +838,7 @@ fn read_secret(prompt: &str, hide: bool) -> Result<String> {
     };
     let mut line = String::new();
     let r = std::io::stdin().lock().read_line(&mut line);
+    #[cfg(unix)]
     drop(_guard);
     if tty && hide {
         eprintln!();
