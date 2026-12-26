@@ -1285,6 +1285,7 @@ async fn monitor(
     let mut n = 0u64;
     let mut jitter = 0.0f64;
     let mut prev_ping = f64::NAN;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut, unused_variables))]
     let mut ike_down = 0u8;
     let _ = started;
     loop {

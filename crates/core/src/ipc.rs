@@ -9,9 +9,10 @@
 //! firewall rules down again.
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
 use std::path::Path;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
+use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 

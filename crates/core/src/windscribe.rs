@@ -2481,11 +2481,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sepehr-ws-{}", std::process::id()));
         let p = dir.join("windscribe.json");
         write_private(&p, b"{}").unwrap();
+        assert!(p.exists());
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
             0o600
         );
         write_private(&p, b"{\"a\":1}").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"a\":1}");
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
             0o600

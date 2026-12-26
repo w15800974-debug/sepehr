@@ -79,6 +79,7 @@ fn write_log_file(line: &str) {
 }
 
 fn now() -> String {
+    #[cfg(not(windows))]
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
