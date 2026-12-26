@@ -76,10 +76,23 @@ if (/id="ws-via-aether"[^>]*\bchecked\b/i.test(html)) {
 if (!/id="ws-hash"[^>]*type="password"/i.test(html)) {
   fail("#ws-hash must use type=\"password\"");
 }
-if (!/id="ver"[^>]*>0\.11\.1\b/.test(html)) {
-  fail("#ver fallback must be 0.11.1");
+if (!/id="ver"[^>]*>0\.12\.0\b/.test(html)) {
+  fail("#ver fallback must be 0.12.0");
 }
-for (const k of ["st_disconnecting", "sw_rotating", "ws_via_need", "ws_ike_cached", "ws_api_domains", "apps_mode_exclude", "apps_mode_include", "reset_warp", "battery_perm_label", "upd_check", "share_report", "smart_single", "o_race", "lan_password"]) {
+// v0.12.0: Celestial Gold tokens, routing pill sub-tabs, and synced theme/lang controls
+for (const id of ["routing-subtabs", "rpanel-smart", "rpanel-rules", "rpanel-apps", "seg-theme", "seg-lang"]) {
+  if (!htmlIds.has(id)) fail("index.html lacks v0.12.0 element #" + id);
+}
+if (!/#e5b85b/i.test(cssClean) || !/#2dd4bf/i.test(cssClean) || !/#0a0d14/i.test(cssClean)) {
+  fail("style.css missing Celestial Gold dark theme tokens");
+}
+if (!/#f6f3ec/i.test(cssClean) || !/#9a6b16/i.test(cssClean)) {
+  fail("style.css missing Celestial Gold light theme tokens");
+}
+if (/\.apps-list\s*\{[^}]*max-height\s*:/i.test(cssClean)) {
+  fail(".apps-list must not trap touch scrolling with max-height");
+}
+for (const k of ["st_disconnecting", "sw_rotating", "ws_via_need", "ws_ike_cached", "ws_api_domains", "apps_mode_exclude", "apps_mode_include", "reset_warp", "battery_perm_label", "upd_check", "share_report", "smart_single", "o_race", "lan_password", "rsub_smart", "rsub_rules", "rsub_apps"]) {
   if (!faKeys.has(k)) fail("Missing required v0.11.0 i18n key: " + k);
 }
 if (!/HTTP\s*\/\s*SOCKS5/i.test(I18N.en.lan_share_d) || !/HTTP\s*\/\s*SOCKS5/i.test(I18N.fa.lan_share_d)) {

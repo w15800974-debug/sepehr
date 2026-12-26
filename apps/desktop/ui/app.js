@@ -1395,7 +1395,7 @@
     const row = el("div", { class: "region" + (sel ? " sel" : "") + (dc.locked ? " locked" : ""), role: "option", tabindex: "0", "aria-selected": sel ? "true" : "false" },
       flagEl(cc),
       el("div", { class: "nm" }, el("span", { text: wsCity(dc) }), el("small", { text: wsCountry(loc) })),
-      loadVal != null ? el("span", { class: "net-load " + loadCls, dir: "ltr", text: t("ws_load_lbl").replace("{n}", String(loadVal)) }) : null,
+      loadVal != null ? el("span", { class: "net-load " + loadCls, text: t("ws_load_lbl").replace("{n}", String(loadVal)) }) : null,
       dc.pro ? el("span", { class: "pro", text: dc.locked ? "🔒 " + t("ws_pro") : t("ws_pro") }) : null,
       star,
       icon("check", "tick"));
@@ -1614,6 +1614,14 @@
     const label = t("st_" + phase);
     setT("state", label);
     setT("pill-text", label);
+    const rs = $("rail-status");
+    if (rs) {
+      rs.dataset.phase = phase;
+      setT("rail-st-txt", label);
+      const rMode = isLive && st && st.mode ? st.mode : (S && S.mode) || "aether";
+      const rTun = (isLive ? st.tun : S && S.routing === "tun") ? "TUN" : "Proxy";
+      setT("rail-sub", t("mode_" + rMode) + " · " + rTun);
+    }
     const sw = isLive && st && st.switching ? t("sw_" + st.switching) : "";
     setT("msg", sw || (st && st.message && !["disconnected", "connected"].includes(st.message) ? msgFa(st.message) : ""));
     if (st && st.notice_seq && st.notice_seq > lastNoticeSeq) {
@@ -1676,6 +1684,7 @@
     if (code !== flagCode) {
       flagCode = code;
       $("s-flag").replaceChildren(...(code.length === 2 ? [flagEl(code)] : []));
+      if ($("rail-flag")) $("rail-flag").replaceChildren(...(code.length === 2 ? [flagEl(code)] : []));
     }
     setT("s-cc-t", code ? (lang === "fa" ? faName(code) : code) : dash);
     cc.title = code;
@@ -1902,6 +1911,7 @@
     renderIkeBox();
     document.querySelectorAll("[data-i18n-ph]").forEach((e) => (e.placeholder = t(e.dataset.i18nPh)));
     syncHeaderControls();
+    setT("topbar-view-title", t("tab_" + tab));
     if (S) writeAll();
     renderStatus(last);
     if (!$("rt-out").hidden && $("rt-host").textContent) runRouteTest($("rt-host").textContent);
@@ -1913,6 +1923,7 @@
     closeDnsMenu();
     document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("on", x.dataset.tab === name));
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
+    setT("topbar-view-title", t("tab_" + name));
     if (name === "diag") refreshLogs();
     if (name === "regions" && S) {
       syncRegionTexts();

@@ -4,7 +4,12 @@
 import math, struct, zlib, pathlib
 
 OUT = pathlib.Path(__file__).resolve().parent.parent / "apps/desktop/src-tauri/icons"
-STATES = {"idle": (0x8A, 0x93, 0xA2), "connecting": (0xF5, 0xA5, 0x24), "connected": (0x10, 0xC9, 0x8B), "error": (0xEF, 0x44, 0x44)}
+STATES = {
+    "idle": (0x9C, 0xA3, 0xB5),
+    "connecting": (0xE5, 0xB8, 0x5B),  # Celestial Gold
+    "connected": (0x2D, 0xD4, 0xBF),   # Serene Turquoise
+    "error": (0xF2, 0x6D, 0x7D),       # Balanced Coral
+}
 N = 64
 
 def coverage(d, r):  # 1 inside radius r, soft 1px edge

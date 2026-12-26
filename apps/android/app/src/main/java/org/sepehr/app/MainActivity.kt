@@ -94,7 +94,7 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
         rootLayout = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#070A10"))
+            setBackgroundColor(Color.parseColor("#0A0D14"))
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -200,7 +200,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun applySystemBarsTheme(light: Boolean) {
-        val bg = if (light) Color.parseColor("#EDF2F8") else Color.parseColor("#070A10")
+        val bg = if (light) Color.parseColor("#F6F3EC") else Color.parseColor("#0A0D14")
         rootLayout.setBackgroundColor(bg)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             @Suppress("DEPRECATION")

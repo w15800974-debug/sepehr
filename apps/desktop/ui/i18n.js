@@ -1,7 +1,7 @@
 // UI strings (fa / en) and Persian country names for the search box.
 window.I18N = {
   fa: {
-    app: "سپهر", tab_home: "خانه", tab_regions: "سرورها", tab_routing: "مسیریابی", tab_settings: "تنظیمات", tab_diag: "عیب‌یابی",
+    app: "سپهر", tab_home: "اتصال", tab_regions: "سرورها", tab_routing: "مسیریابی", tab_settings: "تنظیمات", tab_diag: "عیب‌یابی",
     mode_aether: "اتر خالی", mode_chain: "اتر + سایفون", routing_proxy: "پروکسی سیستم", routing_tun: "تونل کامل (TUN)",
     hint_proxy: "پروکسی سیستم بدون دسترسی root کار می‌کند؛ برنامه‌هایی که پروکسی را نادیده می‌گیرند تونل نمی‌شوند.",
     hint_tun: "تونل کامل همه برنامه‌ها را از مسیر امن عبور می‌دهد (نیازمند sepehr-helper و Polkit).",
@@ -137,7 +137,7 @@ window.I18N = {
     rules_title: "قوانین سفارشی یکپارچه",
     rules_hint: "یک دامنه یا آدرس IP/CIDR وارد کنید و دقیقاً یکی از ۴ مقصد را برایش تعیین کنید.",
     rule_dest_direct: "مستقیم", rule_dest_aether: "اتر", rule_dest_clean: "آی‌پی تمیز", rule_dest_block: "مسدود",
-    rule_ph: "example.com یا 1.2.3.0/24",
+    rule_ph: "example.com · 1.2.3.0/24",
     rule_cidr_hint: "نکته: آدرس‌های IP و CIDR فقط در مقصد «مستقیم» پشتیبانی می‌شوند و در حالت TUN اعمال می‌شوند.",
     rule_cidr_tag: "TUN · IP",
     rule_ip_direct_only: "آدرس IP یا CIDR فقط برای مقصد «مستقیم» قابل افزودن است",
@@ -147,15 +147,21 @@ window.I18N = {
     rules_export: "خروجی قوانین", rules_import: "ورودی قوانین", rules_apply: "اعمال", rules_io_ph: "JSON یا خطوط direct:example.com",
     rules_imported: "{n} قانون وارد شد", rules_import_bad: "فرمت قوانین نامعتبر است (JSON یا direct/aether/clean/block:domain).",
 
-    // ---- v0.9.0 Bento Cockpit UI ----
+    // ---- v0.12.0 Celestial Gold UI ----
     rail_tag: "لینوکس · ۳ مسیره",
     hero_kicker: "وضعیت هسته و نشست",
     deck_mode_label: "معماری اتصال",
     passport_title: "هویت و خروجی شبکه",
     topo_title: "مسیر زندهٔ بسته‌ها",
+    mode_aether_s: "ضد DPI نامحدود",
+    mode_chain_s: "انتخاب کشور خروج",
+    mode_windscribe_s: "مستقیم · WG / IKEv2",
+    mode_aether_windscribe_s: "۳ مسیره هوشمند",
+    rail_status_lbl: "وضعیت تونل",
+    conns_short: "اتصال",
   },
   en: {
-    app: "Sepehr", tab_home: "Home", tab_regions: "Servers", tab_routing: "Routing", tab_settings: "Settings", tab_diag: "Diagnostics",
+    app: "Sepehr", tab_home: "Connect", tab_regions: "Servers", tab_routing: "Routing", tab_settings: "Settings", tab_diag: "Diagnostics",
     mode_aether: "Aether only", mode_chain: "Aether + Psiphon", routing_proxy: "System proxy", routing_tun: "Full tunnel (TUN)",
     hint_proxy: "System proxy needs no root; programs that ignore the proxy are not tunnelled.",
     hint_tun: "Full tunnel carries every program through the chain (needs sepehr-helper and Polkit).",
@@ -301,12 +307,18 @@ window.I18N = {
     rules_export: "Export rules", rules_import: "Import rules", rules_apply: "Apply", rules_io_ph: "JSON or direct:example.com lines",
     rules_imported: "Imported {n} rules", rules_import_bad: "Invalid rules format (use JSON or direct/aether/clean/block:domain).",
 
-    // ---- v0.9.0 Bento Cockpit UI ----
+    // ---- v0.12.0 Celestial Gold UI ----
     rail_tag: "Linux · 3-lane",
     hero_kicker: "Core & session status",
     deck_mode_label: "Connection architecture",
     passport_title: "Network exit passport",
     topo_title: "Live packet path",
+    mode_aether_s: "Unlimited anti-DPI",
+    mode_chain_s: "Pick exit country",
+    mode_windscribe_s: "Direct · WG / IKEv2",
+    mode_aether_windscribe_s: "Smart 3-lane",
+    rail_status_lbl: "Tunnel status",
+    conns_short: "conns",
   },
 };
 

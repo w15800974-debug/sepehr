@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.12.0 — Celestial Gold UI/UX Redesign (Linux Desktop & Android)
+
+### Redesigned from Scratch — Unified **Celestial Gold** Design System
+* **Signature Dual Themes across both platforms**: Warm deep charcoal-obsidian (`#0A0D14` / `#111621`) paired with brushed brass-gold (`#E5B85B`), serene turquoise connected status (`#2DD4BF`), deep cobalt secondary (`#3B6EF5` / `#6E98FF`), balanced amber transitions (`#F59E42`), and coral errors/blocks (`#F26D7D`) — plus a high-contrast **Warm Ivory & Antique Bronze** light theme (`#F6F3EC` / `#FFFEFB` / `#9A6B16` / `#0D7A6E`).
+* **Coordinated App & Tray Icons (`scripts/gen-tray-icons.py`, `apps/desktop/src-tauri/icons/`, `apps/android/app/src/main/res/`)**: Regenerated supersampled desktop app icons (`icon.png`, `128x128.png`, `32x32.png`), all four system tray icons (`tray-{idle,connecting,connected,error}.png`), Android adaptive launcher drawables (`ic_launcher_background.xml`, `ic_launcher_foreground.xml`), and matched Android cold-start/system bar colors (`styles.xml`, `MainActivity.kt`).
+* **Unified Navigation & Bilingual Naming**: Aligned all five primary tabs across Linux Desktop and Android (**اتصال / سرورها / مسیریابی / تنظیمات / عیب‌یابی** in RTL Persian, **Connect / Servers / Routing / Settings / Diagnostics (Diag)** in LTR English) while preserving `FA_COUNTRIES.IL = "فلسطین اشغالی"` in both Psiphon and Windscribe lists.
+* **Linux Desktop Workstation (`apps/desktop/ui/`)**:
+  * Redesigned the side rail (`224px`, collapsing to a bottom dock below `780px`) with a live tunnel status mini-card (`#rail-status`) displaying phase, mode, routing scope, and exit country flag across every tab.
+  * Streamlined single-row header with active view title (`#topbar-view-title`), status pill, and quick theme/language switchers.
+  * Rebalanced the 12-column Home grid (`7+5` starting at `900px`) so `Connected` and `Disconnect` stay side-by-side at default `960×740` and the full mission-control cockpit (Hero, Exit Passport, AI Mode, Topology, 3-Lane Matrix, Ping/Download/Upload sparklines) fits comfortably above the fold at `1280×800`.
+  * Added crisp geometric `#i-home` shield-check icon, `accent-color` theme styling on checkboxes, clean RTL Bidi load pill formatting (`بار 24٪`), and zero-overhead GPU-light styling (zero `backdrop-filter`, `drop-shadow()`, `background-attachment: fixed`, `stroke-dashoffset`, or native `<select>`).
+* **Android Mobile Experience (`apps/android/app/src/main/assets/ui/`)**:
+  * Thumb-first centered circular **Celestial Gold** power orb framed by a horizon arc, compact 2×2 architecture mode cards, crisp AI Mode strip, zero-overflow packet path rail, and hidden scrollbar matching real WebView behavior.
+  * Split `#view-routing` into three sticky pill sub-tabs (**هوشمند / قوانین / برنامه‌ها** | **Smart / Rules / Apps**) with a spacious 2×2 rule destination grid, full-width app search bar, and unrestricted per-app list without nested scroll traps.
+  * Separated Windscribe Transport into its own card below the account card (keeping the quick login card lean when logged out), added mirrored Appearance controls (`#seg-theme`, `#seg-lang`), fixed single-row saved-account action buttons on `360px` screens, synchronized `#btn-connect` `aria-label` across languages, and used proper Unicode arrows (`←` / `→`).
+  * Updated Android version to `0.12.0` (`baseVersionCode = 1200`).
+
+### Preserved & Verified
+* Zero behavioral changes to the Rust core (`crates/core`, `crates/helper`, `crates/cli`, `crates/sepehr-android`) — 100% of connection modes, Windscribe multi-account/CAPTCHA/IKEv2/WireGuard, Smart 3-Lane Routing, Split Tunneling (`include`/`exclude`), diagnostics, logs, LAN sharing, and in-app updater contracts remain intact.
+* Updated both `apps/desktop/ui/check.js` and `apps/android/app/src/main/assets/ui/check.js` with Celestial Gold token, rail/sub-tab, version, and scroll-trap guards; visually verified across `1280×800`, `960×740`, `520×840`, `390×844`, and `360×780` in both themes and languages with zero console errors or horizontal overflow.
+
 ## 0.11.1 — Android Pure-Rust IKEv2 `IKE_AUTH` Compatibility Fix
 
 ### Fixed — Pure-Rust Userspace IKEv2 (`crates/core/src/ikestack.rs`, `ikecrypto.rs`)

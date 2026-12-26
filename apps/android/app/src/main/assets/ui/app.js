@@ -315,6 +315,7 @@
   let busySince = 0;
   let notifBusy = false;
   let tab = "home";
+  let routingSub = "smart";
   let flagCode = "";
   let resetConfirm = "";
   let resetConfirmTimer = 0;
@@ -385,6 +386,7 @@
     invoke("apply_theme", { theme: th }).catch(() => {});
     const u = $("ic-quick-theme") && $("ic-quick-theme").querySelector("use");
     if (u) u.setAttribute("href", th === "light" ? "#i-moon" : "#i-sun");
+    setSeg("seg-theme", th);
   }
 
   function applyLang() {
@@ -394,6 +396,7 @@
     document.querySelectorAll("[data-i18n-title]").forEach((e) => { e.title = t(e.dataset.i18nTitle); });
     document.querySelectorAll("[data-i18n-ph]").forEach((e) => { e.placeholder = t(e.dataset.i18nPh); });
     setT("btn-quick-lang", lang === "fa" ? "EN" : "فا");
+    setSeg("seg-lang", lang);
     if (S) renderAll();
     if (last) renderStatus(last);
     if (!$("rt-out").hidden && $("rt-host").textContent) runRouteTest($("rt-host").textContent);
@@ -1017,6 +1020,7 @@
     rb.disabled = !!(st && st.switching) || Date.now() < rotateCooldownUntil;
     $("sw-row").hidden = $("chip-region").hidden && rb.hidden;
     setT("btn-connect-label", t(on ? "btn_disconnect" : "btn_connect"));
+    $("btn-connect").setAttribute("aria-label", t(on ? "btn_disconnect" : "btn_connect"));
     $("btn-reset-mem").disabled = on;
     $("btn-reset-warp").disabled = on;
     syncWsViaState();
@@ -1172,13 +1176,26 @@
     try { logLines = await invoke("logs", { limit: 300 }); renderLogs(); } catch (_) {}
   }
 
+  function showRoutingSub(sub) {
+    routingSub = sub === "rules" || sub === "apps" ? sub : "smart";
+    document.querySelectorAll("#routing-subtabs button").forEach((b) => {
+      b.classList.toggle("on", b.dataset.rsub === routingSub);
+    });
+    ["smart", "rules", "apps"].forEach((k) => {
+      const p = $("rpanel-" + k);
+      if (p) p.classList.toggle("active", k === routingSub);
+    });
+    $("scroller").scrollTop = 0;
+    if (routingSub === "apps") loadInstalledApps();
+  }
+
   function showTab(name) {
     tab = name;
     document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
     $("scroller").scrollTop = 0;
     if (name === "regions" && S && isWs(S.mode) && ws.logged_in && !wsInv) loadWsLocations(false);
-    if (name === "routing") loadInstalledApps();
+    if (name === "routing" && routingSub === "apps") loadInstalledApps();
     if (name === "settings") syncPerms();
     if (name === "diag") refreshLogs();
   }
@@ -1235,6 +1252,7 @@
 
   window.__onAndroidBack = () => {
     if (wsCaptcha) { wsHideCaptcha(); invoke(wsFlow === "signup" ? "ws_signup_cancel" : "ws_login_cancel").catch(() => {}); return true; }
+    if (tab === "routing" && routingSub !== "smart") { showRoutingSub("smart"); return true; }
     if (tab !== "home") { showTab("home"); return true; }
     return false;
   };
@@ -1324,6 +1342,20 @@
 
   function wireEvents() {
     document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+    $("routing-subtabs").addEventListener("click", (ev) => {
+      const b = ev.target.closest("button[data-rsub]"); if (!b) return;
+      showRoutingSub(b.dataset.rsub);
+    });
+    $("seg-theme").addEventListener("click", (ev) => {
+      const b = ev.target.closest("button[data-v]"); if (!b || !S) return;
+      S.theme = b.dataset.v === "light" ? "light" : "dark";
+      applyTheme(S.theme); persist();
+    });
+    $("seg-lang").addEventListener("click", (ev) => {
+      const b = ev.target.closest("button[data-v]"); if (!b || !S) return;
+      lang = b.dataset.v === "en" ? "en" : "fa";
+      applyLang(); persist();
+    });
     $("btn-connect").addEventListener("click", () => {
       const on = last && last.phase !== "idle" && last.phase !== "error";
       on ? doDisconnect() : doConnect();

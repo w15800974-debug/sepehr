@@ -222,6 +222,17 @@ for (const wb of waveBlocks) {
   }
 }
 
+// v0.12.0: Celestial Gold UI guards (rail live mini-card, balanced header, brand palette)
+for (const id of ["rail-status", "rail-dot", "rail-st-txt", "rail-flag", "rail-sub", "topbar-view-title"]) {
+  if (!ids.has(id)) fail("index.html lacks v0.12.0 element #" + id);
+}
+if (!/#e5b85b/i.test(css) || !/#2dd4bf/i.test(css) || !/#0a0d14/i.test(css)) {
+  fail("style.css missing Celestial Gold dark theme tokens");
+}
+if (!/#f6f3ec/i.test(css) || !/#9a6b16/i.test(css)) {
+  fail("style.css missing Celestial Gold light theme tokens");
+}
+
 // telemetry, quick ping, domain route tester, quick theme/lang & copy IP
 for (const id of ["lanes-live-card", "lanes-mode-pill", "tl-direct", "tl-aether", "tl-clean", "tl-direct-st", "tl-aether-st", "tl-clean-st", "tl-direct-cnt", "tl-aether-cnt", "tl-clean-cnt", "sp-ping", "s-ping-meta", "btn-quick-ping", "btn-quick-ping-t", "btn-copy-ip", "btn-fav-only", "btn-quick-theme", "ic-quick-theme", "btn-quick-lang", "route-tester", "rt-in", "btn-rt-test", "rt-chips", "rt-out", "rt-host", "rt-lane", "rt-why"]) {
   if (!ids.has(id)) fail("index.html lacks element #" + id);
