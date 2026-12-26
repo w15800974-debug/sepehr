@@ -441,7 +441,7 @@ pub fn apply(host: &str, http_port: u16, socks_port: u16) -> Result<String> {
             return Err(e);
         }
         log::info(TAG, "Windows system proxy enabled (WinINet registry)");
-        return Ok("wininet".into());
+        Ok("wininet".into())
     }
     #[cfg(not(windows))]
     match detect() {

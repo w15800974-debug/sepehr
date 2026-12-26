@@ -109,7 +109,7 @@ fn now() -> String {
         };
         // SAFETY: valid writable SYSTEMTIME pointer.
         unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st) };
-        return format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond);
+        format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
     }
     #[cfg(not(windows))]
     {

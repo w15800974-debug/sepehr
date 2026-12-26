@@ -1303,6 +1303,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    #[cfg(unix)]
     fn cfg() -> WgConfig {
         let (private_key, public) = crate::windscribe::generate_keypair().unwrap();
         WgConfig {

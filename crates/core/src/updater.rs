@@ -94,7 +94,7 @@ pub fn detect_install_kind() -> InstallKind {
                 }
             }
         }
-        return InstallKind::Portable;
+        InstallKind::Portable
     }
     #[cfg(not(windows))]
     {
@@ -776,6 +776,7 @@ fn prepare_cache_dir(dir: &Path) -> Result<()> {
 
 // --------------------------------------------------------------- install --
 
+#[cfg(unix)]
 const INSTALL_WAIT: Duration = Duration::from_secs(15 * 60);
 
 /// Version of the installed Sepehr package (`dpkg-query` / `rpm`), `None` when unknown.
