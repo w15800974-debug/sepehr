@@ -690,8 +690,16 @@ mod tests {
     #[test]
     fn env_exports_cover_both_cases() {
         let e = env_exports("127.0.0.1", 1, 2);
-        assert!(e.contains("export http_proxy=http://127.0.0.1:1"));
-        assert!(e.contains("export ALL_PROXY=socks5h://127.0.0.1:2"));
+        #[cfg(windows)]
+        {
+            assert!(e.contains("$env:http_proxy=\"http://127.0.0.1:1\""));
+            assert!(e.contains("$env:ALL_PROXY=\"socks5h://127.0.0.1:2\""));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(e.contains("export http_proxy=http://127.0.0.1:1"));
+            assert!(e.contains("export ALL_PROXY=socks5h://127.0.0.1:2"));
+        }
         assert!(e.contains("NO_PROXY"));
     }
 

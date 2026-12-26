@@ -730,9 +730,14 @@ mod tests {
     #[test]
     fn args_carry_mark_bind_and_identity() {
         let a = spec().args();
+        #[cfg(target_os = "linux")]
         assert!(a.windows(2).any(|w| w == ["--mark", "0xff"]));
+        #[cfg(not(target_os = "linux"))]
+        assert!(!a.iter().any(|x| x == "--mark"));
         assert!(a.windows(2).any(|w| w == ["--bind", "127.0.0.1:1819"]));
-        assert!(a.iter().any(|x| x.ends_with("aether/aether.toml")));
+        assert!(a
+            .iter()
+            .any(|x| x.ends_with("aether/aether.toml") || x.ends_with("aether\\aether.toml")));
         assert!(a.contains(&"--h2".to_string()));
         assert!(!a.contains(&"--ech".to_string()));
     }
