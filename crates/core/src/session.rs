@@ -461,8 +461,6 @@ async fn run(
                     s.phase = Phase::Reconnecting;
                     s.message = format!("{msg} (retrying in {backoff}s)");
                 });
-                // events seen while the attempt was failing are old news
-                while nev_rx.try_recv().is_ok() {}
                 tokio::select! {
                     _ = cancelled(&mut crx) => break,
                     _ = tokio::time::sleep(Duration::from_secs(backoff)) => {
@@ -470,6 +468,8 @@ async fn run(
                     }
                     // the network came back or the device woke up: try right away
                     Some(_) = nev_rx.recv() => {
+                        // one retry per burst of events
+                        while nev_rx.try_recv().is_ok() {}
                         crate::windscribe::reset_reachability_cache();
                         backoff = 3;
                     }

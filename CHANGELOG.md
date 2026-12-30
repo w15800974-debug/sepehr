@@ -1,6 +1,21 @@
 # Changelog
 
-## 0.13.1 — Windows TUN fixes
+## 0.13.1 — Windows TUN fixes and cross-platform stability audit
+
+### Fixed (all platforms)
+* Userspace WireGuard/IKEv2 stack: a download that lasted more than 30 s after the application closed its sending side was cut off.
+* Userspace WireGuard/IKEv2 stack: connections reset by the server with unread data were never freed and could fill all 384 slots.
+* Auto-reconnect no longer sits out its back-off (up to 60 s) after the network returns or the device wakes up.
+
+### Fixed (Android)
+* The VPN no longer dies when the system reclaims the WebView renderer in the background.
+* A lost quit signal could leave `hev-socks5-tunnel` running after a cancel or revoke, so the next connection failed.
+* Losing every network and getting one back now triggers a reconnect.
+* The universal APK had a lower `versionCode` than the 0.13.0 per-ABI APKs, so switching to it was refused as a downgrade.
+* The in-app updater no longer offers the x86_64 APK to 32-bit x86 devices.
+
+### Fixed (Linux)
+* System proxy mode: logging out, shutting down or closing the terminal left the desktop proxy pointing at a dead port.
 
 ### Fixed (Windows)
 * **Full-tunnel mode stopped with a Windows error dialog on PCs without the VC++ Redistributable.** Only the desktop app had the C runtime linked statically; `sepehr-helper.exe`, `sepehr.exe` and `aether.exe` needed `VCRUNTIME140.dll`. All binaries now link it statically and packaging refuses one that does not.
