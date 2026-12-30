@@ -780,7 +780,7 @@ async fn run_relay(
                     }
                 }
             }
-            if (!sock.is_active() && flow.eof_out && flow.pending_tx.is_empty())
+            if (!sock.is_active() && !sock.can_recv() && flow.eof_out && flow.pending_tx.is_empty())
                 || sock.state() == tcp::State::Closed
             {
                 dead_tcp.push(key);
