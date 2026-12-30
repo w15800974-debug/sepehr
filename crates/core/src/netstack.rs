@@ -28,6 +28,7 @@ const COPY_BUF: usize = 64 * 1024;
 const UDP_BURST_MAX: usize = 256;
 const TX_QUEUE_MAX: usize = 2048;
 const POOL_MAX: usize = 256;
+const FIN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct TunnelStats {
@@ -288,7 +289,9 @@ struct Conn {
     pending: Vec<u8>,
     off: usize,
     client_gone: bool,
+    /// Last time a half-closed flow made progress; idle ones are aborted.
     closing_since: Option<Instant>,
+    send_queued: usize,
     deadline: Instant,
 }
 
@@ -395,6 +398,7 @@ fn handle_req(
                         off: 0,
                         client_gone: false,
                         closing_since: None,
+                        send_queued: 0,
                         deadline: Instant::now() + Duration::from_secs(20),
                     });
                 }
@@ -658,6 +662,9 @@ fn service_tcp(conns: &mut Vec<Conn>, sockets: &mut SocketSet<'_>, used_ports: &
                         if tx.try_send(v).is_err() {
                             break;
                         }
+                        if let Some(t) = &mut c.closing_since {
+                            *t = Instant::now();
+                        }
                     }
                     _ => break,
                 }
@@ -666,9 +673,18 @@ fn service_tcp(conns: &mut Vec<Conn>, sockets: &mut SocketSet<'_>, used_ports: &
                 c.to_client = None;
             }
         }
-        let dead = matches!(s.state(), tcp::State::Closed | tcp::State::TimeWait) && !s.can_recv()
+        // an upload that is still draining after the FIN is progress too
+        if s.send_queue() < c.send_queued {
+            if let Some(t) = &mut c.closing_since {
+                *t = Instant::now();
+            }
+        }
+        c.send_queued = s.send_queue();
+        // unread data only matters while somebody can still receive it
+        let unread = s.can_recv() && c.to_client.as_ref().is_some_and(|t| !t.is_closed());
+        let dead = matches!(s.state(), tcp::State::Closed | tcp::State::TimeWait) && !unread
             || c.closing_since
-                .map(|t| t.elapsed() > Duration::from_secs(30))
+                .map(|t| t.elapsed() > FIN_IDLE_TIMEOUT)
                 .unwrap_or(false);
         if dead {
             s.abort();
@@ -873,4 +889,107 @@ async fn socks_client(
     };
     tokio::join!(up, down);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Carries the raw IP packets over loopback UDP: no encryption, always up.
+    struct Plain;
+    impl TunnelDriver for Plain {
+        fn on_network(&mut self, p: &[u8], rx: &mut dyn FnMut(&[u8]), _: &mut Vec<Vec<u8>>) {
+            rx(p)
+        }
+        fn encapsulate(&mut self, p: &[u8], out: &mut Vec<Vec<u8>>) {
+            out.push(p.to_vec())
+        }
+        fn sync_stats(&mut self, _: &TunnelStats, _: &Notify) -> bool {
+            true
+        }
+    }
+
+    /// The far end of the tunnel: one TCP server which reads until the client's
+    /// FIN, then sends `answer` bytes and closes.
+    async fn remote(net: UdpSocket, answer: usize) {
+        let t0 = Instant::now();
+        let now = || SInstant::from_millis(t0.elapsed().as_millis() as i64);
+        let mut dev = Dev {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+            pool: vec![],
+            rx_recycled: vec![],
+            mtu: 1400,
+        };
+        let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut dev, now());
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(10, 9, 0, 1), 24));
+        });
+        let mut sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 65536]),
+            tcp::SocketBuffer::new(vec![0u8; 65536]),
+        );
+        sock.listen(80).unwrap();
+        let mut sockets = SocketSet::new(vec![]);
+        let h = sockets.add(sock);
+        let mut sent = 0;
+        let mut buf = vec![0u8; 65536];
+        loop {
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(2), net.recv(&mut buf)).await
+            {
+                dev.rx.push_back(buf[..n].to_vec());
+            }
+            iface.poll(now(), &mut dev, &mut sockets);
+            let s = sockets.get_mut::<tcp::Socket>(h);
+            while s.can_recv() {
+                s.recv(|b| (b.len(), ())).unwrap();
+            }
+            if s.state() == tcp::State::CloseWait {
+                if sent < answer && s.can_send() {
+                    sent += s
+                        .send_slice(&vec![7u8; (answer - sent).min(16384)])
+                        .unwrap();
+                }
+                if sent == answer {
+                    s.close();
+                }
+            }
+            iface.poll(now(), &mut dev, &mut sockets);
+            while let Some(p) = dev.tx.pop_front() {
+                let _ = net.send(&p).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn half_closed_upload_receives_the_whole_answer() {
+        const ANSWER: usize = 2 * 1024 * 1024;
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        a.connect(b.local_addr().unwrap()).await.unwrap();
+        b.connect(a.local_addr().unwrap()).await.unwrap();
+        tokio::spawn(remote(b, ANSWER));
+        let ip = Ipv4Addr::new(10, 9, 0, 2);
+        let t = TunnelUser::spawn(Plain, a, ip, Ipv4Addr::new(10, 9, 0, 1), 1400)
+            .await
+            .unwrap();
+        let run = async {
+            let mut c = TcpStream::connect(t.socks).await.unwrap();
+            c.write_all(&[5, 1, 0, 5, 1, 0, 1, 10, 9, 0, 1, 0, 80])
+                .await
+                .unwrap();
+            let mut head = [0u8; 12];
+            c.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[3], 0, "SOCKS5 connect failed");
+            c.write_all(&[1u8; 100_000]).await.unwrap();
+            c.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got.len(), ANSWER);
+        };
+        tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect("transfer stalled");
+    }
 }
