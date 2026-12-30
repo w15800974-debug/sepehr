@@ -37,6 +37,52 @@ pub fn configure(cmd: &mut tokio::process::Command) {
     }
 }
 
+/// Windows has no `PR_SET_PDEATHSIG`: put a freshly spawned engine into a kill-on-close job so
+/// it cannot survive us (crash, Task Manager) and keep its port busy. No-op elsewhere.
+pub fn adopt(child: &tokio::process::Child) {
+    #[cfg(windows)]
+    if let (Some(job), Some(process)) = (kill_on_close_job(), child.raw_handle()) {
+        // SAFETY: both handles are valid; `process` stays owned by `child`.
+        unsafe {
+            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
+                job as _,
+                process as _,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = child;
+}
+
+/// One job per process. Its handle is never closed: Windows closes it when we exit, whatever the
+/// reason, and that kills every adopted process.
+#[cfg(windows)]
+fn kill_on_close_job() -> Option<usize> {
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *JOB.get_or_init(|| {
+        // SAFETY: anonymous job with default security; the info struct matches its class.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            (ok != 0).then_some(job as usize)
+        }
+    })
+}
+
 /// Same for `std::process::Command` (used by the helper).
 pub fn configure_std(cmd: &mut std::process::Command) {
     #[cfg(unix)]

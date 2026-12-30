@@ -243,6 +243,7 @@ impl Engine {
         let mut child = cmd
             .spawn()
             .map_err(|e| anyhow!("cannot start aether ({}): {e}", spec.bin.display()))?;
+        procguard::adopt(&child);
         let ready = Readiness::new();
         if let Some(o) = child.stdout.take() {
             drain_lines(o, ready.clone(), spec.port);

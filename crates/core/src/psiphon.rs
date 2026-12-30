@@ -480,6 +480,7 @@ impl Psiphon {
         let mut child = cmd
             .spawn()
             .map_err(|e| anyhow!("cannot start psiphon ({}): {e}", self.spec.bin.display()))?;
+        procguard::adopt(&child);
         if let Some(o) = child.stdout.take() {
             drain(o, self.shared.clone());
         }
