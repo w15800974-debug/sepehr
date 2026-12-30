@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux_main;
+#[cfg(any(windows, test))]
+mod relay;
 #[cfg(target_os = "linux")]
 mod tun;
 #[cfg(target_os = "linux")]
