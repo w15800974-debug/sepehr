@@ -730,6 +730,10 @@ async fn run_relay(
             }
         }
 
+        // Ingest first, so the pump below sees this iteration's data: the loop sleeps until the
+        // next event and must not leave received bytes waiting in a socket buffer.
+        iface.poll(SInstant::now(), &mut vdev, &mut sockets);
+
         // Pump active TCP flows between smoltcp and SOCKS5 channels.
         let mut dead_tcp = Vec::new();
         for (&key, flow) in &mut tcp_flows {
