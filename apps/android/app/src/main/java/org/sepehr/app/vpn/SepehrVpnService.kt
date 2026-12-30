@@ -63,6 +63,8 @@ class SepehrVpnService : VpnService() {
     @Volatile
     private var lastPhysicalNet: Network? = null
     @Volatile
+    private var lostAllNetworks = false
+    @Volatile
     private var lastNotifiedNetKey: String = ""
     @Volatile
     private var isUnderlyingMetered: Boolean = false
@@ -495,6 +497,7 @@ class SepehrVpnService : VpnService() {
                     onValidatedPhysicalNetwork(fbNet, fbCaps)
                 } else {
                     lastPhysicalNet = null
+                    lostAllNetworks = true
                     runCatching { setUnderlyingNetworks(null) }
                         .onFailure { e -> Log.w(TAG, "setUnderlyingNetworks(null) failed: ${e.message}") }
                     scheduleNetworkNotify("", true)
@@ -520,7 +523,9 @@ class SepehrVpnService : VpnService() {
                 .onFailure { e -> Log.w(TAG, "setUnderlyingNetworks failed: ${e.message}") }
         }
         val key = networkKeyFromCaps(network, caps)
-        val switched = prev != null && prev != network
+        // also after a total loss, so a waiting reconnect retries at once
+        val switched = (prev != null && prev != network) || lostAllNetworks
+        lostAllNetworks = false
         if (switched || key != lastNotifiedNetKey) {
             scheduleNetworkNotify(key, switched)
         }

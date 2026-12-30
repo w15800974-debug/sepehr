@@ -363,7 +363,7 @@ class AppBridge(
         }
         if (apks.isEmpty()) return Triple("", "", 0L)
         for (abi in Build.SUPPORTED_ABIS) {
-            val hit = apks.firstOrNull { it.name.contains(abi, ignoreCase = true) }
+            val hit = apks.firstOrNull { it.name.contains("$abi.", ignoreCase = true) || it.name.contains("$abi-", ignoreCase = true) }
             if (hit != null) return Triple(hit.name, hit.url, hit.size)
         }
         val universal = apks.firstOrNull { it.name.contains("universal", ignoreCase = true) } ?: apks.first()

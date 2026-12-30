@@ -6,7 +6,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val baseVersionCode = 1301
+val baseVersionCode = 1310
 
 android {
     namespace = "org.sepehr.app"

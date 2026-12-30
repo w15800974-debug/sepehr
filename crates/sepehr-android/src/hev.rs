@@ -282,18 +282,17 @@ impl HevRunner {
         #[cfg(target_os = "android")]
         {
             let prev = self.lifecycle_state.swap(HEV_STOPPED, Ordering::SeqCst);
-            let quit = if prev == HEV_RUNNING {
-                self.quit_fn
-            } else {
-                None
-            };
-            if let Some(q) = quit {
-                // SAFETY: `q` comes from a loaded shared library that stays resident.
-                unsafe { q() };
-            }
+            // `HEV_STOPPED` with an unfinished thread means `request_quit` already ran;
+            // its single signal can be lost before the C event loop is up, so keep signalling.
+            // In `HEV_INIT` the thread never enters the C code at all.
+            let quit = if prev == HEV_INIT { None } else { self.quit_fn };
             let (lock, cv) = &*self.finished;
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let (false, Some(q)) = (*done, quit) {
+                // SAFETY: `q` comes from a loaded shared library that stays resident.
+                unsafe { q() };
+            }
             while !*done {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {

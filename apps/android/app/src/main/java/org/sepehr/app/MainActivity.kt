@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -41,6 +42,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rootLayout: FrameLayout
     private lateinit var webView: WebView
     private lateinit var bridge: AppBridge
+    private var rendererGone = false
 
     private var pendingVpnAction: String? = null
     private var pendingVpnCallback: ((Boolean, String?) -> Unit)? = null
@@ -159,6 +161,20 @@ class MainActivity : AppCompatActivity() {
                 }
                 return true
             }
+
+            // Without this the system kills the whole process (and with it the VPN
+            // service) when it reclaims the WebView renderer in the background.
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: RenderProcessGoneDetail
+            ): Boolean {
+                rendererGone = true
+                bridge.shutdown()
+                rootLayout.removeView(view)
+                view.destroy()
+                recreate()
+                return true
+            }
         }
 
         bridge = AppBridge(this, webView)
@@ -169,6 +185,7 @@ class MainActivity : AppCompatActivity() {
         applySystemBarsTheme(false)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (rendererGone) return
                 webView.evaluateJavascript(
                     "window.__onAndroidBack ? window.__onAndroidBack() : false"
                 ) { res ->
@@ -188,7 +205,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun notifyWebViewResume() {
-        if (isDestroyed || isFinishing || !::webView.isInitialized) return
+        if (isDestroyed || isFinishing || rendererGone || !::webView.isInitialized) return
         webView.post {
             if (!isDestroyed && !isFinishing) {
                 webView.evaluateJavascript(
@@ -373,9 +390,11 @@ class MainActivity : AppCompatActivity() {
         pendingVpnCallback = null
         pendingVpnAction = null
         pendingNotifCallback = null
-        webView.removeJavascriptInterface("__SEPEHR_ANDROID_NATIVE__")
-        bridge.shutdown()
-        webView.destroy()
+        if (!rendererGone) {
+            webView.removeJavascriptInterface("__SEPEHR_ANDROID_NATIVE__")
+            bridge.shutdown()
+            webView.destroy()
+        }
         super.onDestroy()
     }
 
