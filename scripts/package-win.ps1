@@ -149,12 +149,30 @@ Section "Sepehr" SecMain
   SectionIn RO
   SetRegView 64
 
-  # Stop any running instance and clean stale TUN routes before overwriting binaries.
+  # Stop every Sepehr process (a running engine keeps its .exe locked), remove stale TUN routes
+  # and give the user back their own proxy settings.
   nsExec::ExecToStack 'taskkill /F /IM sepehr-desktop.exe'
+  Pop `$0
+  Pop `$1
+  nsExec::ExecToStack 'taskkill /F /IM sepehr.exe'
+  Pop `$0
+  Pop `$1
+  nsExec::ExecToStack 'taskkill /F /IM sepehr-helper.exe'
+  Pop `$0
+  Pop `$1
+  nsExec::ExecToStack 'taskkill /F /IM aether.exe'
+  Pop `$0
+  Pop `$1
+  nsExec::ExecToStack 'taskkill /F /IM psiphon-tunnel-core.exe'
   Pop `$0
   Pop `$1
   `${If} `${FileExists} "`$INSTDIR\sepehr-helper.exe"
     nsExec::ExecToStack '"`$INSTDIR\sepehr-helper.exe" cleanup'
+    Pop `$0
+    Pop `$1
+  `${EndIf}
+  `${If} `${FileExists} "`$INSTDIR\sepehr.exe"
+    nsExec::ExecToStack '"`$INSTDIR\sepehr.exe" disconnect'
     Pop `$0
     Pop `$1
   `${EndIf}
@@ -192,11 +210,30 @@ SectionEnd
 
 Section "Uninstall"
   SetRegView 64
+  # Stop every Sepehr process (a running engine keeps its .exe locked), remove stale TUN routes
+  # and give the user back their own proxy settings.
   nsExec::ExecToStack 'taskkill /F /IM sepehr-desktop.exe'
+  Pop `$0
+  Pop `$1
+  nsExec::ExecToStack 'taskkill /F /IM sepehr.exe'
+  Pop `$0
+  Pop `$1
+  nsExec::ExecToStack 'taskkill /F /IM sepehr-helper.exe'
+  Pop `$0
+  Pop `$1
+  nsExec::ExecToStack 'taskkill /F /IM aether.exe'
+  Pop `$0
+  Pop `$1
+  nsExec::ExecToStack 'taskkill /F /IM psiphon-tunnel-core.exe'
   Pop `$0
   Pop `$1
   `${If} `${FileExists} "`$INSTDIR\sepehr-helper.exe"
     nsExec::ExecToStack '"`$INSTDIR\sepehr-helper.exe" cleanup'
+    Pop `$0
+    Pop `$1
+  `${EndIf}
+  `${If} `${FileExists} "`$INSTDIR\sepehr.exe"
+    nsExec::ExecToStack '"`$INSTDIR\sepehr.exe" disconnect'
     Pop `$0
     Pop `$1
   `${EndIf}

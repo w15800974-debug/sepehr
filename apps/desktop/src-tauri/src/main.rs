@@ -985,26 +985,26 @@ async fn restart_app(handle: AppHandle) -> Result<(), String> {
         let nsis_marker = updates.join("pending-installer.path");
         let portable_marker = updates.join("pending-portable.path");
         if let Ok(inst_path) = std::fs::read_to_string(&nsis_marker) {
-            let inst_path = inst_path.trim().to_string();
-            let _ = std::fs::remove_file(&nsis_marker);
-            shutdown_async(&handle).await;
-            if std::path::Path::new(&inst_path).is_file() {
-                let mut c = std::process::Command::new(&inst_path);
-                c.arg("/S")
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                let _ = c.spawn();
+            let inst_path = std::path::PathBuf::from(inst_path.trim());
+            if inst_path.is_file() {
+                shutdown_async(&handle).await;
+                // interactive on purpose: a silent install would not bring the app back
+                sepehr_core::winnet::shell_execute(&inst_path)
+                    .map_err(|e| format!("cannot start the installer: {e}"))?;
+                let _ = std::fs::remove_file(&nsis_marker);
                 handle.exit(0);
                 return Ok(());
             }
+            let _ = std::fs::remove_file(&nsis_marker);
         }
         if let Ok(zip_path) = std::fs::read_to_string(&portable_marker) {
             let zip_path = zip_path.trim().to_string();
             let _ = std::fs::remove_file(&portable_marker);
             if std::path::Path::new(&zip_path).is_file() {
+                use std::os::windows::process::CommandExt;
+                // explorer needs the quotes around the path only, not around the whole switch
                 let _ = std::process::Command::new("explorer")
-                    .arg(format!("/select,{zip_path}"))
+                    .raw_arg(format!("/select,\"{zip_path}\""))
                     .spawn();
                 return Ok(());
             }

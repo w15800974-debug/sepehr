@@ -174,6 +174,33 @@ pub fn is_admin() -> bool {
     }
 }
 
+/// Start a program the way Explorer does, so a `requireAdministrator` manifest raises the UAC
+/// prompt. `CreateProcess` (`std::process::Command`) fails with error 740 for such programs.
+#[cfg(windows)]
+pub fn shell_execute(path: &std::path::Path) -> std::io::Result<()> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let verb = to_wide("open");
+    let file = to_wide(&path.to_string_lossy());
+    // SAFETY: null-terminated UTF-16 strings that live for the call; other pointers may be null.
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecuteW reports success with a value above 32
+    if rc as usize > 32 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Encode a Rust string as a null-terminated UTF-16 vector for Windows `*W` APIs.
 pub fn to_wide(s: &str) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
