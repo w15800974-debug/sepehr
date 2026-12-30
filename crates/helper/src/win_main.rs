@@ -227,7 +227,7 @@ fn run_serve(launch_path: &str) -> Result<()> {
             Request::Status => {
                 let g = tun.lock().unwrap_or_else(|e| e.into_inner());
                 let active = g.as_ref().is_some_and(WinTun::alive);
-                Response::data(json!({ "active": active }))
+                Response::data(json!({ "tun": g.is_some(), "relay_alive": active }))
             }
             Request::SetChain { chain } => {
                 let mut g = tun.lock().unwrap_or_else(|e| e.into_inner());

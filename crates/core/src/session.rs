@@ -494,6 +494,9 @@ fn reset_status(s: &mut Status, phase: Phase, message: &str) {
 
 async fn finish(nw: tokio::task::JoinHandle<()>, tx: &watch::Sender<Status>) {
     nw.abort();
+    // a connect cancelled half-way never reaches `teardown`
+    #[cfg(windows)]
+    crate::winnet::set_physical_if_index(0);
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     sysproxy::recover(false);
     publish(tx, |s| {
@@ -1285,7 +1288,7 @@ async fn monitor(
     let mut n = 0u64;
     let mut jitter = 0.0f64;
     let mut prev_ping = f64::NAN;
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut, unused_variables))]
+    #[cfg_attr(target_os = "android", allow(unused_mut, unused_variables))]
     let mut ike_down = 0u8;
     let _ = started;
     loop {
@@ -1375,7 +1378,7 @@ async fn monitor(
                 }
                 // TUN: hev-socks5-tunnel or the helper lease died -> do not claim "connected"
                 // IKEv2 is asked more often: a server that drops the SA quietly carries nothing
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 {
                     let ike_live = live.ws.as_ref().map(|w| w.ike).unwrap_or(false);
                     if live.tun && n.is_multiple_of(if ike_live { 2 } else { 3 }) {
