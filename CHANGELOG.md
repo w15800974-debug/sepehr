@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.13.1 — Windows TUN fixes
+
+### Fixed (Windows)
+* **Full-tunnel mode stopped with a Windows error dialog on PCs without the VC++ Redistributable.** Only the desktop app had the C runtime linked statically; `sepehr-helper.exe`, `sepehr.exe` and `aether.exe` needed `VCRUNTIME140.dll`. All binaries now link it statically and packaging refuses one that does not.
+* A helper that cannot start (UAC refused, blocked by antivirus, early exit) is reported inside the app instead of a system dialog followed by a 60 s wait.
+* **Reconnect loop right after the tunnel came up**: the physical route was looked up with a route query that answered with our own adapter.
+* A tunnel whose capture routes cannot be installed now fails instead of showing "connected"; a dead helper or relay is detected while connected.
+* TUN relay: event driven (throughput was limited by the Windows timer), TCP half-close, failed UDP flows are rebuilt, reader thread joined before the adapter is closed.
+* Kill switch: addresses added to the bypass list at run time are now permitted by the firewall too.
+* Aether and Psiphon no longer stay behind (holding their ports) after the app crashes or is killed.
+* The updater never started the installer (it needs elevation) and just closed the app; the portable ZIP is now selected correctly for paths with spaces.
+* Installer and uninstaller stop the helper and engines and restore the system proxy.
+
+### Security (Windows)
+* The elevated helper loads `wintun.dll` only from its own directory and exits if no client connects.
+
+### Build
+* Manual runs of the release workflow build packages with the version from `Cargo.toml`.
+
 ## 0.13.0 — Native Windows 10/11 (x64) Support & Linux IKEv2 Polish
 
 ### Fixed — Linux Windscribe IKEv2 Real-Log Issues

@@ -52,7 +52,10 @@ jobs:
           mkdir -p dist-in
           for b in sepehr sepehr-helper sepehr-desktop; do install -m755 "target/release/$b" "dist-in/$b"; done
       - name: Package (.tar.gz, .deb, .rpm, .AppImage, checksums, notices)
-        run: scripts/package.sh "${GITHUB_REF_NAME:-v0.0.0-dev}"
+        run: |
+          # a manual run is on a branch: take the version from Cargo.toml then
+          if [ "${GITHUB_REF_TYPE:-}" = tag ]; then v="$GITHUB_REF_NAME"; else v="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"; fi
+          scripts/package.sh "$v"
       - name: Smoke test the packages
         run: |
           dpkg-deb -I dist/*.deb | head -20
@@ -103,7 +106,7 @@ jobs:
       - name: Package (NSIS setup.exe + portable.zip)
         shell: pwsh
         run: |
-          $v = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.0.0-dev" }
+          $v = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v" + [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value }
           ./scripts/package-win.ps1 -Version $v
       - name: Smoke test Windows binaries and packages
         shell: pwsh
