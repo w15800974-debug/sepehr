@@ -1235,6 +1235,25 @@ async fn shutdown_async(app: &AppHandle) {
     }
 }
 
+#[cfg(unix)]
+async fn quit_on_signal(handle: AppHandle) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+        _ = hup.recv() => {}
+    }
+    shutdown_async(&handle).await;
+    handle.exit(0);
+}
+
 fn shutdown(app: &AppHandle) {
     tauri::async_runtime::block_on(shutdown_async(app));
 }
@@ -1566,6 +1585,10 @@ fn main() {
             });
             create_main(app.handle());
             tauri::async_runtime::spawn(tray_loop(app.handle().clone()));
+            // logout / shutdown / `kill`: without this the system proxy stays on,
+            // pointing at a dead port, until Sepehr is opened again
+            #[cfg(unix)]
+            tauri::async_runtime::spawn(quit_on_signal(app.handle().clone()));
             Ok(())
         })
         .on_window_event(|window, event| {

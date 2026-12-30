@@ -494,6 +494,8 @@ async fn connect(args: &[String]) -> Result<i32> {
                 tokio::select! {
                     _ = si.recv() => {},
                     _ = st.recv() => {},
+                    // closing the terminal must restore the system proxy too
+                    _ = hangup() => {},
                 }
                 return;
             }
@@ -1700,6 +1702,24 @@ async fn logs(args: &[String]) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// Resolves on SIGHUP; never when the signal is ignored (`nohup`).
+#[cfg(unix)]
+async fn hangup() {
+    // SAFETY: a null `act` only reads the current disposition into `old`.
+    let ignored = unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old) == 0
+            && old.sa_sigaction == libc::SIG_IGN
+    };
+    if !ignored {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+            s.recv().await;
+            return;
+        }
+    }
+    std::future::pending::<()>().await
 }
 
 #[cfg(test)]
