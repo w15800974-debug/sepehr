@@ -4,7 +4,8 @@
   "version": "0.13.0",
   "identifier": "org.sepehr.app",
   "build": {
-    "frontendDist": "../ui"
+    "frontendDist": "../ui",
+    "windows": { "staticVCRuntime": false }
   },
   "app": {
     "withGlobalTauri": true,

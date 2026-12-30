@@ -329,7 +329,7 @@ fn run_netsh(args: &[&str]) -> Result<()> {
     let mut c = Command::new("netsh");
     c.args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     sepehr_core::procguard::configure_std(&mut c);
     let out = c.output().context("cannot run netsh")?;
@@ -337,7 +337,12 @@ fn run_netsh(args: &[&str]) -> Result<()> {
         bail!(
             "netsh {} failed: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            format!(
+                "{} {}",
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+            .trim()
         );
     }
     Ok(())
@@ -346,16 +351,27 @@ fn run_netsh(args: &[&str]) -> Result<()> {
 fn configure_adapter(mtu: u32, dns_virtual: &str) -> Result<()> {
     let ip_s = WINTUN_IP.to_string();
     let mask = "255.254.0.0"; // /15
-    run_netsh(&[
+    let name_arg = format!("name={ADAPTER_NAME}");
+    let addr_arg = format!("addr={ip_s}");
+    let mask_arg = format!("mask={mask}");
+    let set_address = [
         "interface",
         "ipv4",
         "set",
         "address",
-        &format!("name={ADAPTER_NAME}"),
+        &name_arg,
         "source=static",
-        &format!("addr={ip_s}"),
-        &format!("mask={mask}"),
-    ])?;
+        &addr_arg,
+        &mask_arg,
+    ];
+    let mut tries = 0;
+    while let Err(e) = run_netsh(&set_address) {
+        tries += 1;
+        if tries >= 10 {
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
     let _ = run_netsh(&[
         "interface",
         "ipv4",
@@ -460,7 +476,8 @@ impl Device for VirtDev {
 
 struct TcpFlow {
     handle: SocketHandle,
-    to_proxy: mpsc::Sender<Vec<u8>>,
+    /// `None` once the application's FIN was passed on to the proxy.
+    to_proxy: Option<mpsc::Sender<Vec<u8>>>,
     from_proxy: mpsc::Receiver<Vec<u8>>,
     pending_tx: Vec<u8>,
     eof_in: bool,
@@ -525,7 +542,7 @@ async fn run_relay(
     let dev_rd = dev.clone();
     let stop_rd = stop.clone();
     let read_event_raw = dev.read_event as usize;
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         while !stop_rd.load(Ordering::Relaxed) {
             if let Some(pkt) = dev_rd.recv_packet() {
                 if pkt.len() >= 20 && (pkt[0] >> 4) == 4 {
@@ -559,6 +576,10 @@ async fn run_relay(
     let mut tcp_flows: HashMap<(Ipv4Addr, u16, Ipv4Addr, u16), TcpFlow> = HashMap::new();
     let mut udp_flows: HashMap<(Ipv4Addr, u16), UdpFlow> = HashMap::new();
     let mut last_gc = Instant::now();
+    // Proxy tasks wake the loop. A plain 1 ms sleep is ~15 ms on Windows, which capped every
+    // connection at a couple of MB/s and kept a core busy while idle.
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let mut woken_by: Option<Vec<u8>> = None;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -566,7 +587,9 @@ async fn run_relay(
         }
         // Drain packets coming from Wintun.
         for _ in 0..256 {
-            let Ok(pkt) = tun_rx.try_recv() else { break };
+            let Some(pkt) = woken_by.take().or_else(|| tun_rx.try_recv().ok()) else {
+                break;
+            };
             let ihl = ((pkt[0] & 0x0F) as usize) * 4;
             if ihl < 20 || pkt.len() < ihl {
                 continue;
@@ -587,6 +610,9 @@ async fn run_relay(
                     let tx = tcp::SocketBuffer::new(vec![0u8; TCP_BUF]);
                     let mut sock = tcp::Socket::new(rx, tx);
                     sock.set_ack_delay(Some(smoltcp::time::Duration::from_millis(1)));
+                    // reap half-open / vanished local peers
+                    sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
+                    sock.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
                     let listen_ep = IpEndpoint::new(IpAddress::Ipv4(dst_ip), dst_port);
                     if sock.listen(listen_ep).is_ok() {
                         let handle = sockets.add(sock);
@@ -594,7 +620,12 @@ async fn run_relay(
                         let (tx_p, from_proxy) = mpsc::channel::<Vec<u8>>(64);
                         let target =
                             Target::Ip(SocketAddr::V4(SocketAddrV4::new(dst_ip, dst_port)));
+                        let wake_up = wake.clone();
+                        let wake_down = wake.clone();
                         tokio::spawn(async move {
+                            // wakes the loop when `tx_p` is dropped by any exit path below
+                            let _wake = WakeOnDrop(wake_down.clone());
+                            let tx_p = tx_p;
                             let Ok(stream) =
                                 socks::connect_via(relay_socks, &target, Duration::from_secs(8))
                                     .await
@@ -605,6 +636,7 @@ async fn run_relay(
                             let (mut sr, mut sw) = stream.into_split();
                             let up = tokio::spawn(async move {
                                 while let Some(chunk) = rx_p.recv().await {
+                                    wake_up.notify_one();
                                     if sw.write_all(&chunk).await.is_err() {
                                         break;
                                     }
@@ -619,16 +651,20 @@ async fn run_relay(
                                         if tx_p.send(buf[..n].to_vec()).await.is_err() {
                                             break;
                                         }
+                                        wake_down.notify_one();
                                     }
                                 }
                             }
-                            up.abort();
+                            // the server finished sending: the application may still upload
+                            drop(tx_p);
+                            wake_down.notify_one();
+                            let _ = up.await;
                         });
                         tcp_flows.insert(
                             key,
                             TcpFlow {
                                 handle,
-                                to_proxy,
+                                to_proxy: Some(to_proxy),
                                 from_proxy,
                                 pending_tx: Vec::new(),
                                 eof_in: false,
@@ -643,6 +679,10 @@ async fn run_relay(
                 let dst_port = u16::from_be_bytes([body[2], body[3]]);
                 let payload = body[8..].to_vec();
                 let ukey = (src_ip, src_port);
+                // a flow whose association failed or idled out must be rebuilt, not reused
+                if udp_flows.get(&ukey).is_some_and(|f| f.tx.is_closed()) {
+                    udp_flows.remove(&ukey);
+                }
                 if !udp_flows.contains_key(&ukey) && udp_flows.len() < MAX_UDP_FLOWS {
                     let (utx, mut urx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(64);
                     let dev_u = dev.clone();
@@ -694,31 +734,44 @@ async fn run_relay(
         let mut dead_tcp = Vec::new();
         for (&key, flow) in &mut tcp_flows {
             let sock = sockets.get_mut::<tcp::Socket>(flow.handle);
-            if sock.can_recv() && !flow.eof_in {
+            while sock.can_recv() && !flow.eof_in {
+                let Some(to_proxy) = flow.to_proxy.as_ref() else {
+                    break;
+                };
                 let got = sock.recv(|data| {
-                    if data.is_empty() {
-                        return (0, None);
-                    }
                     let take = data.len().min(32 * 1024);
-                    match flow.to_proxy.try_send(data[..take].to_vec()) {
-                        Ok(()) => (take, None),
-                        Err(mpsc::error::TrySendError::Full(_)) => (0, None),
-                        Err(mpsc::error::TrySendError::Closed(_)) => (take, Some(())),
+                    match to_proxy.try_send(data[..take].to_vec()) {
+                        Ok(()) => (take, (take, false)),
+                        Err(mpsc::error::TrySendError::Full(_)) => (0, (0, false)),
+                        Err(mpsc::error::TrySendError::Closed(_)) => (take, (take, true)),
                     }
                 });
-                if matches!(got, Ok(Some(()))) {
-                    flow.eof_in = true;
+                match got {
+                    Ok((_, true)) => flow.eof_in = true,
+                    Ok((n, false)) if n > 0 => {}
+                    _ => break,
                 }
             }
+            // the application sent FIN and everything was forwarded: half-close upstream
+            if !sock.can_recv() && sock.state() == tcp::State::CloseWait {
+                flow.to_proxy = None;
+            }
             if !flow.eof_out {
-                if flow.pending_tx.is_empty() {
+                while flow.pending_tx.is_empty() {
                     match flow.from_proxy.try_recv() {
                         Ok(b) => flow.pending_tx = b,
                         Err(mpsc::error::TryRecvError::Disconnected) => {
                             flow.eof_out = true;
                             sock.close();
+                            flow.eof_out = true;
+                            break;
                         }
-                        Err(mpsc::error::TryRecvError::Empty) => {}
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                    }
+                    if sock.can_send() {
+                        if let Ok(sent) = sock.send_slice(&flow.pending_tx) {
+                            flow.pending_tx.drain(..sent);
+                        }
                     }
                 }
                 if !flow.pending_tx.is_empty() && sock.can_send() {
@@ -749,7 +802,32 @@ async fn run_relay(
             last_gc = Instant::now();
             udp_flows.retain(|_, f| f.last_seen.elapsed() < Duration::from_secs(60));
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        if !tun_rx.is_empty() {
+            tokio::task::yield_now().await;
+            continue;
+        }
+        let delay = iface
+            .poll_delay(SInstant::now(), &sockets)
+            .map_or(50_000, |d| d.total_micros())
+            .clamp(1_000, 50_000);
+        tokio::select! {
+            pkt = tun_rx.recv() => woken_by = pkt,
+            _ = wake.notified() => {}
+            _ = tokio::time::sleep(Duration::from_micros(delay)) => {}
+        }
+    }
+    // Unblock and join the reader before the adapter is closed, so an immediate reconnect
+    // cannot race the previous session for the same adapter GUID.
+    stop.store(true, Ordering::SeqCst);
+    drop(tun_rx);
+    let _ = reader.join();
+}
+
+struct WakeOnDrop(Arc<tokio::sync::Notify>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
     }
 }
 
@@ -800,7 +878,18 @@ impl WinTun {
             (Ipv4Addr::new(0, 0, 0, 0), 1u8),
             (Ipv4Addr::new(128, 0, 0, 0), 1u8),
         ] {
-            if add_route(pfx, len, Ipv4Addr::UNSPECIFIED, dev.if_index, 1) {
+            if !add_route(pfx, len, Ipv4Addr::UNSPECIFIED, dev.if_index, 1) {
+                // Without the capture routes "connected" would silently leak everything.
+                for r in &added {
+                    if let (Ok(pf), Ok(gw)) =
+                        (r.prefix.parse::<Ipv4Addr>(), r.gateway.parse::<Ipv4Addr>())
+                    {
+                        del_route(pf, r.prefix_len, gw, r.if_index);
+                    }
+                }
+                let _ = std::fs::remove_file(state_path());
+                bail!("cannot install the {pfx}/{len} route into the tunnel");
+            } else {
                 added.push(RouteEntry {
                     prefix: pfx.to_string(),
                     prefix_len: len,
@@ -871,9 +960,14 @@ impl WinTun {
         let mut changed = false;
         for s in ips {
             if let Ok(ip) = s.parse::<Ipv4Addr>() {
+                let prefix = ip.to_string();
                 if !ip.is_loopback()
                     && !ip.is_unspecified()
                     && !ip.is_multicast()
+                    && !self
+                        .routes
+                        .iter()
+                        .any(|r| r.prefix == prefix && r.prefix_len == 32)
                     && add_route(ip, 32, self.phys.gateway, self.phys.if_index, 5)
                 {
                     self.routes.push(RouteEntry {
@@ -882,6 +976,10 @@ impl WinTun {
                         gateway: self.phys.gateway.to_string(),
                         if_index: self.phys.if_index,
                     });
+                    // the kill switch must let this address out on the physical NIC too
+                    if let Some(wfp) = self.wfp.as_mut() {
+                        let _ = wfp.permit_ip(ip);
+                    }
                     changed = true;
                 }
             }

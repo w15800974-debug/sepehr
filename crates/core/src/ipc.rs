@@ -291,11 +291,58 @@ fn rand_hex16() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Handle of the launched helper process (closed on drop).
 #[cfg(windows)]
-fn launch_elevated_helper(bin: &Path, launch_file: &Path) -> Result<()> {
+struct HelperProcess(isize);
+
+#[cfg(windows)]
+impl HelperProcess {
+    /// `Some(code)` once the process has exited.
+    fn exit_code(&self) -> Option<u32> {
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+        if self.0 == 0 {
+            return None;
+        }
+        let h = self.0 as windows_sys::Win32::Foundation::HANDLE;
+        let mut code = 0u32;
+        // SAFETY: `h` is a live process handle owned by this value.
+        unsafe {
+            (WaitForSingleObject(h, 0) == 0 && GetExitCodeProcess(h, &mut code) != 0)
+                .then_some(code)
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HelperProcess {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: the handle is owned and closed exactly once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as _) };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn helper_exit_message(code: u32) -> String {
+    // STATUS_DLL_NOT_FOUND, STATUS_ENTRYPOINT_NOT_FOUND, STATUS_INVALID_IMAGE_FORMAT
+    let hint = match code {
+        0xC000_0135 | 0xC000_0139 | 0xC000_007B => {
+            " - a Windows system library is missing or damaged"
+        }
+        _ => " - an antivirus may have blocked it",
+    };
+    format!("sepehr-helper.exe exited before it was ready (code 0x{code:08X}){hint}")
+}
+
+#[cfg(windows)]
+fn launch_elevated_helper(bin: &Path, launch_file: &Path) -> Result<HelperProcess> {
     use crate::winnet::{is_admin, to_wide};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
 
     let verb = to_wide(if is_admin() { "open" } else { "runas" });
     let file = to_wide(&bin.to_string_lossy());
@@ -305,7 +352,8 @@ fn launch_elevated_helper(bin: &Path, launch_file: &Path) -> Result<()> {
     ));
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = 0x0000_0040; // SEE_MASK_NOCLOSEPROCESS
+    // NO_UI: report failures to our own UI instead of a modal Windows error box.
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
     info.lpVerb = verb.as_ptr();
     info.lpFile = file.as_ptr();
     info.lpParameters = params.as_ptr();
@@ -313,14 +361,14 @@ fn launch_elevated_helper(bin: &Path, launch_file: &Path) -> Result<()> {
     // SAFETY: valid null-terminated UTF-16 pointers live for the call.
     let ok = unsafe { ShellExecuteExW(&mut info) };
     if ok == 0 {
-        return Err(anyhow!(
-            "administrator elevation (UAC) was cancelled or failed"
-        ));
+        let err = std::io::Error::last_os_error();
+        // ERROR_CANCELLED: the user answered "No" to the UAC prompt.
+        if err.raw_os_error() == Some(1223) {
+            return Err(anyhow!("administrator elevation (UAC) was cancelled"));
+        }
+        return Err(anyhow!("could not start sepehr-helper.exe: {err}"));
     }
-    if !info.hProcess.is_null() {
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(info.hProcess) };
-    }
-    Ok(())
+    Ok(HelperProcess(info.hProcess as isize))
 }
 
 impl Client {
@@ -380,23 +428,38 @@ impl Client {
             "pipe": pipe_path,
             "token": token,
             "parent_pid": std::process::id(),
-            "app_dir": bin.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         });
         crate::paths::write_private(&launch_file, &serde_json::to_vec(&payload)?)?;
         crate::log::info("helper", "starting elevated sepehr-helper.exe (UAC)");
-        if let Err(e) = launch_elevated_helper(&bin, &launch_file) {
-            let _ = std::fs::remove_file(&launch_file);
-            return Err(e);
-        }
+        // ShellExecuteExW blocks while the UAC prompt is open: keep it off the async workers.
+        let launched = {
+            let (bin, launch_file) = (bin.clone(), launch_file.clone());
+            tokio::task::spawn_blocking(move || launch_elevated_helper(&bin, &launch_file))
+                .await
+                .map_err(|e| anyhow!("helper launch task failed: {e}"))
+                .and_then(|r| r)
+        };
+        let process = match launched {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = std::fs::remove_file(&launch_file);
+                return Err(e);
+            }
+        };
+        let mut failure = anyhow!("timed out waiting for sepehr-helper.exe");
         for _ in 0..240 {
             if let Ok(c) = Self::connect_pipe(&pipe_path, &token).await {
                 let _ = std::fs::remove_file(&launch_file);
                 return Ok(c);
             }
+            if let Some(code) = process.exit_code() {
+                failure = anyhow!(helper_exit_message(code));
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
         let _ = std::fs::remove_file(&launch_file);
-        Err(anyhow!("timed out waiting for sepehr-helper.exe"))
+        Err(failure)
     }
 
     /// Connect to a running helper (systemd socket activation or an earlier

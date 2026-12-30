@@ -33,6 +33,14 @@ foreach ($f in $RequiredBins) {
     }
 }
 
+# Regression guard: no shipped executable may need the VC++ Redistributable.
+foreach ($f in ($RequiredBins | Where-Object { $_ -like "*.exe" })) {
+    $ascii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes((Join-Path $In $f)))
+    if ($ascii -match "(?i)VCRUNTIME140(_1)?\.dll\x00") {
+        throw "$f imports VCRUNTIME140.dll (the static CRT flag was not applied)"
+    }
+}
+
 # Generate THIRD_PARTY_NOTICES.md (UTF-8 without BOM)
 $NoticesPath = Join-Path $Build "THIRD_PARTY_NOTICES.md"
 $env:PYTHONIOENCODING = "utf-8"

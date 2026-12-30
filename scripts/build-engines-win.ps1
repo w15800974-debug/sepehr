@@ -33,12 +33,15 @@ try {
     Assert-ExitCode "git rev-parse Aether"
     [System.IO.File]::WriteAllText((Join-Path $Out "aether.commit"), "$AetherHead`n", [System.Text.UTF8Encoding]::new($false))
 
+    # Static CRT: aether.exe must run without the VC++ Redistributable.
+    $env:RUSTFLAGS = "-C target-feature=+crt-static"
     Push-Location (Join-Path $AetherRepo "aether")
     try {
         cargo build --release --locked
         Assert-ExitCode "cargo build aether"
     } finally {
         Pop-Location
+        Remove-Item Env:\RUSTFLAGS -ErrorAction SilentlyContinue
     }
     Copy-Item -Force (Join-Path $AetherRepo "aether\target\release\aether.exe") (Join-Path $Out "aether.exe")
     if (Test-Path (Join-Path $AetherRepo "LICENSE")) {

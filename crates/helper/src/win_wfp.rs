@@ -56,6 +56,7 @@ pub struct WfpGuard {
     engine: *mut c_void,
     wintun_luid: u64,
     quic_filter_id: Option<u64>,
+    kill_switch: bool,
 }
 
 // SAFETY: WFP engine handles are thread-safe kernel handles released once in Drop.
@@ -243,6 +244,7 @@ impl WfpGuard {
             engine,
             wintun_luid,
             quic_filter_id: None,
+            kill_switch,
         };
 
         let tx_rc = unsafe { FwpmTransactionBegin0(engine, 0) };
@@ -453,6 +455,31 @@ impl WfpGuard {
                 Err(e)
             }
         }
+    }
+
+    /// Let one more bypass address (DNS-learned direct domain) through the kill switch.
+    pub fn permit_ip(&mut self, ip: Ipv4Addr) -> Result<()> {
+        if !self.kill_switch {
+            return Ok(());
+        }
+        let name = wide("Sepehr Permit Bypass IP");
+        let mut mask = FWP_V4_ADDR_AND_MASK {
+            addr: u32::from(ip),
+            mask: u32::MAX,
+        };
+        let conds = [cond_v4_mask(&mut mask)];
+        // SAFETY: `mask` and `name` outlive the call; the engine handle is open.
+        unsafe {
+            add_filter(
+                self.engine,
+                &name,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                FWP_ACTION_PERMIT,
+                8,
+                &conds,
+            )?;
+        }
+        Ok(())
     }
 
     /// Dynamically enable or remove the QUIC UDP/443 reject rule without disturbing the tunnel.

@@ -26,54 +26,56 @@ pub struct PhysicalRoute {
     pub gateway: Ipv4Addr,
 }
 
-/// Query Windows for the best non-Wintun IPv4 default route (via `GetBestRoute2` / `GetBestInterface`).
+/// The physical default route: the cheapest connected `0.0.0.0/0` entry.
+///
+/// A "best route to 1.1.1.1" query is wrong here: once our two `/1` capture routes are in place
+/// it answers with the Wintun adapter, so `netwatch` saw the network "change" as soon as the
+/// tunnel came up and reconnected forever. Sepehr never installs a `/0`, so the table is stable.
+#[cfg(windows)]
 pub fn physical_route() -> Option<PhysicalRoute> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2};
-    use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_INET,
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry, InitializeIpInterfaceEntry,
+        MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
     };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
 
-    // Query route to a public IPv4 address (Cloudflare 1.1.1.1).
-    let mut dst: SOCKADDR_INET = unsafe { std::mem::zeroed() };
-    dst.Ipv4 = SOCKADDR_IN {
-        sin_family: AF_INET,
-        sin_port: 0,
-        sin_addr: IN_ADDR {
-            S_un: IN_ADDR_0 {
-                S_addr: u32::from_ne_bytes([1, 1, 1, 1]),
-            },
-        },
-        sin_zero: [0; 8],
-    };
-    let mut row: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
-    let mut best_src: SOCKADDR_INET = unsafe { std::mem::zeroed() };
-    // SAFETY: valid initialized structs passed to GetBestRoute2.
-    let status = unsafe {
-        GetBestRoute2(
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            &dst,
-            0,
-            &mut row,
-            &mut best_src,
-        )
-    };
-    if status != 0 || row.InterfaceIndex == 0 {
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    // SAFETY: on success `table` points to an allocation released with FreeMibTable below.
+    if unsafe { GetIpForwardTable2(AF_INET, &mut table) } != 0 || table.is_null() {
         return None;
     }
-    let gw_bytes = unsafe { row.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes() };
-    let gw = Ipv4Addr::from(gw_bytes);
-    // Avoid picking our own Wintun subnet (`198.18.0.0/15`).
-    let src_bytes = unsafe { best_src.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes() };
-    let src_ip = Ipv4Addr::from(src_bytes);
-    if src_ip.octets()[0] == 198 && (src_ip.octets()[1] == 18 || src_ip.octets()[1] == 19) {
-        return None;
+    // SAFETY: the table holds `NumEntries` contiguous rows.
+    let rows = unsafe {
+        std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+    };
+    let mut best: Option<(u64, PhysicalRoute)> = None;
+    for row in rows {
+        if row.DestinationPrefix.PrefixLength != 0 || row.InterfaceIndex == 0 {
+            continue;
+        }
+        let mut iface: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+        // SAFETY: initialized row, identified by family + interface index.
+        unsafe { InitializeIpInterfaceEntry(&mut iface) };
+        iface.Family = AF_INET;
+        iface.InterfaceIndex = row.InterfaceIndex;
+        if unsafe { GetIpInterfaceEntry(&mut iface) } != 0 || !iface.Connected {
+            continue;
+        }
+        let gw_bytes = unsafe { row.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes() };
+        let metric = u64::from(row.Metric) + u64::from(iface.Metric);
+        if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+            best = Some((
+                metric,
+                PhysicalRoute {
+                    if_index: row.InterfaceIndex,
+                    gateway: Ipv4Addr::from(gw_bytes),
+                },
+            ));
+        }
     }
-    Some(PhysicalRoute {
-        if_index: row.InterfaceIndex,
-        gateway: gw,
-    })
+    // SAFETY: releases the allocation made by GetIpForwardTable2.
+    unsafe { FreeMibTable(table.cast()) };
+    best.map(|(_, r)| r)
 }
 
 /// Stable fingerprint of the physical default route for `netwatch`.

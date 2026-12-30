@@ -14,7 +14,7 @@ use sepehr_core::ipc::{Request, Response};
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
@@ -31,7 +31,6 @@ struct LaunchSpec {
     pipe: String,
     token: String,
     parent_pid: u32,
-    app_dir: String,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -109,14 +108,12 @@ fn run_serve(launch_path: &str) -> Result<()> {
     // Delete the launch file immediately so the secret token never lingers on disk.
     let _ = std::fs::remove_file(launch_path);
     let spec: LaunchSpec = serde_json::from_str(&raw)?;
-    let app_dir = if !spec.app_dir.is_empty() {
-        PathBuf::from(&spec.app_dir)
-    } else {
-        std::env::current_exe()?
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .to_path_buf()
-    };
+    // Only our own directory: the launch file is written by an unprivileged process and must
+    // not be able to choose where this elevated process loads wintun.dll from.
+    let app_dir = std::env::current_exe()?
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
 
     let tun: Arc<Mutex<Option<WinTun>>> = Arc::new(Mutex::new(None));
 
@@ -142,6 +139,17 @@ fn run_serve(launch_path: &str) -> Result<()> {
     }
 
     let pipe_h = create_secure_pipe(&spec.pipe)?;
+    // A client that gave up never connects: do not linger as an elevated process forever.
+    let authenticated = Arc::new(AtomicBool::new(false));
+    {
+        let authenticated = authenticated.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(90));
+            if !authenticated.load(Ordering::SeqCst) {
+                std::process::exit(0);
+            }
+        });
+    }
     let connected = unsafe { ConnectNamedPipe(pipe_h, std::ptr::null_mut()) };
     if connected == 0 {
         let err = std::io::Error::last_os_error();
@@ -174,6 +182,7 @@ fn run_serve(launch_path: &str) -> Result<()> {
         let _ = write_resp(&mut writer, &Response::err("unauthorized"));
         return Ok(());
     }
+    authenticated.store(true, Ordering::SeqCst);
     let _ = write_resp(&mut writer, &Response::ok());
 
     loop {

@@ -1,0 +1,5 @@
+# Windows: link the Visual C++ runtime statically into EVERY binary. tauri-build only does
+# that for the desktop app, so on a PC without the VC++ Redistributable the app started but
+# sepehr-helper.exe / sepehr.exe died with a "VCRUNTIME140.dll was not found" system dialog.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
