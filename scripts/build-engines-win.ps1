@@ -1,5 +1,5 @@
 # Builds / fetches the Windows x64 third-party engines into $env:OUT (default dist-in\):
-#   aether.exe              (Rust, CluvexStudio/Aether v2.4.0 + vendored quiche)
+#   aether.exe              (Rust, CluvexStudio/Aether v2.5.0 + vendored quiche)
 #   psiphon-tunnel-core.exe (Go, ConsoleClient, shirokhorshid branch, pinned commit)
 #   wintun.dll              (Wintun 0.14.1 amd64 signed binary, SHA-256 verified)
 $ErrorActionPreference = "Stop"
@@ -8,8 +8,8 @@ $Out = if ($env:OUT) { $env:OUT } else { Join-Path (Get-Location) "dist-in" }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
 
-$AetherTag = if ($env:AETHER_TAG) { $env:AETHER_TAG } else { "v2.4.0" }
-$PsiphonCommit = if ($env:PSIPHON_COMMIT) { $env:PSIPHON_COMMIT } else { "83aa73b9b982e7421e00117f5b0c5aceb5dda452" }
+$AetherTag = if ($env:AETHER_TAG) { $env:AETHER_TAG } else { "v2.5.0" }
+$PsiphonCommit = if ($env:PSIPHON_COMMIT) { $env:PSIPHON_COMMIT } else { "2956a96b56fe09b99e72a8eb4bed3e79d29e3543" }
 $WintunUrl = "https://www.wintun.net/builds/wintun-0.14.1.zip"
 $WintunSha256 = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
 

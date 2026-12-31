@@ -1,7 +1,7 @@
 //! Engine output → censorship symptoms, and the readiness record of one
 //! engine process.
 //!
-//! Core 2.4.0 binds its SOCKS5 port immediately but only *serves* it once a
+//! The core binds its SOCKS5 port immediately but only *serves* it once a
 //! tunnel is validated (it prints `socks5 server listening on`). A bare TCP
 //! connect therefore lies; readiness here means "the engine said it serves"
 //! AND "a real SOCKS5 greeting succeeded" (see `engine::wait_ready`).
@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const SERVING_MARK: &str = "socks5 server listening on";
+
+/// What Aether 2.5 prints instead when Psiphon alone serves the port.
+pub const PSIPHON_SERVING_MARK: &str = "leaves through psiphon";
 
 pub const S_UDP_SILENT: u32 = 1;
 pub const S_TLS_RESET: u32 = 1 << 1;
@@ -133,7 +136,7 @@ impl Readiness {
 
     /// Fed with **every** engine output line.
     pub fn ingest(&self, line: &str) {
-        if line.contains(SERVING_MARK) {
+        if line.contains(SERVING_MARK) || line.contains(PSIPHON_SERVING_MARK) {
             let _ = self.serving_at_ms.compare_exchange(
                 0,
                 now_ms(),

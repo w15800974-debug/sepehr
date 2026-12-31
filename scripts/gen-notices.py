@@ -2,7 +2,7 @@
 """THIRD_PARTY_NOTICES.md: engines (pinned commits) + every Rust crate with its license (cargo metadata)."""
 import json, os, subprocess, sys, pathlib
 inp = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path("dist-in")
-aether_ver = os.environ.get("AETHER_TAG", "v2.4.0").lstrip("v")
+aether_ver = os.environ.get("AETHER_TAG", "v2.5.0").lstrip("v")
 def commit(n):
     p = inp / n
     return p.read_text(encoding="utf-8").strip() if p.exists() else "unknown"

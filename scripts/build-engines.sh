@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Builds the three third-party engines from source into $OUT (default dist-in/):
-#   aether (Rust, CluvexStudio/Aether v2.4.0 + vendored quiche), psiphon-tunnel-core (Go, ConsoleClient,
+#   aether (Rust, CluvexStudio/Aether v2.5.0 + vendored quiche), psiphon-tunnel-core (Go, ConsoleClient,
 #   shirokhorshid branch, static), hev-socks5-tunnel (C, TUN -> SOCKS5 relay).
 set -euo pipefail
 OUT="${OUT:-$PWD/dist-in}"; mkdir -p "$OUT"
-AETHER_TAG="${AETHER_TAG:-v2.4.0}"
-PSIPHON_COMMIT="${PSIPHON_COMMIT:-83aa73b9b982e7421e00117f5b0c5aceb5dda452}"
+AETHER_TAG="${AETHER_TAG:-v2.5.0}"
+PSIPHON_COMMIT="${PSIPHON_COMMIT:-2956a96b56fe09b99e72a8eb4bed3e79d29e3543}"
 HEV_TAG="${HEV_TAG:-2.20.0}"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 

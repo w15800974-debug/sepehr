@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the four Android native binaries/libraries into apps/android/app/src/main/jniLibs/<abi>/:
-#   1. libaether.so           (Rust, CluvexStudio/Aether v2.4.0, PIE executable for nativeLibraryDir)
+#   1. libaether.so           (Rust, CluvexStudio/Aether v2.5.0, PIE executable for nativeLibraryDir)
 #   2. libpsiphon.so          (Go CGO + NDK clang, CluvexStudio/psiphon-tunnel-core ConsoleClient)
 #   3. libhev_socks5_tunnel.so (C, heiher/hev-socks5-tunnel v2.20.0, shared library with C symbols)
 #   4. libsepehr_android.so   (Rust, crates/sepehr-android cdylib JNI bridge)
@@ -10,8 +10,8 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 JNI_DIR="${JNI_DIR:-$ROOT_DIR/apps/android/app/src/main/jniLibs}"
 OUT_META="${OUT_META:-$ROOT_DIR/dist-in}"
 
-AETHER_TAG="${AETHER_TAG:-v2.4.0}"
-PSIPHON_COMMIT="${PSIPHON_COMMIT:-83aa73b9b982e7421e00117f5b0c5aceb5dda452}"
+AETHER_TAG="${AETHER_TAG:-v2.5.0}"
+PSIPHON_COMMIT="${PSIPHON_COMMIT:-2956a96b56fe09b99e72a8eb4bed3e79d29e3543}"
 HEV_TAG="${HEV_TAG:-2.20.0}"
 
 NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
