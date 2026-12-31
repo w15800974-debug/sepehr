@@ -30,7 +30,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 /// A live server opening the connection to the destination. Running out is the destination's
 /// fault: it must not move on to the next server.
 const OPEN_TIMEOUT: Duration = if cfg!(test) {
-    Duration::from_millis(500)
+    // above the ~2 s Windows takes to refuse a connection to a closed loopback port
+    Duration::from_secs(5)
 } else {
     Duration::from_secs(15)
 };
