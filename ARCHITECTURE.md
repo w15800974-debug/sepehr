@@ -75,7 +75,7 @@ One `Health` object is shared by the bridges and whichever Psiphon instance exis
 ## Known limits (v0.3.0)
 x86_64 only; the AppImage depends on the host WebKitGTK. Domain bypass in TUN mode trusts the shim's (tunnelled) DNS answer for Iranian domains, so
 CDN addresses shared with foreign sites can become direct for 15 minutes. `sepehr bypass` in TUN mode needs `sg` and membership of the group `sepehr`.
-`netwatch.rs` is event-driven where possible (`ip monitor`, logind `PrepareForSleep` via `busctl`) with route + clock polling as the fallback.
+`netwatch.rs` is event-driven where possible (`ip monitor`, logind `PrepareForSleep` via `gdbus`, which needs no root) with route + clock polling as the fallback.
 
 ## v0.4.0: Windscribe
 

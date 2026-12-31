@@ -422,19 +422,35 @@ fn write_backup(b: &Backup) -> Result<()> {
     Ok(())
 }
 
+/// What to remember as the user's own settings: those of a backup that could not be restored
+/// (for the same desktop), otherwise what is configured now.
+fn original_values(stale: Option<Backup>, desktop: Desktop, current: Vec<Entry>) -> Vec<Entry> {
+    match stale {
+        Some(b) if b.desktop == desktop => b.entries,
+        _ => current,
+    }
+}
+
 /// Turn the system proxy on. Returns a human description of what was done.
 pub fn apply(host: &str, http_port: u16, socks_port: u16) -> Result<String> {
     #[cfg(windows)]
     let _g = WIN_PROXY_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let _lock = FileLock::acquire()?;
-    // never overwrite an existing backup: it holds the user's real settings
-    if paths::sysproxy_backup().exists() {
-        let _ = restore_unlocked();
-    }
+    // never overwrite an existing backup: it holds the user's real settings. If they cannot be
+    // put back now, what the desktop reports is (partly) our own proxy - keep the old originals.
+    let stale: Option<Backup> = if paths::sysproxy_backup().exists() && restore_unlocked().is_err()
+    {
+        std::fs::read(paths::sysproxy_backup())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+    } else {
+        None
+    };
     #[cfg(windows)]
     {
         let _ = socks_port;
-        let prev = win::backup_current()?;
+        let mut prev = win::backup_current()?;
+        prev.entries = original_values(stale, Desktop::Windows, prev.entries);
         write_backup(&prev)?;
         if let Err(e) = win::apply_proxy(host, http_port) {
             let _ = restore_unlocked();
@@ -461,7 +477,7 @@ pub fn apply(host: &str, http_port: u16, socks_port: u16) -> Result<String> {
             write_backup(&Backup {
                 desktop: Desktop::Gnome,
                 kde_tool: String::new(),
-                entries: prev,
+                entries: original_values(stale, Desktop::Gnome, prev),
             })?;
             for e in &wanted {
                 let v = e.value.clone().unwrap_or_default();
@@ -491,7 +507,7 @@ pub fn apply(host: &str, http_port: u16, socks_port: u16) -> Result<String> {
             write_backup(&Backup {
                 desktop: Desktop::Kde,
                 kde_tool: w.into(),
-                entries: prev,
+                entries: original_values(stale, Desktop::Kde, prev),
             })?;
             for e in &wanted {
                 let v = e.value.clone().unwrap_or_default();
@@ -651,6 +667,33 @@ pub fn env_exports(host: &str, http_port: u16, socks_port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unrestored_backup_keeps_the_users_own_values() {
+        let entry = |v: &str| Entry {
+            scope: "s".into(),
+            key: "mode".into(),
+            value: Some(v.into()),
+        };
+        let stale = |desktop| {
+            Some(Backup {
+                desktop,
+                kde_tool: String::new(),
+                entries: vec![entry("'none'")],
+            })
+        };
+        let now = vec![entry("'manual'")];
+        let gnome = Desktop::Gnome;
+        assert_eq!(
+            original_values(stale(gnome), gnome, now.clone()),
+            vec![entry("'none'")]
+        );
+        assert_eq!(
+            original_values(stale(Desktop::Kde), gnome, now.clone()),
+            now
+        );
+        assert_eq!(original_values(None, gnome, now.clone()), now);
+    }
 
     #[test]
     fn gnome_values_are_valid_gvariant() {

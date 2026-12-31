@@ -25,6 +25,17 @@ use tokio::sync::{watch, Mutex};
 
 const TAG: &str = "bridge-server";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// TCP + SSH handshake and login.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// A live server opening the connection to the destination. Running out is the destination's
+/// fault: it must not move on to the next server.
+const OPEN_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(15)
+};
+/// Everything one server may take for one connection.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(40);
 pub const MAX_SERVERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -271,7 +282,11 @@ async fn socks5_dial<S: Stream>(mut c: S, s: &Server, host: &str, port: u16) -> 
     req.extend(socks_addr(host, port));
     c.write_all(&req).await.map_err(io)?;
     let mut h = [0u8; 4];
-    c.read_exact(&mut h).await.map_err(io)?;
+    // the greeting above proved the proxy alive: silence now means a slow destination
+    tokio::time::timeout(OPEN_TIMEOUT, c.read_exact(&mut h))
+        .await
+        .map_err(|_| Fail::Target(anyhow!("SOCKS5 proxy: the destination did not answer")))?
+        .map_err(io)?;
     if h[1] != 0 {
         return Err(Fail::Target(anyhow!("SOCKS5 proxy answered {}", h[1])));
     }
@@ -281,6 +296,12 @@ async fn socks5_dial<S: Stream>(mut c: S, s: &Server, host: &str, port: u16) -> 
 
 async fn http_dial<S: Stream>(mut c: S, s: &Server, host: &str, port: u16) -> Result<S, Fail> {
     let io = |e: std::io::Error| Fail::Server(anyhow!("HTTP proxy: {e}"));
+    // the name comes from a SOCKS request: it must not be able to add header lines
+    if host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(Fail::Target(anyhow!(
+            "HTTP proxy: invalid destination name"
+        )));
+    }
     let target = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -374,19 +395,36 @@ impl Pool {
                     match held.as_ref() {
                         Some(h) if !h.is_closed() => h.clone(),
                         _ => {
-                            let h = Arc::new(ssh_session(s, &e.addrs).await.map_err(Fail::Server)?);
+                            let session =
+                                tokio::time::timeout(HANDSHAKE_TIMEOUT, ssh_session(s, &e.addrs))
+                                    .await
+                                    .map_err(|_| Fail::Server(anyhow!("SSH login timed out")))?
+                                    .map_err(Fail::Server)?;
+                            let h = Arc::new(session);
                             *held = Some(h.clone());
                             h
                         }
                     }
                 };
-                match handle
-                    .channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0)
-                    .await
-                {
+                let open = handle.channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0);
+                let Ok(opened) = tokio::time::timeout(OPEN_TIMEOUT, open).await else {
+                    // a slow destination, or a session that died silently: the next connection
+                    // logs in again (streams already open keep the old session)
+                    *e.ssh.lock().await = None;
+                    return Err(Fail::Target(anyhow!(
+                        "the SSH server did not open the connection in time"
+                    )));
+                };
+                match opened {
                     Ok(ch) => Ok(Box::new(ch.into_stream())),
+                    // forwarding is switched off for this account: no destination will work
+                    Err(russh::Error::ChannelOpenFailure(
+                        russh::ChannelOpenFailure::AdministrativelyProhibited,
+                    )) => Err(Fail::Server(anyhow!(
+                        "the SSH server forbids forwarding; check AllowTcpForwarding"
+                    ))),
                     Err(russh::Error::ChannelOpenFailure(r)) => Err(Fail::Target(anyhow!(
-                        "the SSH server could not open the connection ({r:?}); check AllowTcpForwarding"
+                        "the SSH server could not open the connection ({r:?})"
                     ))),
                     Err(err) => {
                         *e.ssh.lock().await = None;
@@ -424,6 +462,27 @@ impl Pool {
         }
     }
 
+    /// Find the first server that can carry a connection to `host:port`. Unlike [`Pool::open`],
+    /// a refused destination also moves on: a server that cannot reach the probe is unusable.
+    async fn probe(&self, host: &str, port: u16) -> Result<()> {
+        let mut last = anyhow!("no bridge server is configured");
+        for (i, entry) in self.entries.iter().enumerate() {
+            match tokio::time::timeout(ATTEMPT_TIMEOUT, self.via(i, host, port)).await {
+                Ok(Ok(_)) => {
+                    self.active.store(i, Ordering::Relaxed);
+                    return Ok(());
+                }
+                Ok(Err(Fail::Server(e) | Fail::Target(e))) => last = e,
+                Err(_) => {
+                    *entry.ssh.lock().await = None;
+                    last = anyhow!("timed out");
+                }
+            }
+            log::warn(TAG, &format!("{}: {last:#}", entry.server.label()));
+        }
+        Err(last)
+    }
+
     /// `CONNECT host:port` through the server in use, falling back down the list.
     pub async fn open(&self, host: &str, port: u16) -> Result<Box<dyn Stream>> {
         let n = self.entries.len();
@@ -431,8 +490,7 @@ impl Pool {
         let mut last = anyhow!("no bridge server is configured");
         for k in 0..n {
             let i = (start + k) % n;
-            let attempt =
-                tokio::time::timeout(Duration::from_secs(20), self.via(i, host, port)).await;
+            let attempt = tokio::time::timeout(ATTEMPT_TIMEOUT, self.via(i, host, port)).await;
             match attempt {
                 Ok(Ok(stream)) => {
                     if self.active.swap(i, Ordering::Relaxed) != i {
@@ -525,7 +583,7 @@ async fn listen(pool: Arc<Pool>) -> Result<Forwarder> {
 /// Open the bridge: at least one server has to carry a connection.
 pub async fn start(servers: &[Server]) -> Result<Forwarder> {
     let pool = Arc::new(Pool::new(servers).await);
-    pool.open("1.1.1.1", 443)
+    pool.probe("1.1.1.1", 443)
         .await
         .map_err(|e| anyhow!("no bridge server could be used: {e:#}"))?;
     let server = &pool.entries[pool.active.load(Ordering::Relaxed)].server;
@@ -545,6 +603,58 @@ mod tests {
             user: "u".into(),
             password: "s3cret-pass".into(),
         }
+    }
+
+    /// A SOCKS5 proxy without a login that answers CONNECT with `code`, or never (`None`).
+    async fn stub_socks(code: Option<u8>) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 3];
+                    c.read_exact(&mut b).await.unwrap();
+                    c.write_all(&[5, 0]).await.unwrap();
+                    let mut req = [0u8; 10];
+                    c.read_exact(&mut req).await.unwrap();
+                    if let Some(code) = code {
+                        let _ = c.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+        port
+    }
+
+    fn open_proxy(port: u16) -> Server {
+        Server {
+            user: String::new(),
+            password: String::new(),
+            ..server(Kind::Socks5, port)
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_destination_does_not_switch_servers() {
+        let list = [
+            open_proxy(stub_socks(None).await),
+            open_proxy(stub_socks(Some(0)).await),
+        ];
+        let pool = Pool::new(&list).await;
+        assert!(pool.open("1.2.3.4", 443).await.is_err());
+        assert_eq!(pool.active.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn probe_skips_a_server_that_cannot_forward() {
+        let list = [
+            open_proxy(stub_socks(Some(2)).await),
+            open_proxy(stub_socks(Some(0)).await),
+        ];
+        let pool = Pool::new(&list).await;
+        pool.probe("1.2.3.4", 443).await.unwrap();
+        assert_eq!(pool.active.load(Ordering::Relaxed), 1);
     }
 
     /// A SOCKS5 proxy with a login that answers every CONNECT with an echo.

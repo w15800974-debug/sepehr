@@ -122,7 +122,8 @@ fn push(level: char, tag: &str, msg: &str) {
     let safe_msg = redact(msg);
     let line = format!("{} {level} [{tag}] {safe_msg}", now());
     if std::env::var_os("SEPEHR_LOG_STDERR").is_some() {
-        eprintln!("{line}");
+        // never `eprintln!`: it panics (and release builds abort) once the reader has gone
+        let _ = writeln!(std::io::stderr(), "{line}");
     }
     if let Some(sink) = *SINK.lock().unwrap_or_else(|e| e.into_inner()) {
         let mut lbuf = [0u8; 4];

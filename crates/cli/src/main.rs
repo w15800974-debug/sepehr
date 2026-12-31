@@ -444,6 +444,21 @@ fn describe(st: &Status) -> String {
     )
 }
 
+/// `println!` panics when the terminal or pipe is gone, and release builds abort on panic: the
+/// session would die before restoring the system proxy. Used while a session is live.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+macro_rules! out_raw {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 async fn connect(args: &[String]) -> Result<i32> {
     let (settings, detach, save) = parse_connect(args)?;
     if settings.mode.uses_windscribe() && sepehr_core::windscribe::Stored::load().is_none() {
@@ -513,18 +528,18 @@ async fn connect(args: &[String]) -> Result<i32> {
     let mut announced = false;
     loop {
         tokio::select! {
-            _ = &mut shutdown_sig => { println!("\ndisconnecting…"); let _ = cancel.send(true); break; }
+            _ = &mut shutdown_sig => { out!("\ndisconnecting…"); let _ = cancel.send(true); break; }
             r = rx.changed() => {
                 if r.is_err() { break; }
                 let st = rx.borrow().clone();
                 let d = describe(&st);
-                if d != last { println!("{d}"); last = d; }
+                if d != last { out!("{d}"); last = d; }
                 if st.phase == Phase::Connected && !announced {
                     announced = true;
-                    println!("local bridge (HTTP + SOCKS5): {}", st.bridge);
-                    if st.system_proxy { println!("system proxy: enabled (restored automatically on disconnect)"); }
-                    else if !st.tun { print!("{}", sysproxy::env_exports("127.0.0.1", settings.bridge_port, settings.bridge_port)); }
-                    if st.tun { println!("TUN interface {} is up", sepehr_core::TUN_NAME); }
+                    out!("local bridge (HTTP + SOCKS5): {}", st.bridge);
+                    if st.system_proxy { out!("system proxy: enabled (restored automatically on disconnect)"); }
+                    else if !st.tun { out_raw!("{}", sysproxy::env_exports("127.0.0.1", settings.bridge_port, settings.bridge_port)); }
+                    if st.tun { out!("TUN interface {} is up", sepehr_core::TUN_NAME); }
                 }
                 if st.phase == Phase::Idle && announced { break; }
                 if st.phase == Phase::Error && !settings.auto_reconnect { break; }
@@ -533,7 +548,7 @@ async fn connect(args: &[String]) -> Result<i32> {
         }
     }
     session.stop().await;
-    println!("disconnected");
+    out!("disconnected");
     Ok(0)
 }
 

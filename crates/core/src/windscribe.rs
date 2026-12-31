@@ -2023,7 +2023,10 @@ impl Api {
         };
         crate::wsaccounts::mark_hashed(&st.auth_hash);
         st.save().map_err(|e| WsError::Network(e.to_string()))?;
-        log::info(TAG, &format!("hashed account created: {}", st.username));
+        log::info(
+            TAG,
+            &format!("hashed account created: {}", display_name(&st.username)),
+        );
         let made = NewAccount {
             username: st.username.clone(),
             password: password.to_string(),

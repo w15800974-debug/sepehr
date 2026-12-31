@@ -108,6 +108,7 @@ pub async fn serve(
     let h = tokio::spawn(async move {
         loop {
             let Ok((s, _)) = l.accept().await else {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             };
             let status = status.clone();
@@ -191,9 +192,14 @@ pub async fn request(cmd: Value) -> Result<Value> {
     let (r, mut w) = s.into_split();
     let mut b = cmd.to_string().into_bytes();
     b.push(b'\n');
-    w.write_all(&b).await?;
     let mut line = String::new();
-    BufReader::new(r).read_line(&mut line).await?;
+    // a suspended or wedged owner must not hang the caller (the GUI) for ever
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        w.write_all(&b).await?;
+        BufReader::new(r).read_line(&mut line).await
+    })
+    .await
+    .map_err(|_| anyhow!("the running session did not answer"))??;
     Ok(serde_json::from_str(&line)?)
 }
 

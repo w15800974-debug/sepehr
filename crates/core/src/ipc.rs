@@ -262,16 +262,17 @@ async fn read_line_limited<R: AsyncBufReadExt + Unpin>(
     }
 }
 
+/// Keeps reading until the helper exits and remembers only the end. Stopping early would close
+/// the pipe under the running helper: its next log line (and hev-socks5-tunnel, which inherits
+/// the pipe) would die of EPIPE / SIGPIPE with the TUN still up.
 #[cfg(unix)]
-async fn drain_stderr_tail(mut err: tokio::process::ChildStderr) -> String {
+async fn drain_stderr_tail<R: tokio::io::AsyncRead + Unpin>(mut err: R) -> String {
     let mut tail = Vec::new();
     let mut buf = [0u8; 512];
-    let mut total = 0usize;
-    while total < 64 * 1024 {
+    loop {
         match err.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                total += n;
                 tail.extend_from_slice(&buf[..n]);
                 if tail.len() > MAX_STDERR_TAIL {
                     let drop_n = tail.len() - MAX_STDERR_TAIL;
@@ -563,6 +564,9 @@ impl Client {
         }
         let mut line = serde_json::to_vec(req)?;
         line.push(b'\n');
+        // Poisoned until the answer is read: if the caller drops this future (an outer timeout),
+        // the next request must not take this one's late answer for its own.
+        self.poisoned = true;
         match tokio::time::timeout(wait, self.w.write_all(&line)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
@@ -592,13 +596,9 @@ impl Client {
             self.poisoned = true;
             return Err(anyhow!("helper closed the connection"));
         }
-        match serde_json::from_slice(&resp) {
-            Ok(parsed) => Ok(parsed),
-            Err(e) => {
-                self.poisoned = true;
-                Err(e.into())
-            }
-        }
+        let parsed = serde_json::from_slice(&resp)?;
+        self.poisoned = false;
+        Ok(parsed)
     }
 
     pub async fn call(&mut self, req: &Request) -> Result<Option<serde_json::Value>> {
@@ -690,6 +690,37 @@ mod tests {
         drop(br);
         let _ = writer.await;
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_request_never_hands_its_answer_to_the_next_one() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let (r, w) = a.into_split();
+        let mut c = Client {
+            r: BufReader::new(r),
+            w,
+            poisoned: false,
+        };
+        let cut = std::time::Duration::from_millis(30);
+        assert!(tokio::time::timeout(cut, c.request(&Request::Status))
+            .await
+            .is_err());
+        assert!(c.poisoned);
+        assert!(c.request(&Request::Ping).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn helper_stderr_is_drained_for_as_long_as_it_lives() {
+        let (r, mut w) = tokio::io::duplex(64);
+        let reader = tokio::spawn(drain_stderr_tail(r));
+        for _ in 0..200 {
+            w.write_all(&[b'x'; 1024]).await.unwrap();
+        }
+        w.write_all(b"last words").await.unwrap();
+        drop(w);
+        assert!(reader.await.unwrap().ends_with("last words"));
     }
 
     #[cfg(unix)]

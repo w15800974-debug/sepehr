@@ -419,7 +419,10 @@ pub async fn serve_with_stats(
                     }
                     _ = tasks.join_next(), if !tasks.is_empty() => {}
                     got = tcp.accept() => {
-                        let Ok((s, _)) = got else { continue };
+                        let Ok((s, _)) = got else {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        };
                         let (r, gate, stop) = (resolver.clone(), gate.clone(), stop.clone());
                         tasks.spawn(serve_tcp(s, r, gate, stop));
                     }

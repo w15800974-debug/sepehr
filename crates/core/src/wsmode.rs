@@ -798,8 +798,8 @@ async fn start_kernel_ports(
             async move {
                 let mut g = h.lock().await;
                 matches!(
-                    tokio::time::timeout(Duration::from_secs(4), g.call(&Request::Status)).await,
-                    Ok(Ok(d)) if handshake_age_of(d.as_ref()).is_some()
+                    g.request_timeout(&Request::Status, Duration::from_secs(10)).await,
+                    Ok(r) if r.ok && handshake_age_of(r.data.as_ref()).is_some()
                 )
             }
         },
@@ -974,6 +974,9 @@ async fn connect_wg(
     })
 }
 
+#[cfg(target_os = "linux")]
+const IKE_UP_TIMEOUT: Duration = Duration::from_secs(150);
+
 /// Bring `sepehrike0` up through the helper (strongSwan). On failure the interface is removed.
 #[cfg(target_os = "linux")]
 pub async fn start_ike(
@@ -984,8 +987,16 @@ pub async fn start_ike(
     let params = ike_params(settings, cfg);
     let dns_s = dns_for(settings, &cfg.dns);
     let (ld_stop, ld_stats) = start_early_local_dns(settings, &params, &dns_s).await?;
-    match helper.call(&Request::Up(params)).await {
-        Ok(_) => Ok((ld_stop, ld_stats)),
+    // loading strongSwan and `--initiate` alone may take longer than the default request wait
+    let up = helper
+        .request_timeout(&Request::Up(params), IKE_UP_TIMEOUT)
+        .await
+        .and_then(|r| {
+            r.ok.then_some(())
+                .ok_or_else(|| anyhow!(r.error.unwrap_or_else(|| "helper error".into())))
+        });
+    match up {
+        Ok(()) => Ok((ld_stop, ld_stats)),
         Err(e) => {
             if let Some(tx) = ld_stop {
                 let _ = tx.send(true);

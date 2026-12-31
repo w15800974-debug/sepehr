@@ -14,6 +14,22 @@
 * Kernel WireGuard / IKEv2: the connection gate no longer depends on the just re-pointed system resolver.
 * The "IKEv2 needs TUN" warning is logged once.
 
+### Fixed (Linux and shared core audit)
+* Helper: SIGTERM/SIGINT were ignored until another client connected (`accept` retries on `EINTR`), so stopping the service ended in SIGKILL.
+* Helper: a second instance can no longer take over the socket and clean up the live tunnel.
+* Helper: the `/etc/resolv.conf` backup survives a reboot (`/var/lib/sepehr`), and a failed backup aborts the DNS change.
+* Helper: teardown commands (`nft`, `ip`, `nmcli`, `systemctl`, `resolvectl`) have timeouts.
+* Resume from sleep is detected without root (`gdbus` instead of `busctl monitor`) and reconnects once.
+* TUN with a packaged Aether no longer depends on `getcap` being in `PATH`; an updated engine of the same size replaces the old user copy.
+* Upstream bridge: a slow destination no longer switches servers or drops the SSH session; a server that forbids forwarding is skipped; HTTP `CONNECT` rejects names with control characters; SSH login and channel open have their own timeouts.
+* System proxy: the user's original settings are kept when an earlier backup could not be restored; restored as well when a stuck session has to be aborted.
+* IPC: a request cut short by a caller's timeout can no longer hand its late answer to the next one; IKEv2 bring-up gets enough time.
+* Local bridge, DNS resolver and control socket no longer spin when `accept` fails; the control client times out.
+* Closing the terminal or pipe of `sepehr connect` no longer aborts it before the system proxy is restored.
+* pkexec helper: its stderr is read for as long as it runs (after 64 KiB the closed pipe could kill the TUN relay), and logging to a closed stderr can no longer abort it.
+* Desktop: programs started through "bypass" are reaped; the tray AI Mode toggle is serialised with connect.
+* A newly created hashed Windscribe account is no longer logged unmasked.
+
 ## 0.13.1 — Windows TUN fixes and cross-platform stability audit
 
 ### Fixed (all platforms)

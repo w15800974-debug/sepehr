@@ -1131,16 +1131,23 @@ fn run_bypass_app(command: String, args: Option<Vec<String>>) -> Result<(), Stri
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    cmd.spawn().map(|_| ()).map_err(|e| {
-        format!(
-            "cannot start '{program}': {e}{}",
-            if tun {
-                " (TUN bypass requires membership in group 'sepehr')"
-            } else {
-                ""
-            }
-        )
-    })
+    cmd.spawn()
+        .map(|mut child| {
+            // reap it, or every launched program stays a zombie while Sepehr runs
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        })
+        .map_err(|e| {
+            format!(
+                "cannot start '{program}': {e}{}",
+                if tun {
+                    " (TUN bypass requires membership in group 'sepehr')"
+                } else {
+                    ""
+                }
+            )
+        })
 }
 
 #[tauri::command]
@@ -1308,6 +1315,8 @@ async fn toggle(handle: &AppHandle) {
 /// Tray action: toggle AI Mode and persist it.
 async fn toggle_ai_mode(handle: &AppHandle) {
     let state = handle.state::<App>();
+    // not between a connect's own load and save of the settings
+    let _op = state.op_lock.lock().await;
     let mut s = Settings::load();
     s.ai_mode = !s.ai_mode;
     if let Err(e) = s.save() {

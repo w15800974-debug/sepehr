@@ -139,7 +139,11 @@ async fn start_with(cfg: BridgeConfig, direct: bool) -> anyhow::Result<BridgeHan
             tokio::select! {
                 _ = rx.changed() => return,
                 r = listener.accept() => {
-                    let Ok((s, peer)) = r else { continue };
+                    let Ok((s, peer)) = r else {
+                        // e.g. out of file descriptors: do not spin at 100% CPU
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
                     let Ok(permit) = ctx.gate.clone().try_acquire_owned() else {
                         drop(s);
                         continue;

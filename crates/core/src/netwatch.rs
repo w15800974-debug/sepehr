@@ -1,5 +1,5 @@
 //! Network-change and wake-from-sleep detection.
-//! * Linux: rtnetlink through `ip monitor`, logind `PrepareForSleep` through `busctl`,
+//! * Linux: rtnetlink through `ip monitor`, logind `PrepareForSleep` through `gdbus`,
 //!   backed by `/proc/net/route` polling and wall-clock jump detection.
 //! * Android: `ConnectivityManager` callbacks pushed via [`notify_network_changed`],
 //!   plus wall-clock jump detection for device sleep/wake.
@@ -92,23 +92,14 @@ fn classify_ip_monitor(_state: &mut bool, line: &str) -> Option<Poke> {
     Some(Poke::Net)
 }
 
-/// `busctl monitor` output for logind's `PrepareForSleep(b)`: the header line
-/// names the member, a later line carries `BOOLEAN true|false;`.
+/// logind's `PrepareForSleep(b)` as `gdbus monitor` prints it; `false` means "woke up".
 #[cfg(target_os = "linux")]
-fn classify_prepare_for_sleep(awaiting: &mut bool, line: &str) -> Option<Poke> {
-    if line.contains("Member=PrepareForSleep") {
-        *awaiting = true;
-        return None;
-    }
-    if *awaiting && line.contains("BOOLEAN") {
-        *awaiting = false;
-        return line.contains("false").then_some(Poke::Resume);
-    }
-    None
+fn classify_prepare_for_sleep(_state: &mut bool, line: &str) -> Option<Poke> {
+    // `gdbus monitor`: `/org/freedesktop/login1: ….Manager.PrepareForSleep (false,)`
+    line.contains("login1.Manager.PrepareForSleep (false")
+        .then_some(Poke::Resume)
 }
 
-/// Aborts the event-source tasks (and, through `kill_on_drop`, their child
-/// processes) when the watcher goes away.
 #[cfg(target_os = "linux")]
 struct Sources(Vec<tokio::task::JoinHandle<()>>);
 
@@ -159,7 +150,7 @@ fn spawn_source(
 /// Emit events until the receiver is dropped.
 ///
 /// Event-driven where the system allows it (rtnetlink via `ip monitor`, logind
-/// `PrepareForSleep` via `busctl`), with the old polling loop always running
+/// `PrepareForSleep` via `gdbus`), with the old polling loop always running
 /// as a safe fallback (slower when an event source is alive).
 #[cfg(target_os = "linux")]
 pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
@@ -173,14 +164,10 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
     ) {
         sources.0.push(h);
     }
+    // not `busctl monitor`: that needs root (BecomeMonitor), so the desktop app never saw a resume
     if let Some(h) = spawn_source(
-        "busctl",
-        &[
-            "monitor",
-            "--system",
-            "--match",
-            "type=signal,interface=org.freedesktop.login1.Manager,member=PrepareForSleep",
-        ],
+        "gdbus",
+        &["monitor", "--system", "--dest", "org.freedesktop.login1"],
         poke_tx.clone(),
         classify_prepare_for_sleep,
     ) {
@@ -198,6 +185,7 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
     let mut last_mono = Instant::now();
     let mut stable_since = Instant::now();
     let mut pending = false;
+    let mut last_resume: Option<Instant> = None;
     loop {
         let wait = if pending {
             Duration::from_secs(1)
@@ -217,7 +205,13 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
         last_mono = Instant::now();
         // CLOCK_MONOTONIC stops during suspend on Linux, so wall >> monotonic after a wake.
         // Use a 30 s margin so small NTP forward adjustments are ignored.
-        if poke == Some(Poke::Resume) || wall_gap > mono_gap + Duration::from_secs(30) {
+        let slept = wall_gap > mono_gap + Duration::from_secs(30);
+        if poke == Some(Poke::Resume) || slept {
+            // the clock gap and the logind signal report the same wake-up: reconnect once
+            if !slept && last_resume.is_some_and(|t| t.elapsed() < Duration::from_secs(20)) {
+                continue;
+            }
+            last_resume = Some(Instant::now());
             crate::windscribe::reset_reachability_cache();
             if tx.send(Event::Resumed).await.is_err() {
                 return;
@@ -383,19 +377,24 @@ mod tests {
     #[test]
     fn prepare_for_sleep_false_means_resume() {
         let mut st = false;
-        let hdr = "\u{2023} Type=signal  Endian=l  Path=/org/freedesktop/login1  Interface=org.freedesktop.login1.Manager  Member=PrepareForSleep";
-        assert_eq!(classify_prepare_for_sleep(&mut st, hdr), None);
+        let line = |v: &str| {
+            format!(
+                "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep ({v},)"
+            )
+        };
         assert_eq!(
-            classify_prepare_for_sleep(&mut st, "    BOOLEAN true;"),
+            classify_prepare_for_sleep(&mut st, &line("true")),
             None,
             "going to sleep is not a wake-up"
         );
-        assert_eq!(classify_prepare_for_sleep(&mut st, hdr), None);
         assert_eq!(
-            classify_prepare_for_sleep(&mut st, "    BOOLEAN false;"),
+            classify_prepare_for_sleep(&mut st, &line("false")),
             Some(Poke::Resume)
         );
-        assert_eq!(classify_prepare_for_sleep(&mut st, "BOOLEAN false;"), None);
+        assert_eq!(
+            classify_prepare_for_sleep(&mut st, "Monitoring signals on org.freedesktop.login1"),
+            None
+        );
     }
 
     #[test]

@@ -233,6 +233,10 @@ impl Session {
         {
             log::warn(TAG, "session task did not stop within 20s; aborting");
             join.abort();
+            let _ = join.await;
+            // the aborted task never reached its teardown
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let _ = tokio::task::spawn_blocking(sysproxy::restore).await;
         }
     }
 
@@ -2352,26 +2356,21 @@ async fn ensure_mark_capability(
     helper: &mut ipc::Client,
     bin: std::path::PathBuf,
 ) -> Result<std::path::PathBuf> {
-    let has_cap = |p: &std::path::Path| -> bool {
-        std::process::Command::new("getcap")
-            .arg(p)
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("cap_net_admin"))
-            .unwrap_or(false)
-    };
-    if has_cap(&bin) {
+    if has_net_admin_cap(&bin) {
         return Ok(bin);
     }
     let dir = paths::data_dir().join("bin");
     paths::ensure_dir(&dir)?;
     let copy = dir.join(engine::EXE_NAME);
-    let same = matches!((std::fs::metadata(&copy), std::fs::metadata(&bin)), (Ok(a), Ok(b)) if a.len() == b.len());
-    if !same {
+    // by content: an update can ship a different engine of exactly the same size
+    if !same_file_content(&copy, &bin) {
+        // a new inode: an engine still running from the old copy would make `copy` fail
+        let _ = std::fs::remove_file(&copy);
         std::fs::copy(&bin, &copy)?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755))?;
     }
-    if !has_cap(&copy) {
+    if !has_net_admin_cap(&copy) {
         helper
             .call(&Request::GrantMarkCap {
                 path: copy.display().to_string(),
@@ -2380,6 +2379,49 @@ async fn ensure_mark_capability(
             .map_err(|e| anyhow!("could not grant CAP_NET_ADMIN to Aether for --mark: {e}"))?;
     }
     Ok(copy)
+}
+
+#[cfg(target_os = "linux")]
+fn same_file_content(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let len = |p| {
+        std::fs::metadata(p)
+            .map(|m: std::fs::Metadata| m.len())
+            .ok()
+    };
+    len(a).is_some() && len(a) == len(b) && std::fs::read(a).ok() == std::fs::read(b).ok()
+}
+
+/// Read the file capability itself: `getcap` lives in `/usr/sbin`, which is not in a normal
+/// user's `PATH` on Debian, so the packaged (already capable) Aether looked incapable.
+#[cfg(target_os = "linux")]
+fn has_net_admin_cap(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut data = [0u8; 64];
+    // SAFETY: NUL-terminated strings and a buffer of the stated length.
+    let n = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            c"security.capability".as_ptr(),
+            data.as_mut_ptr().cast(),
+            data.len(),
+        )
+    };
+    n > 0 && cap_data_has_net_admin(&data[..(n as usize).min(data.len())])
+}
+
+/// `struct vfs_cap_data`: magic/flags, then the low permitted set (bit 12 = CAP_NET_ADMIN).
+#[cfg(target_os = "linux")]
+fn cap_data_has_net_admin(data: &[u8]) -> bool {
+    let word = |i: usize| {
+        data.get(i..i + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+    };
+    matches!((word(0), word(4)), (Some(flags), Some(permitted))
+        if flags & 1 == 1 && permitted & (1 << 12) != 0)
 }
 
 // ------------------------------------------------------------ stage 1 -----
@@ -3065,6 +3107,31 @@ async fn race(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_capability_and_engine_copy_checks() {
+        let cap = |flags: u32, permitted: u32| {
+            let mut d = [0u8; 20];
+            d[..4].copy_from_slice(&flags.to_le_bytes());
+            d[4..8].copy_from_slice(&permitted.to_le_bytes());
+            d
+        };
+        assert!(super::cap_data_has_net_admin(&cap(0x0200_0001, 1 << 12)));
+        assert!(!super::cap_data_has_net_admin(&cap(0x0200_0001, 1 << 13)));
+        assert!(!super::cap_data_has_net_admin(&cap(0x0200_0000, 1 << 12)));
+        assert!(!super::cap_data_has_net_admin(&[1, 0, 0]));
+        let dir = std::env::temp_dir().join(format!("sepehr-same-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::write(&a, b"v1").unwrap();
+        std::fs::write(&b, b"v2").unwrap();
+        assert!(!super::same_file_content(&a, &b), "same size, other engine");
+        std::fs::write(&b, b"v1").unwrap();
+        assert!(super::same_file_content(&a, &b));
+        assert!(!super::same_file_content(&dir.join("x"), &dir.join("y")));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn the_windscribe_log_line_names_the_chosen_protocol() {
         assert_eq!(
