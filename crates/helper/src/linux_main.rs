@@ -292,7 +292,7 @@ fn teardown_if_owner(st: &State, conn: u64) {
         if let Some(a) = g.take() {
             let params = a.params.clone();
             a.tun.down(&params);
-            eprintln!("sepehr-helper: lease ended — TUN torn down");
+            crate::hlog!("sepehr-helper: lease ended — TUN torn down");
         }
     }
 }
@@ -525,6 +525,26 @@ fn listener() -> Result<(UnixListener, bool)> {
     Ok((l, false))
 }
 
+/// `true` when `fd` has something to accept within `timeout_ms`.
+///
+/// `UnixListener::accept` retries on `EINTR` inside the standard library, so a signal can never
+/// wake it: SIGTERM/SIGINT were ignored until the next client connected (systemd then SIGKILLed
+/// the helper after its stop timeout). `poll` with a short timeout lets the loop see the flag.
+fn wait_readable(fd: std::os::unix::io::RawFd, timeout_ms: i32) -> bool {
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid, initialised pollfd.
+    unsafe { libc::poll(&mut p, 1, timeout_ms) > 0 }
+}
+
+/// Is another helper already answering on `path`?
+fn helper_is_live(path: &std::path::Path) -> bool {
+    UnixStream::connect(path).is_ok()
+}
+
 fn serve(once: bool, mut allowed: Vec<u32>) -> Result<()> {
     if let Ok(pk) = std::env::var("PKEXEC_UID") {
         if let Ok(u) = pk.parse() {
@@ -535,6 +555,15 @@ fn serve(once: bool, mut allowed: Vec<u32>) -> Result<()> {
         allowed.extend(t.lines().filter_map(|l| l.trim().parse::<u32>().ok()));
     }
     install_signal_handlers();
+    // A second helper (e.g. pkexec while the systemd one runs) must not "clean up" the live
+    // tunnel and take over its socket. A socket-activated start is the owner of that socket.
+    let activated = std::env::var("LISTEN_PID")
+        .ok()
+        .and_then(|p| p.parse::<u32>().ok())
+        == Some(std::process::id());
+    if !activated && helper_is_live(std::path::Path::new(HELPER_SOCKET)) {
+        anyhow::bail!("another sepehr-helper is already serving {HELPER_SOCKET}");
+    }
     tun::cleanup_stale();
     let st = Arc::new(State {
         active: Mutex::new(None),
@@ -545,8 +574,11 @@ fn serve(once: bool, mut allowed: Vec<u32>) -> Result<()> {
         threads: AtomicUsize::new(0),
     });
     let (l, systemd_activated) = listener()?;
-    eprintln!("sepehr-helper {} ready", sepehr_core::VERSION);
+    crate::hlog!("sepehr-helper {} ready", sepehr_core::VERSION);
     while !SHUTDOWN.load(Ordering::SeqCst) {
+        if !wait_readable(l.as_raw_fd(), 500) {
+            continue;
+        }
         match l.accept() {
             Ok((mut s, _)) => {
                 let prev = st.threads.fetch_add(1, Ordering::SeqCst);
@@ -573,7 +605,7 @@ fn serve(once: bool, mut allowed: Vec<u32>) -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) if SHUTDOWN.load(Ordering::SeqCst) => break,
             Err(e) => {
-                eprintln!("sepehr-helper: accept error: {e}");
+                crate::hlog!("sepehr-helper: accept error: {e}");
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -586,7 +618,7 @@ fn serve(once: bool, mut allowed: Vec<u32>) -> Result<()> {
     if !systemd_activated {
         let _ = std::fs::remove_file(HELPER_SOCKET);
     }
-    eprintln!("sepehr-helper: shut down cleanly");
+    crate::hlog!("sepehr-helper: shut down cleanly");
     Ok(())
 }
 
@@ -623,7 +655,7 @@ pub fn main() -> Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("usage: sepehr-helper serve [--once] [--allow-uid N] | cleanup | print-nft [--chain] [--wg|--ike] NAME | version");
+            crate::hlog!("usage: sepehr-helper serve [--once] [--allow-uid N] | cleanup | print-nft [--chain] [--wg|--ike] NAME | version");
             std::process::exit(2);
         }
     }
@@ -632,6 +664,27 @@ pub fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::should_exit;
+
+    #[test]
+    fn accept_wait_times_out_so_the_shutdown_flag_is_seen() {
+        use std::os::unix::io::AsRawFd;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let dir = std::env::temp_dir().join(format!("sepehr-helper-poll-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("h.sock");
+        let _ = std::fs::remove_file(&path);
+        let l = UnixListener::bind(&path).unwrap();
+        assert!(!super::wait_readable(l.as_raw_fd(), 20));
+        assert!(super::helper_is_live(&path));
+        let _c = UnixStream::connect(&path).unwrap();
+        assert!(super::wait_readable(l.as_raw_fd(), 1000));
+        drop(l);
+        assert!(
+            !super::helper_is_live(&path),
+            "a stale socket file is not a live helper"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     #[test]
     fn once_helper_survives_the_bypass_pump_closing() {

@@ -163,7 +163,7 @@ fn write_cas(text: &str, dir: &str, prefix: &str) -> Vec<String> {
     use std::os::unix::fs::PermissionsExt;
     let all_pems = split_pem(text);
     if all_pems.len() > CA_LIMIT {
-        eprintln!(
+        crate::hlog!(
             "sepehr-helper: CA bundle has {} certificates; capping at {CA_LIMIT}",
             all_pems.len()
         );
@@ -773,7 +773,7 @@ pub fn up_ike(p: &UpParams, k: &IkeParams, rp_all: Option<String>, dns: Ipv4Addr
         }
         legacy_note = openssl_legacy_note(&stats);
         if let Some(note) = legacy_note {
-            eprintln!("sepehr-helper: {note}");
+            crate::hlog!("sepehr-helper: {note}");
         }
     }
     let name = p.tun_name.clone();

@@ -14,6 +14,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const RUN_DIR: &str = "/run/sepehr";
+/// Survives a reboot (`/run` does not): the user's `/etc/resolv.conf` backup lives here, so a
+/// power cut while connected cannot leave the system pointing at the virtual resolver for good.
+const PERSIST_DIR: &str = "/var/lib/sepehr";
+const RESOLV_MARK: &str = "# managed by sepehr-helper";
 pub const TABLE: u32 = 7777;
 /// Packets to Iran / LAN / split destinations are marked with this value by the
 /// `sepehr_rt` nftables set (O(log N) in the kernel) and routed through `main`.
@@ -134,7 +138,7 @@ fn write_resolv_conf(dns: Ipv4Addr) -> Result<()> {
         .mode(0o644)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(tmp)?;
-    let body = format!("# managed by sepehr-helper; restored on disconnect\nnameserver {dns}\n");
+    let body = format!("{RESOLV_MARK}; restored on disconnect\nnameserver {dns}\n");
     let res = f.write_all(body.as_bytes()).and_then(|()| f.sync_all());
     if let Err(e) = res {
         drop(f);
@@ -812,15 +816,21 @@ fn set_dns(name: &str, dns: Ipv4Addr) -> Result<Resolver> {
     }
     // fallback: NetworkManager / plain resolv.conf
     let conf = Path::new("/etc/resolv.conf");
-    let backup = Path::new(RUN_DIR).join("resolv.conf.bak");
+    fs::create_dir_all(PERSIST_DIR)?;
+    let backup = Path::new(PERSIST_DIR).join("resolv.conf.bak");
+    let link_file = backup.with_extension("link");
     let was_link = fs::read_link(conf).ok();
+    let _ = fs::remove_file(&link_file);
+    let _ = fs::remove_file(&backup);
     if let Some(target) = &was_link {
-        fs::write(
-            Path::new(RUN_DIR).join("resolv.conf.link"),
-            target.to_string_lossy().as_bytes(),
-        )?;
+        fs::write(&link_file, target.to_string_lossy().as_bytes())?;
     }
-    fs::copy(conf, &backup).ok();
+    // never replace the user's resolver configuration without a way back
+    if let Err(e) = fs::copy(conf, &backup) {
+        if was_link.is_none() && e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e).context("cannot back up /etc/resolv.conf");
+        }
+    }
     nm_hands_off(true);
     write_resolv_conf(dns)?;
     let guard = ResolvGuard::start(dns);
@@ -832,22 +842,22 @@ fn set_dns(name: &str, dns: Ipv4Addr) -> Result<Resolver> {
 }
 
 fn nm_active() -> bool {
-    Command::new("systemctl")
-        .args(["is-active", "--quiet", "NetworkManager"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    run_status_timeout(
+        "systemctl",
+        &["is-active", "--quiet", "NetworkManager"],
+        Duration::from_secs(5),
+    )
 }
 
 fn nm_reload_conf() {
     if !have("nmcli") {
         return;
     }
-    let _ = Command::new("nmcli")
-        .args(["general", "reload", "conf"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    run_status_timeout(
+        "nmcli",
+        &["general", "reload", "conf"],
+        Duration::from_secs(5),
+    );
 }
 
 fn nm_connectivity_check_async() {
@@ -947,10 +957,13 @@ fn restore_dns(r: &mut Resolver, name: &str) {
 }
 
 fn restore_resolv_conf(backup: &Path, link: Option<&Path>) {
+    restore_resolv_conf_to(Path::new("/etc/resolv.conf"), backup, link);
+}
+
+fn restore_resolv_conf_to(conf: &Path, backup: &Path, link: Option<&Path>) {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let conf = Path::new("/etc/resolv.conf");
-    let tmp = Path::new("/etc/resolv.conf.sepehr.restore");
+    let tmp = &conf.with_extension("conf.sepehr.restore");
     if let Some(l) = link {
         let _ = fs::remove_file(tmp);
         if std::os::unix::fs::symlink(l, tmp).is_ok() {
@@ -978,15 +991,34 @@ fn restore_resolv_conf(backup: &Path, link: Option<&Path>) {
         }
     }
     let _ = fs::remove_file(backup);
-    let _ = fs::remove_file(Path::new(RUN_DIR).join("resolv.conf.link"));
+    let _ = fs::remove_file(backup.with_extension("link"));
 }
 
 fn restore_resolv_backup_if_present() {
-    let bak = Path::new(RUN_DIR).join("resolv.conf.bak");
-    let link_file = Path::new(RUN_DIR).join("resolv.conf.link");
-    if bak.exists() || link_file.exists() {
+    // RUN_DIR: written by a helper older than the persistent backup
+    for dir in [PERSIST_DIR, RUN_DIR] {
+        restore_stale_resolv(Path::new("/etc/resolv.conf"), Path::new(dir));
+    }
+}
+
+/// Recover a backup left by a crash or power loss. If `conf` is no longer ours, somebody else
+/// (NetworkManager after a reboot, the user) owns it now: the old backup is only discarded.
+fn restore_stale_resolv(conf: &Path, dir: &Path) {
+    let bak = dir.join("resolv.conf.bak");
+    let link_file = bak.with_extension("link");
+    if !bak.exists() && !link_file.exists() {
+        return;
+    }
+    let ours = match fs::read_to_string(conf) {
+        Ok(c) => c.starts_with(RESOLV_MARK),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if ours {
         let link = fs::read_to_string(&link_file).ok().map(PathBuf::from);
-        restore_resolv_conf(&bak, link.as_deref());
+        restore_resolv_conf_to(conf, &bak, link.as_deref());
+    } else {
+        let _ = fs::remove_file(&bak);
+        let _ = fs::remove_file(&link_file);
     }
 }
 
@@ -995,10 +1027,11 @@ fn nft_apply(rules: &str) -> Result<()> {
 }
 
 fn nft_drop(family: &str, table: &str) {
-    let _ = Command::new("nft")
-        .args(["delete", "table", family, table])
-        .stderr(Stdio::null())
-        .status();
+    run_status_timeout(
+        "nft",
+        &["delete", "table", family, table],
+        Duration::from_secs(10),
+    );
 }
 
 fn ip_batch(batch: &str, force: bool) -> Result<()> {
@@ -1392,14 +1425,12 @@ fn teardown_system(name: &str, batch: Option<&str>, rp_all: Option<&str>) {
     if let Some(b) = batch {
         let _ = ip_batch(b, true);
     }
-    let _ = Command::new("ip")
-        .args(["-4", "route", "flush", "table", &TABLE.to_string()])
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("ip")
-        .args(["link", "del", name])
-        .stderr(Stdio::null())
-        .status();
+    run_status_timeout(
+        "ip",
+        &["-4", "route", "flush", "table", &TABLE.to_string()],
+        Duration::from_secs(10),
+    );
+    run_status_timeout("ip", &["link", "del", name], Duration::from_secs(10));
     restore_resolv_backup_if_present();
     nm_hands_off(false);
     nm_connectivity_pause(false);
@@ -1591,10 +1622,7 @@ fn cleanup_stale_inner(drop_udp: bool) {
 
     if state.exists() || !existing.is_empty() {
         for n in &ifaces {
-            let _ = Command::new("resolvectl")
-                .args(["revert", n])
-                .stderr(Stdio::null())
-                .status();
+            run_status_timeout("resolvectl", &["revert", n], Duration::from_secs(5));
         }
         for n in existing {
             teardown_system(n, None, None);
@@ -1778,6 +1806,38 @@ pub fn grant_mark_cap(path: &str, peer_uid: u32) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_resolv_backup_restores_only_our_own_file() {
+        let dir = std::env::temp_dir().join(format!("sepehr-resolv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("resolv.conf");
+        let bak = dir.join("resolv.conf.bak");
+        // power loss while connected: the file is still ours -> the user's one comes back
+        std::fs::write(&bak, "nameserver 192.168.1.1\n").unwrap();
+        std::fs::write(
+            &conf,
+            format!("{}; x\nnameserver 198.18.0.2\n", super::RESOLV_MARK),
+        )
+        .unwrap();
+        super::restore_stale_resolv(&conf, &dir);
+        assert_eq!(
+            std::fs::read_to_string(&conf).unwrap(),
+            "nameserver 192.168.1.1\n"
+        );
+        assert!(!bak.exists());
+        // somebody else rewrote it since: keep theirs, drop the outdated backup
+        std::fs::write(&bak, "nameserver 10.0.0.1\n").unwrap();
+        std::fs::write(&conf, "nameserver 9.9.9.9\n").unwrap();
+        super::restore_stale_resolv(&conf, &dir);
+        assert_eq!(
+            std::fs::read_to_string(&conf).unwrap(),
+            "nameserver 9.9.9.9\n"
+        );
+        assert!(!bak.exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     use super::*;
 
     fn params() -> UpParams {

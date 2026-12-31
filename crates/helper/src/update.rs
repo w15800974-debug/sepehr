@@ -34,7 +34,7 @@ const SUMS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn reject(e: impl std::fmt::Display) -> anyhow::Error {
     let msg = format!("{REJECT_PREFIX}{e}");
-    eprintln!("sepehr-helper: {msg}");
+    crate::hlog!("sepehr-helper: {msg}");
     anyhow!("{msg}")
 }
 
@@ -321,7 +321,7 @@ pub fn install_update(
         anyhow!("{UNVERIFIABLE_PREFIX}could not fetch the official SHA256SUMS.txt: {e:#}")
     })?;
     updater::check_hash(name, &got, &sums).map_err(reject)?;
-    eprintln!("sepehr-helper: {name} verified against the official SHA256SUMS.txt - installing");
+    crate::hlog!("sepehr-helper: {name} verified against the official SHA256SUMS.txt - installing");
 
     let staged_s = staged
         .to_str()
@@ -337,7 +337,7 @@ pub fn install_ike() -> Result<String> {
     let pm = ikesetup::detect_package_manager()
         .ok_or_else(|| anyhow!("no supported package manager (apt, dnf, pacman) was found"))?;
     run_privileged(&ikesetup::install_script(pm), None)?;
-    eprintln!(
+    crate::hlog!(
         "sepehr-helper: IKEv2 prerequisites installed with {}",
         pm.id()
     );
