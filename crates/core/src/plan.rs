@@ -112,6 +112,10 @@ impl Tactic {
     /// Command-line arguments that realise this tactic (no bind / mark / config).
     pub fn args(&self, manual_ech: Option<&str>) -> Vec<String> {
         let mut a: Vec<String> = Vec::new();
+        if self.id == PSIPHON_DIRECT {
+            a.push("--psiphon-only".into());
+            return a;
+        }
         match self.protocol {
             Proto::Wireguard => a.push("--wg".into()),
             Proto::Masque => a.push("--masque".into()),
@@ -321,6 +325,61 @@ pub fn tactics(family: Family, ctx: Context) -> Vec<Tactic> {
             out
         }
     }
+}
+
+/// Aether's own Psiphon with no WARP tunnel under it (last resort).
+pub const PSIPHON_DIRECT: &str = "psiphon.direct";
+/// MASQUE H3 whose handshake is made through Psiphon, then moved to this line.
+pub const MASQUE_VIA: &str = "masque.h3.via";
+
+/// The fixed, patient chain of the emergency switch and of a bridge server.
+///
+/// * `emergency`: the heaviest means, raw WireGuard left out.
+/// * `bridge`: the bridge carries TCP only, so only HTTP/2 carriers remain.
+/// * `psiphon`: Aether may run Psiphon itself (binary present; its sockets
+///   cannot be marked, so not under a Linux / Windows TUN that is already up).
+pub fn special_tactics(emergency: bool, bridge: bool, psiphon: bool) -> Vec<Tactic> {
+    let noize = if emergency {
+        Hardness::Gfw
+    } else {
+        Hardness::Firewall
+    };
+    // Aether's balanced scan alone may take 120 s: never cut it short in an emergency.
+    let make = |id, protocol, h2: bool, budget: u64| {
+        let budget = if emergency {
+            budget.max(135_000)
+        } else {
+            budget
+        };
+        let mut x = t(id, Family::Masque, protocol, noize, budget, 1100);
+        x.h2 = h2;
+        x.fragment = id == "masque.h2.frag";
+        x
+    };
+    let h2 = make("masque.h2", Proto::Masque, true, LIGHT_MS * 2);
+    let frag = make("masque.h2.frag", Proto::Masque, true, HARDENED_MS * 2);
+    let gool = make("gool", Proto::Gool, true, TWO_HOP_MS);
+    let mim = make("mim", Proto::Mim, true, TWO_HOP_MS);
+    let mut out = if bridge {
+        vec![h2, frag, gool, mim]
+    } else {
+        let mut v = vec![frag];
+        if psiphon {
+            // Psiphon has to come up first, then the hand-over
+            v.push(make(MASQUE_VIA, Proto::Masque, false, 200_000));
+        }
+        v.extend([
+            gool,
+            make("masque.h3", Proto::Masque, false, HARDENED_MS),
+            mim,
+            h2,
+        ]);
+        v
+    };
+    if emergency && psiphon {
+        out.push(make(PSIPHON_DIRECT, Proto::Masque, true, 200_000));
+    }
+    out
 }
 
 fn same(a: &Tactic, b: &Tactic) -> bool {
@@ -801,6 +860,23 @@ mod tests {
         let a = f.args(None);
         for k in ["--h2", "--fragment", "--fragment-size", "--fragment-delay"] {
             assert!(a.contains(&k.to_string()), "{k}");
+        }
+    }
+
+    #[test]
+    fn emergency_avoids_raw_wireguard_and_a_bridge_stays_on_tcp() {
+        let e = special_tactics(true, false, true);
+        assert!(e.iter().all(|t| t.protocol != Proto::Wireguard));
+        assert!(e.iter().any(|t| t.id == MASQUE_VIA && !t.h2));
+        assert_eq!(
+            e.last().map(|t| t.args(None)),
+            Some(vec!["--psiphon-only".to_string()])
+        );
+        for emergency in [false, true] {
+            let b = special_tactics(emergency, true, true);
+            assert!(b
+                .iter()
+                .all(|t| t.id == PSIPHON_DIRECT || t.args(None).contains(&"--h2".to_string())));
         }
     }
 }

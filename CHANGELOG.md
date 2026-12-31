@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+* **Serverless emergency mode** (desktop, Android, `--emergency`): MASQUE H2/H3, `--handshake-via` through Psiphon, gool over NAT64, mim, thorough scan, `gfw` noise and patient timeouts; raw WireGuard is left out. In Aether-only proxy mode (and on Android) Psiphon alone is the last resort. Off by default.
+* **Upstream bridge server** with fallback list: built-in SSH tunnel (password login, host key pinned on first use), SOCKS5 and HTTP(S) proxies. TCP only; UDP ASSOCIATE is refused so nothing leaks around the bridge. Passwords are redacted from logs and reports.
+
+### Changed
+* Engines: Aether 2.5.0 (its `--gool` now leaves through a public NAT64 abroad by default) and psiphon-tunnel-core `2956a96b` (QUIC noise profiles).
+
+### Fixed
+* Connecting no longer waits up to 12 s on a filtered Windscribe API when a usable cache exists; while connected, signed-in API calls go through the tunnel only.
+* Kernel WireGuard / IKEv2: the connection gate no longer depends on the just re-pointed system resolver.
+* The "IKEv2 needs TUN" warning is logged once.
+
 ## 0.13.1 — Windows TUN fixes and cross-platform stability audit
 
 ### Fixed (all platforms)

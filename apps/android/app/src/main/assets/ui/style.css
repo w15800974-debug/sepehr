@@ -729,3 +729,19 @@ input.bad { border-color: var(--bad); }
 .toast.bad { background: var(--bad); color: #fff; border-color: transparent; }
 
 @media (prefers-reduced-motion: reduce) { * { animation-duration: .001s !important; transition-duration: .001s !important; } }
+
+/* ---- emergency switch & bridge server ---- */
+.bx-em { border: 1px solid var(--border); border-inline-start: 3px solid var(--accent); }
+.bx-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.bx-line small, .bx-note { display: block; font-size: 12px; opacity: .72; line-height: 1.7; }
+.bx-server { border: 1px solid var(--border); border-radius: 12px; padding: 10px; margin-top: 10px; }
+.bx-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.bx-head select { flex: 1; }
+.bx-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 8px; }
+.bx-in { min-width: 0; width: 100%; min-height: 36px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--border); background: transparent; color: inherit; font: inherit; }
+.bx-in:focus { border-color: var(--accent); outline: none; }
+.bx-in option { color: #16130d; }
+.bx-btn { min-height: 36px; padding: 0 12px; border-radius: 9px; border: 1px solid var(--border); background: transparent; color: var(--accent); font: inherit; cursor: pointer; }
+.bx-add { margin-top: 10px; }
+.bx-gap { margin-bottom: 12px; }
+.bx-em.bx-gap { margin-top: 10px; }

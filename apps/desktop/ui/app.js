@@ -926,6 +926,7 @@
     setSeg("seg-theme", S.theme || "dark");
     setSeg("seg-lang", lang);
     renderToggles();
+    window.SepehrExtras.render();
     buildSmart();
     syncSanitizedInputs(!!skipFocused);
     syncVisibility();
@@ -951,7 +952,7 @@
     $("region-hint").textContent = w ? t("ws_loc_hint") : S.mode === "chain" ? t("region_hint_chain") : t("region_hint_aether");
   }
 
-  const SNAP_KEYS = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "set_system_proxy", "lan_share", "race", "fragment", "ech", "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "windscribe_location", "windscribe_port", "windscribe_dns", "windscribe_protocol", "windscribe_api_domains", "dns_servers", "ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains", "windscribe_direct_clean"];
+  const SNAP_KEYS = ["mode", "routing", "region", "bypass_iran", "block_ads", "kill_switch", "anti_webrtc", "set_system_proxy", "lan_share", "race", "fragment", "ech", "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains", "windscribe_location", "windscribe_port", "windscribe_dns", "windscribe_protocol", "windscribe_api_domains", "dns_servers", "emergency", "bridge_enabled", "bridges", "ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains", "windscribe_direct_clean"];
   function snapshot() {
     return JSON.stringify(SNAP_KEYS.map((k) => S[k]));
   }
@@ -2268,6 +2269,7 @@
   }
 
   async function init() {
+    window.SepehrExtras.init({ get: () => S, persist });
     wire();
     const boot = await invoke("bootstrap");
     if (boot && boot.platform === "windows") {

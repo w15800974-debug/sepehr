@@ -173,6 +173,13 @@
               <div class="hero-wave" aria-hidden="true"><i></i></div>
             </div>
 
+            <div class="card bx-em bx-gap">
+              <label class="bx-line">
+                <div><b data-i18n="em_title">حالت اضطراری بدون سرور</b><small data-i18n="em_desc"></small></div>
+                <input id="sw-emergency" type="checkbox" class="toggle" data-i18n-title="em_title" />
+              </label>
+            </div>
+
             <!-- 4-Mode Architecture Grid -->
             <div class="sec-head">
               <span data-i18n="deck_mode_label">معماری اتصال</span>
@@ -544,6 +551,17 @@
 
         <!-- ==================== TAB 4: SETTINGS & ACCOUNTS ==================== -->
         <section id="view-settings" class="view">
+          <div class="card bx-gap" id="bridge-card">
+              <div class="bx-line">
+                <div><b data-i18n="br_title">پل اضطراری با سرور</b><small data-i18n="br_desc"></small></div>
+                <input id="sw-bridge" type="checkbox" class="toggle" data-i18n-title="br_title" />
+              </div>
+              <div id="bridge-body" hidden>
+                <div id="bridge-list"></div>
+                <button id="bridge-add" type="button" class="bx-btn bx-add" data-i18n="br_add"></button>
+                <p class="bx-note" data-i18n="br_note"></p>
+              </div>
+            </div>
           <!-- Windscribe Account Card (moves cleanly to ws-quick-slot when needed) -->
           <div id="ws-settings-slot">
             <div id="ws-card" class="card">
@@ -843,6 +861,7 @@
     <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
 
     <script src="i18n.js"></script>
+    <script src="extras.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

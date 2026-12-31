@@ -67,6 +67,8 @@ CONNECT OPTIONS:
   --no-block-ads               disable ad/tracker blocking
   --no-kill-switch             disable nftables kill switch
   --fragment                   force TLS ClientHello fragmentation from the start
+  --emergency / --no-emergency serverless emergency mode for very heavy filtering
+  --bridge / --no-bridge       use the bridge servers listed in settings.json
   --ech [auto|BASE64]          enable Encrypted Client Hello (manual choice only)
   --no-ech                     disable Encrypted Client Hello
   --split-uid N                (TUN) let this uid bypass the tunnel (repeatable)
@@ -341,6 +343,10 @@ fn parse_connect_from(mut s: Settings, args: &[String]) -> Result<(Settings, boo
                     s.region = n;
                 }
             }
+            "--emergency" => s.emergency = true,
+            "--no-emergency" => s.emergency = false,
+            "--bridge" => s.bridge_enabled = true,
+            "--no-bridge" => s.bridge_enabled = false,
             "--tun" => s.routing = Routing::Tun,
             "--proxy" => s.routing = Routing::Proxy,
             "--port" => {

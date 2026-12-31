@@ -107,6 +107,7 @@ runs:
       run: |
         node --check apps/android/app/src/main/assets/ui/app.js
         node --check apps/android/app/src/main/assets/ui/i18n.js
+        node --check apps/android/app/src/main/assets/ui/extras.js
         node apps/android/app/src/main/assets/ui/check.js
         cargo test --locked -p sepehr-core -- ikecrypto ikestack wsproto wsmode
         cargo test --locked -p sepehr-android

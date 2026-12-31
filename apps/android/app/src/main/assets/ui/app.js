@@ -356,7 +356,7 @@
     "bridge_port", "split_bypass_cidrs", "split_direct_domains", "split_block_domains",
     "windscribe_location", "windscribe_protocol", "windscribe_port", "windscribe_dns",
     "windscribe_auto_switch", "windscribe_api_domains", "dns_servers",
-    "ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains",
+    "emergency", "bridge_enabled", "bridges", "ai_mode", "route_aether_defaults", "route_aether_domains", "route_clean_domains",
     "windscribe_direct_clean", "split_bypass_packages", "split_bypass_mode",
   ];
   const snapshot = () => JSON.stringify(SNAP_KEYS.map((k) => S[k]));
@@ -1096,6 +1096,7 @@
     setT("ai-desc", t(S.ai_mode ? "ai_state_on" : "ai_desc"));
     renderSmartNote();
     $("sw-iran").checked = !!S.bypass_iran;
+    window.SepehrExtras.render();
     $("sw-daily").checked = !!S.route_aether_defaults;
     $("sw-ads").checked = !!S.block_ads;
     $("sw-lan").checked = !!S.lan_share;
@@ -1399,6 +1400,7 @@
     const toggleAi = (v) => { S.ai_mode = !!v; $("sw-ai").checked = S.ai_mode; $("sw-ai-2").checked = S.ai_mode; setT("ai-desc", t(S.ai_mode ? "ai_state_on" : "ai_desc")); renderSmartNote(); persist(); };
     $("sw-ai").addEventListener("change", (e) => toggleAi(e.target.checked));
     $("sw-ai-2").addEventListener("change", (e) => toggleAi(e.target.checked));
+    window.SepehrExtras.init({ get: () => S, persist });
     $("sw-iran").addEventListener("change", (e) => { S.bypass_iran = e.target.checked; persist(); });
     $("sw-daily").addEventListener("change", (e) => { S.route_aether_defaults = e.target.checked; persist(); });
     $("sw-ads").addEventListener("change", (e) => { S.block_ads = e.target.checked; persist(); });

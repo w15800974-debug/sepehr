@@ -48,9 +48,11 @@ jobs:
         run: |
           node --check apps/desktop/ui/app.js
           node --check apps/desktop/ui/i18n.js
+          node --check apps/desktop/ui/extras.js
           node apps/desktop/ui/check.js
           node --check apps/android/app/src/main/assets/ui/app.js
           node --check apps/android/app/src/main/assets/ui/i18n.js
+          node --check apps/android/app/src/main/assets/ui/extras.js
           node apps/android/app/src/main/assets/ui/check.js
 
   nftables:

@@ -31,6 +31,9 @@ pub struct EngineSpec {
     pub manual_ech: Option<String>,
     /// Zero Trust-free consumer WARP only. Scan profile.
     pub scan: &'static str,
+    /// Flags and environment of the emergency switch and the bridge server.
+    pub extra_args: Vec<String>,
+    pub extra_env: Vec<(&'static str, String)>,
 }
 
 impl EngineSpec {
@@ -54,6 +57,7 @@ impl EngineSpec {
             a.push("--mark".into());
             a.push(format!("0x{m:x}"));
         }
+        a.extend(self.extra_args.iter().cloned());
         a
     }
 }
@@ -239,6 +243,7 @@ impl Engine {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        cmd.envs(spec.extra_env.iter().map(|(k, v)| (*k, v.as_str())));
         procguard::configure(&mut cmd);
         let mut child = cmd
             .spawn()
@@ -523,11 +528,52 @@ pub async fn connection_gate(addr: SocketAddr, timeout: Duration) -> Result<Gate
     run_gate(client_via(addr)?, timeout).await
 }
 
-/// The same gate for a full-system tunnel (Kernel WireGuard / strongSwan IKEv2): uses a fresh
-/// direct client so no stale pooled socket from an earlier interface can stall the check.
+/// Cloudflare anycast addresses that serve the two probe hosts.
+const GATE_PINS: [[u8; 4]; 2] = [[104, 16, 132, 229], [104, 16, 133, 229]];
+
+/// The same gate for a full-system tunnel (Kernel WireGuard / strongSwan IKEv2),
+/// with fresh direct clients so no stale pooled socket can stall the check.
+///
+/// Right after the system resolver is re-pointed into the tunnel, `getaddrinfo`
+/// can hang for its whole 5 s x 2 timeout. The probe therefore does not depend
+/// on it: the first attempt uses pinned addresses, and further attempts (system
+/// resolver, then pinned again) are started alongside instead of after it.
 pub async fn connection_gate_direct(timeout: Duration) -> Result<GateInfo> {
-    let connect_to = timeout.min(Duration::from_secs(10));
-    run_gate(build_direct_client(connect_to)?, timeout).await
+    let attempt = |delay: u64, pinned: bool| async move {
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        let mut b = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(0);
+        if pinned {
+            for host in ["cp.cloudflare.com", "www.cloudflare.com"] {
+                let addrs = GATE_PINS.map(|ip| SocketAddr::from((ip, 0)));
+                b = b.resolve_to_addrs(host, &addrs);
+            }
+        }
+        run_gate(
+            b.build()?,
+            timeout.saturating_sub(Duration::from_secs(delay)),
+        )
+        .await
+    };
+    let (first, second, third) = (attempt(0, true), attempt(2, false), attempt(5, true));
+    tokio::pin!(first, second, third);
+    let mut done = [false; 3];
+    let mut last = anyhow!("HTTP probe timed out");
+    while done != [true; 3] {
+        let (i, r) = tokio::select! {
+            r = &mut first, if !done[0] => (0, r),
+            r = &mut second, if !done[1] => (1, r),
+            r = &mut third, if !done[2] => (2, r),
+        };
+        done[i] = true;
+        match r {
+            Ok(info) => return Ok(info),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 /// Wait silently until a freshly brought-up kernel tunnel actually passes TCP packets.
@@ -725,6 +771,8 @@ mod tests {
             mark: Some(0xff),
             manual_ech: None,
             scan: "balanced",
+            extra_args: vec![],
+            extra_env: vec![],
         }
     }
 

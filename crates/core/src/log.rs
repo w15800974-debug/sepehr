@@ -185,8 +185,25 @@ fn is_ipv4_at(b: &[u8]) -> Option<usize> {
 /// * values after `password`, `token`, `secret`, `authHash`, `secure_token_sig`, `2fa_code`, `cookie`, `ike_user`, `ike_pass`, etc.
 /// * public IPv4: `203.0.113.77` → `203.0.x.x`; loopback/private are kept.
 /// * public IPv6: masked to `<prefix>::xxxx`; loopback/ULA/link-local are kept.
+static SECRETS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Register a password (the bridge server's) that no log line or report may carry.
+pub fn add_secret(secret: &str) {
+    if secret.len() < 3 {
+        return;
+    }
+    let mut g = SECRETS.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.iter().any(|s| s == secret) {
+        g.push(secret.to_string());
+    }
+}
+
 pub fn redact(s: &str) -> String {
-    redact_inner(&scrub_wg_keys(s))
+    let mut s = s.to_string();
+    for secret in SECRETS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        s = s.replace(secret.as_str(), "<secret>");
+    }
+    redact_inner(&scrub_wg_keys(&s))
 }
 
 /// Any 44-character base64 token ending in `=` is a WireGuard key (private,

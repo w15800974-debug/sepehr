@@ -25,6 +25,9 @@ zeroize = { version = "1.8", features = ["derive"] }
 aes = "0.8"
 cbc = "0.1"
 crypto-bigint = "0.5"
+russh = { version = "0.67", default-features = false, features = ["ring", "rsa", "key-ecdsa", "kex-ecdh", "kex-dh", "cipher-aes-ctr", "cipher-aes-gcm"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

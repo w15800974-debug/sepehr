@@ -45,6 +45,7 @@ pub mod tunshim;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod updater;
 pub mod uplink;
+pub mod upstream;
 pub mod wgstack;
 pub mod wgudp;
 pub mod windscribe;

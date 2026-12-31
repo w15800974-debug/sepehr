@@ -184,6 +184,12 @@
         <main id="main-scroll">
           <!-- ============================== 1. CONNECT / HOME ============================== -->
           <section class="view active" id="view-home">
+            <div class="card bx-em bx-gap">
+              <label class="bx-line">
+                <div><b data-i18n="em_title">حالت اضطراری بدون سرور</b><small data-i18n="em_desc"></small></div>
+                <label class="switch"><input id="sw-emergency" type="checkbox" data-i18n-title="em_title" /><span class="track"></span><span class="knob"></span></label>
+              </label>
+            </div>
             <div class="bento-home">
               <!-- Sculpted Celestial Gold Hero Stage -->
               <div class="card hero-card" id="hero-cockpit" data-phase="idle">
@@ -769,6 +775,17 @@
                   <div class="inset-list" id="toggles"></div>
                 </div>
 
+                <div class="card bx-gap" id="bridge-card">
+              <div class="bx-line">
+                <div><b data-i18n="br_title">پل اضطراری با سرور</b><small data-i18n="br_desc"></small></div>
+                <label class="switch"><input id="sw-bridge" type="checkbox" data-i18n-title="br_title" /><span class="track"></span><span class="knob"></span></label>
+              </div>
+              <div id="bridge-body" hidden>
+                <div id="bridge-list"></div>
+                <button id="bridge-add" type="button" class="bx-btn bx-add" data-i18n="br_add"></button>
+                <p class="bx-note" data-i18n="br_note"></p>
+              </div>
+            </div>
                 <div class="card" id="lan-card" hidden>
                   <h3 data-i18n="lan_title">اشتراک‌گذاری LAN</h3>
                   <p class="hint" data-i18n="lan_note">پس از اتصال فعال می‌شود؛ در گوشی یک پروکسی HTTP با این مشخصات بسازید یا QR را اسکن کنید.</p>
@@ -874,6 +891,7 @@
     <div class="toast" id="toast" hidden role="status" aria-live="polite"></div>
 
     <script src="i18n.js"></script>
+    <script src="extras.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

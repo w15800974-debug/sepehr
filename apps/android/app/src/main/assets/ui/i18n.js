@@ -1,5 +1,11 @@
 window.I18N = {
   fa: {
+    em_title: "حالت اضطراری بدون سرور", em_desc: "برای روزهای اختلال شدید: همهٔ توان ضد DPI اتر و سایفون یک‌جا. اتصال دیرتر برقرار می‌شود.",
+    br_title: "پل اضطراری با سرور", br_desc: "عبور از سرور خودتان (برای مثال سرور ایران در شرایط نیمه‌قطعی). سرورها به ترتیب آزموده می‌شوند.",
+    br_note: "پل فقط TCP دارد و سپهر خودکار از مسیرهای سازگار استفاده می‌کند. در SSH چیزی روی سرور نصب نمی‌شود. تغییرات با اتصال مجدد اعمال می‌شوند.",
+    br_kind: "نوع پل", br_ssh: "تونل SSH", br_socks5: "پروکسی SOCKS5", br_http: "پروکسی HTTP", br_https: "پروکسی HTTPS",
+    br_host: "آی‌پی یا نام سرور", br_port: "پورت", br_user: "نام کاربری", br_pass: "رمز عبور", br_user_opt: "نام کاربری (اختیاری)", br_pass_opt: "رمز عبور (اختیاری)",
+    br_add: "افزودن سرور پشتیبان", br_remove: "حذف",
     app_name: "سپهر",
     st_idle: "آماده",
     st_connecting: "در حال اتصال…",
@@ -305,6 +311,12 @@ window.I18N = {
     sw_rotating: "در حال تعویض سرور سایفون…",
   },
   en: {
+    em_title: "Serverless emergency mode", em_desc: "For days of heavy disruption: every anti-DPI means of Aether and Psiphon at once. Connecting takes longer.",
+    br_title: "Upstream bridge server", br_desc: "Go through a server of your own (for example one inside Iran during a partial blackout). Servers are tried in order.",
+    br_note: "A bridge carries TCP only, so Sepehr uses compatible paths automatically. SSH needs nothing installed on the server. Changes apply on reconnect.",
+    br_kind: "Bridge type", br_ssh: "SSH tunnel", br_socks5: "SOCKS5 proxy", br_http: "HTTP proxy", br_https: "HTTPS proxy",
+    br_host: "Server IP or host name", br_port: "Port", br_user: "User name", br_pass: "Password", br_user_opt: "User name (optional)", br_pass_opt: "Password (optional)",
+    br_add: "Add a fallback server", br_remove: "Remove",
     app_name: "Sepehr",
     st_idle: "Idle",
     st_connecting: "Connecting…",

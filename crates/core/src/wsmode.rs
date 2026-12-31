@@ -359,8 +359,10 @@ fn api_for(aether: Option<SocketAddr>, settings: &Settings) -> Api {
 /// standalone IKEv2 connects work even when `api.windscribe.com` is filtered directly.
 pub async fn refresh_cache_bg(settings: Settings, api_aether: Option<SocketAddr>) {
     let api = api_for(api_aether, &settings);
-    let need_ike = crate::windscribe::Stored::load()
-        .is_some_and(|st| !st.has_ike_creds() || st.ike_fetched_at == 0);
+    let need_ike = crate::windscribe::Stored::load().is_some_and(|st| {
+        let now = crate::memory::now_secs().max(0) as u64;
+        !st.has_ike_creds() || now.saturating_sub(st.ike_fetched_at) > 3600
+    });
     if need_ike {
         match api.refresh_ike_credentials().await {
             Ok(_) => log::info(
@@ -414,6 +416,9 @@ where
             crate::windscribe::Stored::load().and_then(|st| st.info.check_usable().err())
         {
             Some(err.into())
+        } else if crate::windscribe::load_inventory().is_some_and(|i| !i.locations.is_empty()) {
+            // cached and usable: the monitor re-checks inside the tunnel later
+            None
         } else {
             // Only probe remote status upfront when Aether is available (or quick 4s probe).
             let probe_api = Api {
@@ -821,6 +826,8 @@ async fn start_kernel_ports(
 ///   WireGuard.
 pub fn windscribe_via_aether(settings: &Settings, mode: Mode) -> bool {
     match mode {
+        // a bridge carries TCP only: Windscribe cannot go around Aether
+        Mode::AetherWindscribe if settings.bridge_active() => true,
         Mode::AetherWindscribe => {
             if crate::routes::smart_state(settings, mode) == crate::routes::SmartState::ThreeLane {
                 !settings.windscribe_direct_clean
@@ -1095,9 +1102,6 @@ pub async fn connect_with_api_aether(
     };
     let resolved = wsproto::resolve(pref, &ctx);
     let mut notice = resolved.notice.clone();
-    if let Some(n) = &notice {
-        log::warn(TAG, n);
-    }
     // v0.5.4: an explicit IKEv2 choice goes straight to IKEv2; the WireGuard config (a separate
     // API call) is only fetched if IKEv2 cannot be prepared or fails.
     let ike_only = pref == Protocol::Ikev2 && resolved.decision == Decision::Ikev2;

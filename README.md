@@ -73,6 +73,11 @@ chmod +x Sepehr-0.13.1-x86_64.AppImage && ./Sepehr-0.13.1-x86_64.AppImage
 
 > **سازگاری:** ریلیز روی Ubuntu 24.04 (glibc 2.39) ساخته می‌شود؛ یعنی glibc ≥ 2.38 لازم است (Ubuntu 24.04+، Debian 13، Fedora 39+، Arch).
 
+### شرایط فیلترینگ خیلی سنگین
+
+* **حالت اضطراری بدون سرور:** یک کلید در صفحهٔ اتصال (یا `--emergency`). همهٔ روش‌های ضد DPI اتر و سایفون را یک‌جا و با صبر بیشتر امتحان می‌کند.
+* **پل اضطراری با سرور:** در تنظیمات، یک یا چند سرور به ترتیب فالبک وارد کنید: تونل SSH (بدون نصب چیزی روی سرور، فقط نام کاربری و رمز)، یا پروکسی SOCKS5 / HTTP(S). پل فقط TCP دارد و سپهر خودکار مسیرهای سازگار را انتخاب می‌کند. رمز در `settings.json` (فقط برای کاربر خودتان خواندنی) ذخیره می‌شود و در لاگ نمی‌آید.
+
 ### پروکسی سیستم یا TUN؟
 
 | | پروکسی سیستم | تونل کامل (TUN) |
@@ -214,6 +219,11 @@ The packages enable `sepehr-helper.socket` and add the installing user to the gr
 TUN mode needs the `.deb`/`.rpm`/`.tar.gz` so Polkit can authorise the root-owned helper; the AppImage suits system-proxy mode.
 
 > **Compatibility:** built on Ubuntu 24.04 (glibc 2.39) → glibc ≥ 2.38 (Ubuntu 24.04+, Debian 13, Fedora 39+, Arch).
+
+### Very heavy filtering
+
+* **Serverless emergency mode:** one switch on the Connect page (or `--emergency`) that tries every anti-DPI means of Aether and Psiphon, patiently.
+* **Upstream bridge server:** in Settings, list one or more servers tried in order: an SSH tunnel (nothing to install on the server, just user name and password) or a SOCKS5 / HTTP(S) proxy. A bridge carries TCP only and Sepehr picks compatible paths. The password is kept in `settings.json` (readable by your user only) and never logged.
 
 ### System proxy vs TUN
 

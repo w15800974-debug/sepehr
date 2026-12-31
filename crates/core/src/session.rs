@@ -246,6 +246,7 @@ impl Session {
 
 #[allow(dead_code)]
 struct Live {
+    _bridge_server: Option<crate::upstream::Forwarder>,
     /// `None` in `windscribe` (direct) mode.
     engine: Option<Engine>,
     psiphon: Option<Psiphon>,
@@ -299,6 +300,7 @@ fn live_mode(live: &Live) -> Mode {
 
 impl Live {
     async fn teardown(mut self) {
+        crate::windscribe::set_tunnel_proxy(None);
         let _ = self.stop_uplink.send(true);
         // 1. routing first, so the user never has a dead proxy/route
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1222,6 +1224,11 @@ async fn handle_command(
                 settings.mode = m;
                 return None;
             }
+            // both switches change how every stage is built: no hot swap
+            if settings.emergency || settings.bridge_active() {
+                settings.mode = m;
+                return Some(Exit::Restart);
+            }
             let label = match switch_kind(from, m) {
                 SwitchKind::Same => return None,
                 SwitchKind::Hot(label) => label,
@@ -1483,6 +1490,10 @@ async fn establish(
     #[cfg(target_os = "android")] mut android_tun: Option<Arc<dyn AndroidTun>>,
 ) -> Result<Live> {
     paths::ensure_dir(&paths::data_dir())?;
+    // the previous session's tunnel is gone: API calls may not count on it
+    crate::windscribe::set_tunnel_proxy(None);
+    let effective = settings.effective();
+    let settings = &effective;
     let tun = settings.routing == Routing::Tun;
     let mode = settings.mode;
     let use_aether = mode.uses_aether();
@@ -1545,6 +1556,14 @@ async fn establish(
         helper = Some(c);
     }
 
+    // ---- upstream bridge (opened before any TUN exists) --------------------
+    let bridge_server = if settings.bridge_active() {
+        say(tx, Phase::Connecting, "connecting to your bridge server…");
+        Some(crate::upstream::start(&settings.bridges).await?)
+    } else {
+        None
+    };
+
     // ---- stage 1 -----------------------------------------------------------
     // the address of Aether's SOCKS5: 1819, or (v0.5.4) the race port of the winning instance
     let mut stage1: SocketAddr = ([127, 0, 0, 1], STAGE1_PORT).into();
@@ -1552,7 +1571,12 @@ async fn establish(
     let mut stage1_gate: Option<engine::GateInfo> = None;
     if let Some(bin) = aether_bin.as_ref() {
         say(tx, Phase::Connecting, "stage 1: Aether (anti-DPI)…");
-        let (e, tactic, gate_info) = bring_up_stage1(settings, bin, tun, tx).await?;
+        let (e, tactic, gate_info) = if settings.emergency || bridge_server.is_some() {
+            let via = bridge_server.as_ref().map(|b| b.addr);
+            bring_up_special(settings, bin, tun, via, tx).await?
+        } else {
+            bring_up_stage1(settings, bin, tun, tx).await?
+        };
         stage1 = e.addr();
         stage1_gate = Some(gate_info);
         publish(tx, |s| {
@@ -1614,7 +1638,8 @@ async fn establish(
             upstream: format!("socks5://{stage1}"),
             local_port: PSIPHON_LOCAL_PORT,
         })
-        .with_health(health.clone());
+        .with_health(health.clone())
+        .with_emergency(settings.emergency);
         let port = match p.start(&settings.region).await {
             Ok(port) => port,
             Err(e) => {
@@ -1754,8 +1779,16 @@ async fn establish(
         .as_ref()
         .map(|w| keep_direct_for_ws(w.cfg.endpoint_ip, ws_userspace, ws_via_aether))
         .unwrap_or_default();
+    // the app's own connection to the bridge server must stay outside the TUN
+    if tun {
+        for ip in bridge_server.iter().flat_map(|b| b.ips.iter()) {
+            if ip.is_ipv4() && !ip.is_loopback() {
+                keep_direct.push(format!("{ip}/32"));
+            }
+        }
+    }
     #[cfg(windows)]
-    if use_aether && tun {
+    if use_aether && tun && bridge_server.is_none() {
         // Bypass Aether's winning peer IP(s) via the physical gateway so Aether never loops into Wintun.
         for ip in engine::extract_peer_ips_from_dir(&paths::aether_dir(), "aether") {
             let cidr = format!("{ip}/32");
@@ -1778,7 +1811,10 @@ async fn establish(
         stage1_gate: if !chain && !use_ws { stage1_gate } else { None },
         ws_tunnel_dns,
     };
-    let no_udp = shim_no_udp(chain, ws_userspace);
+    let psiphon_only = engine
+        .as_ref()
+        .is_some_and(|e| e.spec.tactic.id == plan::PSIPHON_DIRECT);
+    let no_udp = shim_no_udp(chain, ws_userspace) || psiphon_only;
     let res = finish_establish(
         settings,
         tx,
@@ -1795,17 +1831,23 @@ async fn establish(
     .await;
     match res {
         Ok((bridges, egress, stats, uplink_h, shim, system_proxy, stop_uplink, _tun_params)) => {
+            // From here on the Windscribe API is asked through the tunnel only.
+            crate::windscribe::set_tunnel_proxy(bridges.first().map(|b| b.addr));
             // Quietly cache ServerCredentials & Inventory once any tunnel is up so future
             // standalone IKEv2 connects work even when `api.windscribe.com` is filtered.
             if crate::windscribe::Stored::load().is_some() {
                 let bg_settings = settings.clone();
-                let bg_aether = engine.is_some().then_some(stage1);
+                let bg_aether = bridges
+                    .first()
+                    .map(|b| b.addr)
+                    .or_else(|| engine.is_some().then_some(stage1));
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     wsmode::refresh_cache_bg(bg_settings, bg_aether).await;
                 });
             }
             Ok(Live {
+                _bridge_server: bridge_server,
                 engine,
                 psiphon: psi,
                 bridges,
@@ -2457,6 +2499,8 @@ fn spec_for(
         mark,
         manual_ech: settings.ech.clone(),
         scan: if race { "turbo" } else { "balanced" },
+        extra_args: vec![],
+        extra_env: vec![],
     }
 }
 
@@ -2679,6 +2723,130 @@ async fn bring_up_stage1(
         mem.save();
     }
     mem.save();
+    bail!("Aether could not establish a tunnel: {last_err}")
+}
+
+/// Tactic that last worked in [`bring_up_special`], tried first on reconnect.
+static LAST_SPECIAL: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+/// Longer than the 300 s Aether gives its `--thorough` sweep.
+const DEEP_SCAN_BUDGET: Duration = Duration::from_secs(330);
+
+/// Exit country of the handshake helper when the user picked none.
+const HANDSHAKE_REGION: &str = "DE";
+
+/// Stage 1 of the emergency switch and of a bridge server: one candidate at a
+/// time, never abandoned early, with patient budgets.
+async fn bring_up_special(
+    settings: &Settings,
+    bin: &std::path::Path,
+    tun: bool,
+    upstream: Option<SocketAddr>,
+    tx: &watch::Sender<Status>,
+) -> Result<(Engine, Tactic, engine::GateInfo)> {
+    let emergency = settings.emergency;
+    let _ = engine::quarantine_damaged_identities(&paths::aether_dir());
+    let psiphon = emergency
+        .then(|| paths::find_binary(psiphon::EXE_NAME))
+        .flatten();
+    // Psiphon's own sockets carry no fwmark: alone it may not sit under a
+    // desktop TUN, and with a Windscribe or Psiphon stage on top it is useless.
+    let psiphon_alone = settings.mode == Mode::Aether && (!tun || cfg!(target_os = "android"));
+    let mut list = plan::special_tactics(emergency, upstream.is_some(), psiphon.is_some());
+    list.retain(|t| t.id != plan::PSIPHON_DIRECT || psiphon_alone);
+    let last = *LAST_SPECIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = list.iter().position(|t| Some(t.id) == last) {
+        let t = list.remove(i);
+        list.insert(0, t);
+    }
+    let mut env: Vec<(&'static str, String)> = Vec::new();
+    if let Some(p) = &psiphon {
+        paths::ensure_dir(&paths::aether_dir())?;
+        let cfg = paths::aether_dir().join("psiphon-emergency.json");
+        paths::write_private(&cfg, br#"{"QUICNoiseProfile":"gfw"}"#)?;
+        env.push(("AETHER_PSIPHON_BIN", p.display().to_string()));
+        env.push(("AETHER_PSIPHON_CONFIG", cfg.display().to_string()));
+    }
+    let region = if settings.region.is_empty() {
+        HANDSHAKE_REGION.to_string()
+    } else {
+        settings.region.clone()
+    };
+    #[cfg(target_os = "linux")]
+    let mark = tun.then_some(FWMARK);
+    #[cfg(not(target_os = "linux"))]
+    let mark = None;
+    let mut mem = Memory::load();
+    let net = memory::network_key();
+    let mut knowledge = Knowledge::initial(upstream.is_none(), None);
+    let mut last_err = String::from("no tactic worked");
+    // Emergency only: when the whole chain failed, the TCP carriers get one more
+    // turn with a full sweep of the gateway ranges (Aether allows it 300 s).
+    let deep: Vec<(Tactic, bool)> = list
+        .iter()
+        .filter(|t| {
+            emergency && t.h2 && t.protocol != plan::Proto::Mim && t.id != plan::PSIPHON_DIRECT
+        })
+        .map(|t| (t.clone(), true))
+        .collect();
+    for (cand, sweep) in list.into_iter().map(|t| (t, false)).chain(deep) {
+        let port = free_loopback_port(STAGE1_PORT);
+        let mut spec = spec_for(&cand, bin, port, false, mark, settings);
+        if sweep {
+            spec.scan = "thorough";
+        }
+        if let Some(a) = upstream {
+            spec.extra_args
+                .extend(["--upstream".into(), format!("socks5://{a}")]);
+        }
+        if cand.id == plan::MASQUE_VIA {
+            spec.extra_args
+                .extend(["--handshake-via".into(), region.clone()]);
+        }
+        spec.extra_env = env.clone();
+        say(
+            tx,
+            Phase::Connecting,
+            &format!("stage 1: trying {}", cand.id),
+        );
+        let mut e = match Engine::spawn(spec).await {
+            Ok(e) => e,
+            Err(er) => {
+                last_err = er.to_string();
+                continue;
+            }
+        };
+        let budget = if sweep {
+            DEEP_SCAN_BUDGET
+        } else {
+            Duration::from_millis(cand.budget_ms)
+        };
+        if let Err(f) = e.wait_ready(budget, |_, _| false).await {
+            last_err = f.reason;
+            log::warn(TAG, &format!("{} failed: {last_err}", cand.id));
+            e.stop().await;
+            continue;
+        }
+        match engine::connection_gate(e.addr(), Duration::from_secs(30)).await {
+            Ok(info) => {
+                log::info(
+                    TAG,
+                    &format!("stage 1 up via {} (exit {})", cand.id, info.loc),
+                );
+                *LAST_SPECIAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(cand.id);
+                mem.record_success(&net, &plan::memory_key(&cand));
+                mem.save();
+                knowledge.tls_strikes = 0;
+                publish(tx, |s| s.knowledge = knowledge.describe());
+                return Ok((e, cand, info));
+            }
+            Err(er) => {
+                last_err = format!("{} served but carried no traffic: {er:#}", cand.id);
+                log::warn(TAG, &last_err);
+                e.stop().await;
+            }
+        }
+    }
     bail!("Aether could not establish a tunnel: {last_err}")
 }
 

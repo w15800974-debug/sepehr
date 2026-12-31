@@ -124,6 +124,11 @@ pub struct Settings {
     pub windscribe_api_domains: Vec<String>,
     /// v0.11.0 (Android): `"exclude"` (default: listed apps bypass VPN) or `"include"` (only listed apps use VPN).
     pub split_bypass_mode: String,
+    /// One switch for days of very heavy filtering: every anti-DPI means at once.
+    pub emergency: bool,
+    /// Dial through the user's own bridge server(s).
+    pub bridge_enabled: bool,
+    pub bridges: Vec<crate::upstream::Server>,
 }
 
 impl Default for Settings {
@@ -166,6 +171,9 @@ impl Default for Settings {
             windscribe_direct_clean: true,
             windscribe_api_domains: vec![],
             split_bypass_mode: "exclude".into(),
+            emergency: false,
+            bridge_enabled: false,
+            bridges: vec![],
         }
     }
 }
@@ -177,6 +185,22 @@ impl Settings {
     /// With two engines, does traffic that matches no rule take the Aether lane (v0.6.0)? True when
     /// the user wants something kept clean (AI Mode or Clean-IP domains): then only that goes through
     /// the metered clean engine. Otherwise the v0.5.x default (everything through the second engine).
+    pub fn bridge_active(&self) -> bool {
+        self.bridge_enabled && !self.bridges.is_empty()
+    }
+
+    /// The settings a session really runs with. A bridge carries TCP only, so
+    /// Windscribe has to ride Aether (WireGuard) behind it.
+    pub fn effective(&self) -> Settings {
+        let mut s = self.clone();
+        if s.bridge_active() && s.mode.uses_windscribe() {
+            s.mode = Mode::AetherWindscribe;
+            s.windscribe_direct_clean = false;
+            s.windscribe_protocol = "wireguard".into();
+        }
+        s
+    }
+
     pub fn default_to_aether(&self) -> bool {
         self.ai_mode || !self.route_clean_domains.is_empty()
     }
@@ -237,6 +261,10 @@ impl Settings {
                 None
             }
         });
+        self.bridges = crate::upstream::sanitize(&self.bridges);
+        for b in &self.bridges {
+            crate::log::add_secret(&b.password);
+        }
         self.lang = self.lang.trim().to_ascii_lowercase();
         if !["fa", "en"].contains(&self.lang.as_str()) {
             self.lang = "fa".into();
@@ -751,5 +779,23 @@ mod tests {
             s.split_bypass_packages,
             vec!["com.example.bank", "ir.mci.ecareapp"]
         );
+    }
+
+    #[test]
+    fn a_bridge_keeps_windscribe_on_tcp_capable_paths_only_while_enabled() {
+        let mut s = Settings {
+            mode: Mode::Windscribe,
+            bridges: vec![crate::upstream::Server {
+                host: "bridge.example".into(),
+                user: "root".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(s.effective().mode, Mode::Windscribe);
+        s.bridge_enabled = true;
+        let e = s.sanitize().effective();
+        assert_eq!(e.mode, Mode::AetherWindscribe);
+        assert_eq!(e.bridges[0].port, 22);
     }
 }

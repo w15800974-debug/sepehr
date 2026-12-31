@@ -190,6 +190,18 @@ pub fn build_config(
     cfg.to_string()
 }
 
+fn emergency_config(cfg: &str) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(cfg).unwrap_or_default();
+    if let Some(map) = v.as_object_mut() {
+        map.insert("QUICNoiseProfile".into(), json!("gfw"));
+        map.insert(
+            "EstablishTunnelTimeoutSeconds".into(),
+            json!(ESTABLISH_TIMEOUT_SECONDS * 2),
+        );
+    }
+    v.to_string()
+}
+
 /// Command line of the ConsoleClient. `-listenInterface` is deliberately absent.
 pub fn child_args(config: &Path, server_list: &Path, data_dir: &Path) -> Vec<std::ffi::OsString> {
     vec![
@@ -334,6 +346,7 @@ pub struct Psiphon {
     region: String,
     slot: u8,
     pub health: Arc<Health>,
+    emergency: bool,
 }
 
 impl Drop for Psiphon {
@@ -386,7 +399,20 @@ impl Psiphon {
             region: String::new(),
             slot: 0,
             health: Arc::new(Health::default()),
+            emergency: false,
         }
+    }
+
+    /// Emergency mode: the heavy QUIC noise profile and twice the patience.
+    /// (The noise only applies to dials Psiphon makes itself over UDP; behind
+    /// an upstream proxy it uses TCP protocols only.)
+    pub fn with_emergency(mut self, on: bool) -> Self {
+        self.emergency = on;
+        self
+    }
+
+    fn patience(&self, base: Duration) -> Duration {
+        base * if self.emergency { 2 } else { 1 }
     }
 
     /// Use a `Health` that is shared with the bridges (needed for the live
@@ -455,6 +481,11 @@ impl Psiphon {
             &self.spec.upstream,
             avoid_replay,
         );
+        let cfg = if self.emergency {
+            emergency_config(&cfg)
+        } else {
+            cfg
+        };
         let (cfg_path, list) = self.write_support_files(&data, &cfg_path, &cfg)?;
         let tmp_dir = data.join("tmp");
         self.shared = Arc::new(Shared::default());
@@ -555,7 +586,7 @@ impl Psiphon {
                 &format!("exit country {} ({})", region, regions::name(&region)),
             );
             self.spawn(&region, false).await?;
-            match self.establish(REGION_PASS, &region).await {
+            match self.establish(self.patience(REGION_PASS), &region).await {
                 Ok(p) => return Ok(p),
                 Err(e) => {
                     log::warn(
@@ -569,7 +600,7 @@ impl Psiphon {
             }
         }
         self.spawn("", false).await?;
-        self.establish(AUTO_PASS, "").await
+        self.establish(self.patience(AUTO_PASS), "").await
     }
 
     /// Replace only stage 2 with a different server (no replay, no affinity),
@@ -595,6 +626,7 @@ impl Psiphon {
                 region: region.clone(),
                 slot: next_slot,
                 health: self.health.clone(),
+                emergency: self.emergency,
             };
             let attempt = async {
                 next.spawn(&region, true).await?;
@@ -672,7 +704,7 @@ impl Psiphon {
                 self.reset_datastore();
                 self.region = String::new();
                 self.spawn("", true).await?;
-                self.establish(AUTO_PASS, "").await
+                self.establish(self.patience(AUTO_PASS), "").await
             }
             Err(e) => Err(e),
         }

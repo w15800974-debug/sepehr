@@ -1043,6 +1043,25 @@ fn direct_down_slot() -> &'static std::sync::Mutex<Option<std::time::Instant>> {
     DIRECT_DOWN_UNTIL.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+static TUNNEL_PROXY: std::sync::Mutex<Option<SocketAddr>> = std::sync::Mutex::new(None);
+
+/// While a session is connected: the local bridge that leads into the tunnel.
+/// Signed-in API calls then go through it and never directly.
+pub fn set_tunnel_proxy(addr: Option<SocketAddr>) {
+    *TUNNEL_PROXY.lock().unwrap_or_else(|e| e.into_inner()) = addr;
+}
+
+fn tunnel_proxy() -> Option<SocketAddr> {
+    *TUNNEL_PROXY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How long a request that has a usable cached answer may hold up a connect
+/// when no tunnel is there to carry it.
+const CACHED_CALL_BUDGET: Duration = Duration::from_secs(3);
+
+/// Cached IKEv2 credentials younger than this are used without asking first.
+const IKE_CACHE_SECS: u64 = 7 * 24 * 3600;
+
 /// Reset the negative reachability cache (called on network change / reconnect).
 pub fn reset_reachability_cache() {
     if let Ok(mut g) = direct_down_slot().lock() {
@@ -1298,43 +1317,68 @@ impl Api {
             }
         }
         let mut last = WsError::Network("no route".into());
-        let aether_up = self.route != Route::Direct
-            && crate::socks::greeting_ok(self.aether, Duration::from_millis(500)).await;
-        // Skip direct temporarily when it just failed and Aether is already up (avoids repeated stalls).
-        let skip_direct = self.route == Route::Auto && aether_up && direct_recently_failed();
-        if self.route != Route::Aether && !skip_direct {
-            for d in &domains {
-                match self.once(None, &api_host(d), &r).await {
-                    Err(e) if e.is_network() => {
-                        log::warn(TAG, &format!("direct {path} via {d} failed: {e}"));
-                        last = e;
-                    }
-                    other => {
-                        reset_reachability_cache();
-                        return other;
+        // connected: a signed-in request goes through the tunnel and nowhere else
+        if let Some(t) = tunnel_proxy().filter(|_| self.route != Route::Direct && auth.is_some()) {
+            if crate::socks::greeting_ok(t, Duration::from_millis(500)).await {
+                for d in &domains {
+                    match self.once(Some(t), &api_host(d), &r).await {
+                        Err(e) if e.is_network() => {
+                            log::warn(
+                                TAG,
+                                &format!("{path} through the tunnel via {d} failed: {e}"),
+                            );
+                            last = e;
+                        }
+                        other => return other,
                     }
                 }
-            }
-            note_direct_down(60);
-            if self.route == Route::Direct {
                 return Err(last);
             }
         }
-        // second line: through the Aether SOCKS5 listener (filtered network)
-        if aether_up {
-            for d in &domains {
-                match self.once(Some(self.aether), &api_host(d), &r).await {
-                    Err(e) if e.is_network() => {
-                        log::warn(TAG, &format!("{path} via Aether/{d} failed: {e}"));
-                        last = e;
+        let aether_up = self.route != Route::Direct
+            && crate::socks::greeting_ok(self.aether, Duration::from_millis(500)).await;
+        // With Aether already up, signed-in requests use it first: no stall on a
+        // filtered direct path. (Logins stay direct-first, away from captchas.)
+        let tunnel_first = self.route == Route::Aether || (aether_up && auth.is_some());
+        // Skip direct temporarily when it just failed and Aether is already up (avoids repeated stalls).
+        let skip_direct = self.route == Route::Auto && aether_up && direct_recently_failed();
+        let order: [bool; 2] = if tunnel_first {
+            [true, false]
+        } else {
+            [false, true]
+        };
+        for through_aether in order {
+            if through_aether {
+                if aether_up {
+                    for d in &domains {
+                        match self.once(Some(self.aether), &api_host(d), &r).await {
+                            Err(e) if e.is_network() => {
+                                log::warn(TAG, &format!("{path} via Aether/{d} failed: {e}"));
+                                last = e;
+                            }
+                            other => return other,
+                        }
                     }
-                    other => return other,
+                } else if self.route == Route::Aether {
+                    return Err(WsError::Network(
+                        "Aether is not running (connect in Aether mode first)".into(),
+                    ));
                 }
+            } else if self.route != Route::Aether && !skip_direct {
+                for d in &domains {
+                    match self.once(None, &api_host(d), &r).await {
+                        Err(e) if e.is_network() => {
+                            log::warn(TAG, &format!("direct {path} via {d} failed: {e}"));
+                            last = e;
+                        }
+                        other => {
+                            reset_reachability_cache();
+                            return other;
+                        }
+                    }
+                }
+                note_direct_down(60);
             }
-        } else if self.route == Route::Aether {
-            return Err(WsError::Network(
-                "Aether is not running (connect in Aether mode first)".into(),
-            ));
         }
         Err(last)
     }
@@ -1604,6 +1648,7 @@ impl Api {
             .ok_or_else(|| anyhow!("no usable Windscribe location for this account"))?;
         let (_, dc) = inv.datacenter(dc_id).context("unknown data centre")?;
         let node = inv.best_node(dc_id).context("no server in this location")?;
+        let cached_init = !st.hashed_cidr.is_empty() && valid_key(&st.wg_private);
         let mut force = false;
         loop {
             if !valid_key(&st.wg_private) || !valid_key(&st.wg_public) {
@@ -1646,18 +1691,26 @@ impl Api {
             allowed_ips: st.allowed_ips.clone(),
             hashed_cidr: vec![st.hashed_cidr.clone()],
         };
-        let v = self
-            .call(
-                Method::Post,
-                "WgConfigs/connect",
-                &[
-                    ("wg_pubkey", &st.wg_public),
-                    ("hostname", &node.host),
-                    ("wg_ttl", "0"),
-                ],
-                Some(&st.auth_hash),
-            )
-            .await;
+        let form = [
+            ("wg_pubkey", st.wg_public.as_str()),
+            ("hostname", node.host.as_str()),
+            ("wg_ttl", "0"),
+        ];
+        let call = self.call(
+            Method::Post,
+            "WgConfigs/connect",
+            &form,
+            Some(&st.auth_hash),
+        );
+        let carried = tunnel_proxy().is_some()
+            || crate::socks::greeting_ok(self.aether, Duration::from_millis(300)).await;
+        let v = if cached_init && !carried {
+            tokio::time::timeout(CACHED_CALL_BUDGET, call)
+                .await
+                .unwrap_or_else(|_| Err(WsError::Network("no answer in time".into())))
+        } else {
+            call.await
+        };
         let connect = match v.and_then(|v| parse_wg_connect(&v)) {
             Ok(c) => c,
             Err(e @ (WsError::SessionInvalid | WsError::Disabled(_) | WsError::QuotaExceeded)) => {
@@ -2155,6 +2208,22 @@ impl Api {
             .ok_or_else(|| anyhow!("no usable Windscribe location for this account"))?;
         let node = inv.best_node(dc_id).context("no server in this location")?;
         let server = ike_server_of(node).context("no IKEv2 address for this server")?;
+        let fresh = st.has_ike_creds()
+            && st.ike_fetched_at > 0
+            && unix_now().saturating_sub(st.ike_fetched_at) < IKE_CACHE_SECS;
+        let carried = tunnel_proxy().is_some()
+            || crate::socks::greeting_ok(self.aether, Duration::from_millis(300)).await;
+        if fresh && !carried {
+            // no stall on a filtered line: refreshed inside the tunnel once connected
+            let (username, password) = (st.ike_user.clone(), st.ike_pass.clone());
+            return Ok(IkeConfig {
+                server,
+                remote_id: node.host.clone(),
+                username,
+                password,
+                dns: WG_DNS.into(),
+            });
+        }
         let (username, password) = match self
             .call(
                 Method::Get,

@@ -1,0 +1,616 @@
+//! Emergency upstream bridge: a server of the user's own (plain SSH account, or
+//! a SOCKS5 / HTTP(S) proxy) that the engines dial through when this line is
+//! only half connected.
+//!
+//! The engines never see the server or its password. They get a loopback
+//! SOCKS5 port that only knows `CONNECT`: `UDP ASSOCIATE` is refused, so a
+//! datagram can never slip out directly next to the bridge. Several servers may
+//! be listed; when the one in use stops answering, the next connection moves
+//! down the list.
+
+use crate::{log, paths};
+use anyhow::{anyhow, bail, Context as _, Result};
+use base64::Engine as _;
+use russh::client;
+use russh::keys::{HashAlg, PublicKeyOrCertificate};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Mutex};
+
+const TAG: &str = "bridge-server";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const MAX_SERVERS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    #[default]
+    Ssh,
+    Socks5,
+    Http,
+    Https,
+}
+
+impl Kind {
+    pub fn default_port(self) -> u16 {
+        match self {
+            Kind::Ssh => 22,
+            Kind::Socks5 => 1080,
+            Kind::Http => 8080,
+            Kind::Https => 443,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct Server {
+    pub kind: Kind,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+}
+
+/// The password never reaches a log through `{:?}`.
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
+impl Server {
+    /// What logs and errors may say about a server: never user or password.
+    pub fn label(&self) -> String {
+        format!("{:?} {}:{}", self.kind, self.host, self.port).to_lowercase()
+    }
+
+    fn valid(&self) -> bool {
+        !self.host.is_empty()
+            && self.host.len() <= 253
+            && self
+                .host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-:_".contains(c))
+            && self.user.len() <= 255
+            && self.password.len() <= 255
+            && (self.kind != Kind::Ssh || !self.user.is_empty())
+    }
+}
+
+/// Trim, default the ports and drop unusable entries.
+pub fn sanitize(list: &[Server]) -> Vec<Server> {
+    list.iter()
+        .map(|s| {
+            let mut s = s.clone();
+            s.host = s
+                .host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
+            s.user = s.user.trim().to_string();
+            if s.port == 0 {
+                s.port = s.kind.default_port();
+            }
+            s
+        })
+        .filter(Server::valid)
+        .take(MAX_SERVERS)
+        .collect()
+}
+
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+/// Why a connection through a server failed: only a fault of the server itself
+/// moves on to the next one.
+enum Fail {
+    Server(anyhow::Error),
+    Target(anyhow::Error),
+}
+
+// ----------------------------------------------------------------- SSH ------
+
+struct HostCheck {
+    id: String,
+}
+
+fn known_hosts_file() -> std::path::PathBuf {
+    paths::data_dir().join("bridge_hosts.json")
+}
+
+impl client::Handler for HostCheck {
+    type Error = russh::Error;
+
+    /// Trust on first use. The entry is tied to the password too, so a
+    /// reinstalled server (new password) starts fresh.
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
+            return Ok(false);
+        };
+        let seen = key.fingerprint(HashAlg::Sha256).to_string();
+        let file = known_hosts_file();
+        let mut known: BTreeMap<String, String> = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        match known.get(&self.id) {
+            Some(pinned) if *pinned == seen => Ok(true),
+            Some(_) => {
+                log::error(
+                    TAG,
+                    "the server's SSH host key CHANGED since the first connection; refusing to send the password (delete bridge_hosts.json if you reinstalled the server)",
+                );
+                Ok(false)
+            }
+            None => {
+                known.insert(self.id.clone(), seen);
+                if let Ok(bytes) = serde_json::to_vec_pretty(&known) {
+                    let _ = paths::write_private(&file, &bytes);
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
+fn host_id(s: &Server) -> String {
+    use sha2::{Digest, Sha256};
+    let tag = Sha256::digest(format!("{}\0{}", s.user, s.password).as_bytes());
+    let tag: String = tag.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    format!("{}:{}#{tag}", s.host, s.port)
+}
+
+async fn ssh_session(s: &Server, addrs: &[SocketAddr]) -> Result<client::Handle<HostCheck>> {
+    let mut config = client::Config::default();
+    config.keepalive_interval = Some(Duration::from_secs(15));
+    config.keepalive_max = 3;
+    config.nodelay = true;
+    config.window_size = 4 * 1024 * 1024;
+    config.channel_buffer_size = 256;
+    let config = Arc::new(config);
+    let tcp = tcp_connect(addrs).await?;
+    let _ = tcp.set_nodelay(true);
+    let mut handle = client::connect_stream(config, tcp, HostCheck { id: host_id(s) })
+        .await
+        .map_err(|e| anyhow!("SSH handshake failed: {e}"))?;
+    let auth = handle
+        .authenticate_password(s.user.clone(), s.password.clone())
+        .await
+        .map_err(|e| anyhow!("SSH login failed: {e}"))?;
+    if !auth.success() {
+        bail!("SSH login refused: wrong user name or password, or password login is disabled");
+    }
+    Ok(handle)
+}
+
+// --------------------------------------------------------------- shared -----
+
+async fn tcp_connect(addrs: &[SocketAddr]) -> Result<TcpStream> {
+    let mut last = anyhow!("the server name did not resolve");
+    for a in addrs {
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(a)).await {
+            Ok(Ok(s)) => return Ok(s),
+            Ok(Err(e)) => last = anyhow!("cannot reach the server: {e}"),
+            Err(_) => last = anyhow!("cannot reach the server: timed out"),
+        }
+    }
+    Err(last)
+}
+
+/// SOCKS5 address field for a host name or literal.
+fn socks_addr(host: &str, port: u16) -> Vec<u8> {
+    let mut v = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => [&[1u8][..], &ip.octets()].concat(),
+        Ok(IpAddr::V6(ip)) => [&[4u8][..], &ip.octets()].concat(),
+        Err(_) => [&[3u8, host.len() as u8][..], host.as_bytes()].concat(),
+    };
+    v.extend_from_slice(&port.to_be_bytes());
+    v
+}
+
+async fn read_socks_host<S: AsyncRead + Unpin>(
+    s: &mut S,
+    atyp: u8,
+) -> std::io::Result<(String, u16)> {
+    let host = match atyp {
+        1 => {
+            let mut b = [0u8; 4];
+            s.read_exact(&mut b).await?;
+            Ipv4Addr::from(b).to_string()
+        }
+        4 => {
+            let mut b = [0u8; 16];
+            s.read_exact(&mut b).await?;
+            Ipv6Addr::from(b).to_string()
+        }
+        3 => {
+            let n = s.read_u8().await? as usize;
+            let mut b = vec![0u8; n];
+            s.read_exact(&mut b).await?;
+            String::from_utf8_lossy(&b).into_owned()
+        }
+        _ => return Err(std::io::ErrorKind::InvalidData.into()),
+    };
+    Ok((host, s.read_u16().await?))
+}
+
+async fn socks5_dial<S: Stream>(mut c: S, s: &Server, host: &str, port: u16) -> Result<S, Fail> {
+    let io = |e: std::io::Error| Fail::Server(anyhow!("SOCKS5 proxy: {e}"));
+    let auth = !s.user.is_empty();
+    let hello: &[u8] = if auth { &[5, 2, 0, 2] } else { &[5, 1, 0] };
+    c.write_all(hello).await.map_err(io)?;
+    let mut r = [0u8; 2];
+    c.read_exact(&mut r).await.map_err(io)?;
+    match r {
+        [5, 0] => {}
+        [5, 2] if auth => {
+            let mut m = vec![1, s.user.len() as u8];
+            m.extend_from_slice(s.user.as_bytes());
+            m.push(s.password.len() as u8);
+            m.extend_from_slice(s.password.as_bytes());
+            c.write_all(&m).await.map_err(io)?;
+            c.read_exact(&mut r).await.map_err(io)?;
+            if r[1] != 0 {
+                return Err(Fail::Server(anyhow!("SOCKS5 proxy refused the login")));
+            }
+        }
+        _ => return Err(Fail::Server(anyhow!("SOCKS5 proxy wants a login"))),
+    }
+    let mut req = vec![5, 1, 0];
+    req.extend(socks_addr(host, port));
+    c.write_all(&req).await.map_err(io)?;
+    let mut h = [0u8; 4];
+    c.read_exact(&mut h).await.map_err(io)?;
+    if h[1] != 0 {
+        return Err(Fail::Target(anyhow!("SOCKS5 proxy answered {}", h[1])));
+    }
+    read_socks_host(&mut c, h[3]).await.map_err(io)?;
+    Ok(c)
+}
+
+async fn http_dial<S: Stream>(mut c: S, s: &Server, host: &str, port: u16) -> Result<S, Fail> {
+    let io = |e: std::io::Error| Fail::Server(anyhow!("HTTP proxy: {e}"));
+    let target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+    if !s.user.is_empty() {
+        let token =
+            base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", s.user, s.password));
+        req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+    }
+    req.push_str("\r\n");
+    c.write_all(req.as_bytes()).await.map_err(io)?;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() > 8192 {
+            return Err(Fail::Server(anyhow!("HTTP proxy: oversized answer")));
+        }
+        head.push(c.read_u8().await.map_err(io)?);
+    }
+    let line = String::from_utf8_lossy(&head);
+    match line.split_whitespace().nth(1) {
+        Some("200") => Ok(c),
+        Some("407") => Err(Fail::Server(anyhow!("HTTP proxy refused the login"))),
+        code => Err(Fail::Target(anyhow!(
+            "HTTP proxy answered {}",
+            code.unwrap_or("nothing")
+        ))),
+    }
+}
+
+// ----------------------------------------------------------------- pool -----
+
+struct Entry {
+    server: Server,
+    addrs: Vec<SocketAddr>,
+    ssh: Mutex<Option<Arc<client::Handle<HostCheck>>>>,
+}
+
+pub struct Pool {
+    entries: Vec<Entry>,
+    active: AtomicUsize,
+}
+
+impl Pool {
+    /// Resolve every server now, before a TUN device changes how names resolve.
+    pub async fn new(servers: &[Server]) -> Pool {
+        let mut entries = Vec::new();
+        for server in sanitize(servers) {
+            log::add_secret(&server.password);
+            let addrs = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((server.host.as_str(), server.port)),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .map(|a| a.collect())
+            .unwrap_or_default();
+            entries.push(Entry {
+                server,
+                addrs,
+                ssh: Mutex::new(None),
+            });
+        }
+        Pool {
+            entries,
+            active: AtomicUsize::new(0),
+        }
+    }
+
+    /// Every address of every server: these must never be routed into the TUN.
+    pub fn ips(&self) -> Vec<IpAddr> {
+        let mut v: Vec<IpAddr> = self
+            .entries
+            .iter()
+            .flat_map(|e| e.addrs.iter().map(SocketAddr::ip))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    async fn via(&self, i: usize, host: &str, port: u16) -> Result<Box<dyn Stream>, Fail> {
+        let e = &self.entries[i];
+        let s = &e.server;
+        match s.kind {
+            Kind::Ssh => {
+                let handle = {
+                    let mut held = e.ssh.lock().await;
+                    match held.as_ref() {
+                        Some(h) if !h.is_closed() => h.clone(),
+                        _ => {
+                            let h = Arc::new(ssh_session(s, &e.addrs).await.map_err(Fail::Server)?);
+                            *held = Some(h.clone());
+                            h
+                        }
+                    }
+                };
+                match handle
+                    .channel_open_direct_tcpip(host, port.into(), "127.0.0.1", 0)
+                    .await
+                {
+                    Ok(ch) => Ok(Box::new(ch.into_stream())),
+                    Err(russh::Error::ChannelOpenFailure(r)) => Err(Fail::Target(anyhow!(
+                        "the SSH server could not open the connection ({r:?}); check AllowTcpForwarding"
+                    ))),
+                    Err(err) => {
+                        *e.ssh.lock().await = None;
+                        Err(Fail::Server(anyhow!("SSH tunnel: {err}")))
+                    }
+                }
+            }
+            Kind::Socks5 => {
+                let c = tcp_connect(&e.addrs).await.map_err(Fail::Server)?;
+                Ok(Box::new(socks5_dial(c, s, host, port).await?))
+            }
+            Kind::Http => {
+                let c = tcp_connect(&e.addrs).await.map_err(Fail::Server)?;
+                Ok(Box::new(http_dial(c, s, host, port).await?))
+            }
+            Kind::Https => {
+                let c = tcp_connect(&e.addrs).await.map_err(Fail::Server)?;
+                let mut roots = rustls::RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| Fail::Server(e.into()))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+                let name = rustls::pki_types::ServerName::try_from(s.host.clone())
+                    .map_err(|e| Fail::Server(e.into()))?;
+                let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+                    .connect(name, c)
+                    .await
+                    .map_err(|e| Fail::Server(anyhow!("HTTPS proxy TLS: {e}")))?;
+                Ok(Box::new(http_dial(tls, s, host, port).await?))
+            }
+        }
+    }
+
+    /// `CONNECT host:port` through the server in use, falling back down the list.
+    pub async fn open(&self, host: &str, port: u16) -> Result<Box<dyn Stream>> {
+        let n = self.entries.len();
+        let start = self.active.load(Ordering::Relaxed);
+        let mut last = anyhow!("no bridge server is configured");
+        for k in 0..n {
+            let i = (start + k) % n;
+            let attempt =
+                tokio::time::timeout(Duration::from_secs(20), self.via(i, host, port)).await;
+            match attempt {
+                Ok(Ok(stream)) => {
+                    if self.active.swap(i, Ordering::Relaxed) != i {
+                        log::warn(TAG, &format!("switched to bridge {} of {n}", i + 1));
+                    }
+                    return Ok(stream);
+                }
+                Ok(Err(Fail::Target(e))) => return Err(e),
+                Ok(Err(Fail::Server(e))) => {
+                    log::warn(TAG, &format!("{}: {e:#}", self.entries[i].server.label()));
+                    last = e;
+                }
+                Err(_) => {
+                    *self.entries[i].ssh.lock().await = None;
+                    last = anyhow!("{}: timed out", self.entries[i].server.label());
+                    log::warn(TAG, &format!("{last}"));
+                }
+            }
+        }
+        Err(last)
+    }
+}
+
+// ------------------------------------------------------------ forwarder -----
+
+/// The loopback SOCKS5 port the engines dial through. Dropping it closes it.
+pub struct Forwarder {
+    pub addr: SocketAddr,
+    pub ips: Vec<IpAddr>,
+    _stop: watch::Sender<bool>,
+}
+
+async fn serve_client(mut c: TcpStream, pool: Arc<Pool>) -> Result<()> {
+    let mut h = [0u8; 2];
+    c.read_exact(&mut h).await?;
+    let mut methods = vec![0u8; h[1] as usize];
+    c.read_exact(&mut methods).await?;
+    if h[0] != 5 {
+        bail!("not SOCKS5");
+    }
+    c.write_all(&[5, 0]).await?;
+    let mut req = [0u8; 4];
+    c.read_exact(&mut req).await?;
+    let (host, port) = read_socks_host(&mut c, req[3]).await?;
+    let reply = |code: u8| [5, code, 0, 1, 0, 0, 0, 0, 0, 0];
+    if req[1] != 1 {
+        // no UDP through a bridge, ever
+        c.write_all(&reply(7)).await?;
+        return Ok(());
+    }
+    match pool.open(&host, port).await {
+        Ok(mut far) => {
+            c.write_all(&reply(0)).await?;
+            let _ = tokio::io::copy_bidirectional(&mut c, &mut far).await;
+        }
+        Err(_) => c.write_all(&reply(5)).await?,
+    }
+    Ok(())
+}
+
+async fn listen(pool: Arc<Pool>) -> Result<Forwarder> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("cannot open the local bridge port")?;
+    let addr = listener.local_addr()?;
+    let ips = pool.ips();
+    let (stop, mut stopped) = watch::channel(false);
+    tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = stopped.changed() => break,
+                r = listener.accept() => match r {
+                    Ok((c, _)) => {
+                        tasks.spawn(serve_client(c, pool.clone()));
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                },
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            }
+        }
+    });
+    Ok(Forwarder {
+        addr,
+        ips,
+        _stop: stop,
+    })
+}
+
+/// Open the bridge: at least one server has to carry a connection.
+pub async fn start(servers: &[Server]) -> Result<Forwarder> {
+    let pool = Arc::new(Pool::new(servers).await);
+    pool.open("1.1.1.1", 443)
+        .await
+        .map_err(|e| anyhow!("no bridge server could be used: {e:#}"))?;
+    let server = &pool.entries[pool.active.load(Ordering::Relaxed)].server;
+    log::info(TAG, &format!("bridge ready through {}", server.label()));
+    listen(pool).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(kind: Kind, port: u16) -> Server {
+        Server {
+            kind,
+            host: "127.0.0.1".into(),
+            port,
+            user: "u".into(),
+            password: "s3cret-pass".into(),
+        }
+    }
+
+    /// A SOCKS5 proxy with a login that answers every CONNECT with an echo.
+    async fn fake_socks() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 4];
+                    c.read_exact(&mut b).await.unwrap();
+                    c.write_all(&[5, 2]).await.unwrap();
+                    let mut auth = [0u8; 3 + 1 + 11];
+                    c.read_exact(&mut auth[..4 + 11]).await.unwrap();
+                    c.write_all(&[1, 0]).await.unwrap();
+                    let mut req = [0u8; 4];
+                    c.read_exact(&mut req).await.unwrap();
+                    read_socks_host(&mut c, req[3]).await.unwrap();
+                    c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                    let (mut r, mut w) = c.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn sanitize_defaults_ports_and_hides_the_password() {
+        let mut ssh = server(Kind::Ssh, 0);
+        ssh.host = " example.ir ".into();
+        let mut bad = server(Kind::Socks5, 1);
+        bad.host = "a b".into();
+        let list = sanitize(&[ssh, bad]);
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].host.as_str(), list[0].port), ("example.ir", 22));
+        assert!(!format!("{list:?}").contains("s3cret"));
+    }
+
+    #[tokio::test]
+    async fn a_dead_server_falls_back_and_udp_is_refused() {
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let live = fake_socks().await;
+        let pool =
+            Arc::new(Pool::new(&[server(Kind::Socks5, dead), server(Kind::Socks5, live)]).await);
+        let fwd = listen(pool).await.unwrap();
+
+        let c = TcpStream::connect(fwd.addr).await.unwrap();
+        let plain = Server::default();
+        let mut c = socks5_dial(c, &plain, "example.com", 80)
+            .await
+            .unwrap_or_else(|_| panic!("CONNECT through the fallback failed"));
+        c.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        c.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ping");
+
+        let mut u = TcpStream::connect(fwd.addr).await.unwrap();
+        u.write_all(&[5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut r = [0u8; 4];
+        u.read_exact(&mut r).await.unwrap();
+        assert_eq!(r, [5, 0, 5, 7]);
+    }
+}
