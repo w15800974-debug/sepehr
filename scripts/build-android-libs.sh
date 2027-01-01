@@ -106,7 +106,10 @@ echo "::endgroup::"
 echo "::group::4/4 Building libsepehr_android.so (sepehr-android) & copying libc++_shared.so"
 (
   cd "$ROOT_DIR"
-  cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 26 -o "$JNI_DIR" build --release --locked -p sepehr-android
+  # The workspace release profile aborts on panic. The JNI library lives inside the app process
+  # and relies on catch_unwind (and tokio's task isolation), so it must unwind.
+  CARGO_PROFILE_RELEASE_PANIC=unwind \
+    cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 26 -o "$JNI_DIR" build --release --locked -p sepehr-android
 )
 copy_cxx_runtime() {
   local abi="$1" triple="$2"
@@ -152,7 +155,10 @@ for abi in arm64-v8a armeabi-v7a x86_64; do
           ;;
       esac
     done
-    # Verify 16 KB ELF LOAD alignment on Android 15/16 (arm64-v8a / x86_64).
+  done
+  # Verify 16 KB ELF LOAD alignment on Android 15/16 (arm64-v8a / x86_64).
+  for f in libaether.so libpsiphon.so libhev_socks5_tunnel.so libsepehr_android.so libc++_shared.so; do
+    p="$JNI_DIR/$abi/$f"
     if [ "$abi" = "arm64-v8a" ] || [ "$abi" = "x86_64" ]; then
       bad_align="$("$READELF" -lW "$p" | python3 -c '
 import sys
@@ -167,8 +173,9 @@ for line in sys.stdin:
             print(line.rstrip())
 ' || true)"
       if [ -n "$bad_align" ]; then
-        echo "WARNING: $abi/$f has PT_LOAD alignment < 16 KB:" >&2
+        echo "ERROR: $abi/$f has PT_LOAD alignment < 16 KB:" >&2
         echo "$bad_align" >&2
+        exit 1
       fi
     fi
   done

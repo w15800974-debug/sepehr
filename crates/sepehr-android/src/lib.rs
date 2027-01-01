@@ -302,15 +302,15 @@ async fn watch_session_loop(
                 *last_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(st_now);
             }
             Err(_) => {
+                let final_status = rx.borrow().clone();
+                let mut slot = session_slot.lock().unwrap_or_else(|e| e.into_inner());
+                // Checked under the slot lock: a newer start stores its session under it, and
+                // clearing that one would leave a running session that nothing can stop.
                 if session_gen.load(Ordering::SeqCst) == my_gen {
-                    let final_status = rx.borrow().clone();
-                    {
-                        *session_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    }
-                    if session_gen.load(Ordering::SeqCst) == my_gen {
-                        *last_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(final_status);
-                    }
-                    coord.signal_exit();
+                    *slot = None;
+                    *last_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(final_status);
+                    // the ended session already stopped the relay; do not block a runtime worker
+                    coord.signal_exit_fast();
                 }
                 break;
             }
@@ -424,6 +424,10 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_init(
         }
         paths::set_app_dirs(PathBuf::from(&fdir), PathBuf::from(&ldir));
         log::set_sink(crate::jni_ffi::android_log_sink);
+        // stderr goes nowhere on Android
+        std::panic::set_hook(Box::new(|info| {
+            log_android(true, &log::redact(&info.to_string()));
+        }));
         log::open_log_file();
         let st = state();
         if !ldir.is_empty() {
@@ -1166,6 +1170,9 @@ pub unsafe extern "system" fn Java_org_sepehr_app_NativeCore_wsLogout(
             Err(e) => return err_json(e),
         };
         let st = state();
+        // a waiting CAPTCHA would otherwise sign the user back in later
+        *st.ws_pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *st.ws_signup.lock().unwrap_or_else(|e| e.into_inner()) = None;
         runtime.block_on(async { ws_api_for(st, false).await.logout().await });
         ok_json(windscribe::public_view())
     })

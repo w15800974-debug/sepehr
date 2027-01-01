@@ -334,9 +334,9 @@
     toastTimer = setTimeout(() => { box.hidden = true; }, 3400);
   }
 
-  async function copyText(tx) {
+  async function copyText(tx, sensitive) {
     try {
-      await invoke("copy_text", { text: String(tx) });
+      await invoke("copy_text", { text: String(tx), sensitive: !!sensitive });
       toast(t("copied"));
     } catch (e) { toast(String(e), true); }
   }
@@ -723,15 +723,15 @@
       topKids.push(el("div", { class: "grow" },
         el("small", { class: "muted", text: t("lan_share_d") }),
         el("div", { class: "mt4" }, el("b", { dir: "ltr", class: "sel-text", text: hostPort }))));
-      const mkField = (labelKey, val) => el("div", { class: "lan-field" },
+      const mkField = (labelKey, val, secret) => el("div", { class: "lan-field" },
         el("small", { text: t(labelKey) }),
         el("code", { dir: "ltr", class: "sel-text", text: val }),
-        el("button", { type: "button", class: "btn small ghost", text: t("copy"), onclick: () => copyText(val) }));
+        el("button", { type: "button", class: "btn small ghost", text: t("copy"), onclick: () => copyText(val, secret) }));
       const fields = el("div", { class: "lan-fields" },
-        info.url ? mkField("lan_url_l", info.url) : null,
+        info.url ? mkField("lan_url_l", info.url, true) : null,
         mkField("lan_addr_l", hostPort),
         mkField("lan_user_l", info.user || "sepehr"),
-        info.password ? mkField("lan_pass_l", info.password) : null);
+        info.password ? mkField("lan_pass_l", info.password, true) : null);
       box.replaceChildren(el("div", { class: "lan-top" }, ...topKids), fields);
       box.hidden = false;
     } catch (_) { box.hidden = true; }
@@ -946,7 +946,7 @@
   }
 
   async function wsAccountCopyHash(id) {
-    try { await copyText(await invoke("ws_account_reveal", { id })); }
+    try { await copyText(await invoke("ws_account_reveal", { id }), true); }
     catch (e) { toast(String(e), true); }
   }
 

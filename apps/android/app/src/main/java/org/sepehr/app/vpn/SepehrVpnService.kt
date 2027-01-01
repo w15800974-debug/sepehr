@@ -19,6 +19,8 @@ import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
 import android.service.quicksettings.TileService
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -38,9 +40,6 @@ import java.util.concurrent.atomic.AtomicLong
 
 class SepehrVpnService : VpnService() {
     private val lifecycleLock = Any()
-    private val controlExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "sepehr-vpn-ctrl")
-    }
     private val netHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
     private val generation = AtomicLong(0L)
@@ -69,6 +68,7 @@ class SepehrVpnService : VpnService() {
     @Volatile
     private var isUnderlyingMetered: Boolean = false
     private var pendingNetNotify: Runnable? = null
+    private var pendingSignalChange = false
     @Volatile
     private var currentLanguage: String = "fa"
     @Volatile
@@ -81,6 +81,17 @@ class SepehrVpnService : VpnService() {
         destroyed = false
         revoked = false
         activeInstance = this
+    }
+
+    // Android 12+ hides these from Settings.Secure; only the VpnService itself can ask.
+    private fun rememberAlwaysOn() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        runCatching {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_ALWAYS_ON, isAlwaysOn)
+                .putBoolean(KEY_LOCKDOWN, isLockdownEnabled)
+                .apply()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -96,6 +107,7 @@ class SepehrVpnService : VpnService() {
     private fun handleStartOrRestart() {
         currentLanguage = readLanguageFast()
         enterForeground(initialConnectingTitle(), "")
+        rememberAlwaysOn()
 
         if (VpnService.prepare(this) != null) {
             synchronized(lifecycleLock) {
@@ -105,6 +117,9 @@ class SepehrVpnService : VpnService() {
                 val gen = generation.incrementAndGet()
                 stopSelfSafeLocked(gen)
             }
+            // consent is gone: a session that is still running must not linger without a TUN
+            NativeCore.cancelTunWait()
+            controlExecutor.execute { NativeCore.stopSession() }
             return
         }
 
@@ -134,6 +149,10 @@ class SepehrVpnService : VpnService() {
             if (prevWorkerToJoin != null) {
                 runCatching { prevWorkerToJoin.join(6000L) }
             }
+            // The worker of a destroyed instance may still be waiting inside the (process-wide)
+            // native core: it would take, and refuse, this session's "up" request.
+            retiringWorker?.let { old -> runCatching { old.join(6000L) } }
+            retiringWorker = null
             synchronized(lifecycleLock) {
                 if (!wantRunning || generation.get() != startGen || destroyed || revoked) {
                     return@execute
@@ -168,11 +187,6 @@ class SepehrVpnService : VpnService() {
         }
         NativeCore.cancelTunWait()
         stopVpn(stopGen)
-    }
-
-    internal fun requestRestart() {
-        if (destroyed) return
-        handleStartOrRestart()
     }
 
     private fun isActiveWorker(myWorkerGen: Long): Boolean =
@@ -286,7 +300,12 @@ class SepehrVpnService : VpnService() {
                         ) {
                             val title = formatNotifTitle(st, phase)
                             val body = formatNotifBody(st, phase, interactive)
-                            updateNotification(title, body)
+                            // under the lock: a notify after stopForeground would stick forever
+                            synchronized(lifecycleLock) {
+                                if (running.get() && activeNotifGen == myNotifGen) {
+                                    updateNotification(title, body)
+                                }
+                            }
                             if (phase == "connected" && interactive) {
                                 lastSpeedUpdateMs = nowMs
                             }
@@ -477,11 +496,6 @@ class SepehrVpnService : VpnService() {
 
     private fun registerNetworkCallback() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        val req = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return
@@ -511,8 +525,19 @@ class SepehrVpnService : VpnService() {
                 }
             }
         }
+        // Follow the one network that carries traffic (Sepehr is excluded from its own VPN).
+        // Watching every network would flip between Wi-Fi and an idle mobile link on each
+        // capability update and reconnect the tunnel every time.
         try {
-            cm.registerNetworkCallback(req, cb)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val req = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build()
+                cm.registerBestMatchingNetworkCallback(req, cb, netHandler)
+            } else {
+                cm.registerDefaultNetworkCallback(cb, netHandler)
+            }
             netCallback = cb
         } catch (e: Throwable) {
             Log.w(TAG, "registerNetworkCallback failed", e)
@@ -540,11 +565,15 @@ class SepehrVpnService : VpnService() {
 
     private fun scheduleNetworkNotify(key: String, signalChange: Boolean) {
         pendingNetNotify?.let { netHandler.removeCallbacks(it) }
+        // a capability update right after a switch must not debounce the switch away
+        pendingSignalChange = pendingSignalChange || signalChange
         val r = Runnable {
             if (destroyed || !wantRunning) return@Runnable
-            if (signalChange || key != lastNotifiedNetKey) {
+            val signal = pendingSignalChange
+            pendingSignalChange = false
+            if (signal || key != lastNotifiedNetKey) {
                 lastNotifiedNetKey = key
-                NativeCore.notifyNetworkChanged(key, signalChange)
+                NativeCore.notifyNetworkChanged(key, signal)
             }
         }
         pendingNetNotify = r
@@ -573,6 +602,10 @@ class SepehrVpnService : VpnService() {
     private fun unregisterNetworkCallback() {
         pendingNetNotify?.let { netHandler.removeCallbacks(it) }
         pendingNetNotify = null
+        pendingSignalChange = false
+        lastPhysicalNet = null
+        lostAllNetworks = false
+        lastNotifiedNetKey = ""
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val cb = netCallback
         netCallback = null
@@ -582,15 +615,33 @@ class SepehrVpnService : VpnService() {
         }
     }
 
+    // The key names the network for the per-network tactic memory, so it must be the same each
+    // time the phone joins that network again (a network handle never is).
     private fun networkKeyFromCaps(network: Network, caps: NetworkCapabilities?): String {
+        if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) {
+            val operator = runCatching {
+                var tm: TelephonyManager? = getSystemService(TelephonyManager::class.java)
+                val sub = SubscriptionManager.getDefaultDataSubscriptionId()
+                if (sub != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                    tm = tm?.createForSubscriptionId(sub)
+                }
+                tm?.networkOperator
+            }.getOrNull().orEmpty()
+            return "cell:$operator"
+        }
         val kind = when {
-            caps == null -> "net"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cell"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "eth"
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "wifi"
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "eth"
             else -> "net"
         }
-        return "$kind:${network.networkHandle}"
+        val link = runCatching {
+            getSystemService(ConnectivityManager::class.java)?.getLinkProperties(network)
+        }.getOrNull() ?: return kind
+        // IPv4 only: IPv6 resolvers and routers change with the delegated prefix
+        val gateways = link.routes.filter { it.isDefaultRoute }
+            .mapNotNull { (it.gateway as? Inet4Address)?.hostAddress }
+        val dns = link.dnsServers.filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }
+        return "$kind:${gateways.sorted().joinToString(",")}|${dns.sorted().joinToString(",")}"
     }
 
     private fun enterForeground(title: String, body: String) {
@@ -619,10 +670,10 @@ class SepehrVpnService : VpnService() {
     }
 
     private fun initialConnectingTitle(): String =
-        if (currentLanguage == "fa") "در حال اتصال…" else getString(R.string.notif_connecting)
+        if (currentLanguage == "fa") "در حال اتصال…" else "Connecting…"
 
     private fun disconnectActionLabel(): String =
-        if (currentLanguage == "fa") "قطع اتصال" else getString(R.string.notif_disconnect)
+        if (currentLanguage == "fa") "قطع اتصال" else "Disconnect"
 
     private fun buildNotification(title: String, body: String): android.app.Notification {
         val openIntent = PendingIntent.getActivity(
@@ -784,7 +835,7 @@ class SepehrVpnService : VpnService() {
             running.set(false)
             notifThread?.interrupt()
             notifThread = null
-            workerThread?.interrupt()
+            retiringWorker = workerThread
             workerThread = null
             unregisterNetworkCallback()
             closeTunInterface()
@@ -796,7 +847,6 @@ class SepehrVpnService : VpnService() {
         if (needStop) {
             runCatching { controlExecutor.execute { NativeCore.stopSession() } }
         }
-        controlExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -810,6 +860,29 @@ class SepehrVpnService : VpnService() {
         private const val NOTIF_POLL_IDLE_MS = 5000L
         private const val SPEED_UPDATE_INTERVAL_MS = 4000L
         private const val NET_DEBOUNCE_MS = 400L
+        private const val PREFS_NAME = "sepehr_vpn_state"
+        private const val KEY_ALWAYS_ON = "always_on"
+        private const val KEY_LOCKDOWN = "lockdown"
+
+        // Process-wide, like the native core: a stop queued by a destroyed instance must run
+        // before (never after) the start of the next one.
+        private val controlExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "sepehr-vpn-ctrl")
+        }
+
+        @Volatile
+        private var retiringWorker: Thread? = null
+
+        /** (always-on, lockdown) as last seen by the service, or null below Android 10. */
+        fun alwaysOnState(context: Context): Pair<Boolean, Boolean>? {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+            activeInstance?.takeIf { !it.destroyed }?.let { s ->
+                runCatching { return s.isAlwaysOn to s.isLockdownEnabled }
+            }
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (!prefs.contains(KEY_ALWAYS_ON)) return null
+            return prefs.getBoolean(KEY_ALWAYS_ON, false) to prefs.getBoolean(KEY_LOCKDOWN, false)
+        }
 
         @Volatile
         private var activeInstance: SepehrVpnService? = null
@@ -822,12 +895,9 @@ class SepehrVpnService : VpnService() {
             ContextCompat.startForegroundService(context, i)
         }
 
+        // Always through onStartCommand: an instance that already called stopSelf() would
+        // otherwise be destroyed right after a direct restart, dropping it.
         fun restart(context: Context) {
-            val inst = activeInstance
-            if (inst != null && !inst.destroyed) {
-                inst.requestRestart()
-                return
-            }
             val i = Intent(context, SepehrVpnService::class.java).setAction(ACTION_RESTART)
             ContextCompat.startForegroundService(context, i)
         }

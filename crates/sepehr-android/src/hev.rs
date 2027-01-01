@@ -13,14 +13,24 @@ use std::sync::Condvar;
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+#[cfg(any(target_os = "android", test))]
+use std::time::Duration;
 #[cfg(target_os = "android")]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[cfg(target_os = "android")]
 const HEV_INIT: u8 = 0;
 #[cfg(target_os = "android")]
 const HEV_RUNNING: u8 = 1;
 const HEV_STOPPED: u8 = 2;
+
+/// `hev_socks5_tunnel_quit` called while no tunnel runs (hev-socks5-tunnel 2.20.0) is latched
+/// and makes the *next* run return at once with success. Such a run is started a second time;
+/// the latch is consumed by the first one.
+#[cfg(any(target_os = "android", test))]
+fn is_stale_quit_exit(rc: i32, still_wanted: bool, ran_for: Duration, attempt: u32) -> bool {
+    rc == 0 && still_wanted && attempt == 1 && ran_for < Duration::from_millis(500)
+}
 
 /// Build the `hev-socks5-tunnel` YAML configuration pointing at `127.0.0.1:<port>`.
 /// `tunnel.ipv6` is intentionally omitted: Android `VpnService` routes `::/0` into `tun_fd`
@@ -238,8 +248,23 @@ impl HevRunner {
                     .is_ok()
                 {
                     let len = yaml.len() as c_uint;
-                    // SAFETY: `yaml` outlives `main_fn` and `dup_fd` is valid and owned by this thread.
-                    unsafe { main_fn(yaml.as_ptr(), len, dup_fd) }
+                    let mut attempt = 1;
+                    loop {
+                        let began = Instant::now();
+                        // SAFETY: `yaml` outlives `main_fn` and `dup_fd` is valid and owned by this thread.
+                        let rc = unsafe { main_fn(yaml.as_ptr(), len, dup_fd) };
+                        let wanted = state.load(Ordering::SeqCst) == HEV_RUNNING;
+                        if !is_stale_quit_exit(rc, wanted, began.elapsed(), attempt) {
+                            if rc != 0 {
+                                crate::jni_ffi::log_android(
+                                    true,
+                                    &format!("hev-socks5-tunnel exited with code {rc}"),
+                                );
+                            }
+                            break rc;
+                        }
+                        attempt += 1;
+                    }
                 } else {
                     0
                 };
@@ -338,6 +363,19 @@ impl HevRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_instant_clean_first_exit_is_a_stale_quit() {
+        let quick = Duration::from_millis(5);
+        assert!(is_stale_quit_exit(0, true, quick, 1));
+        assert!(!is_stale_quit_exit(0, true, quick, 2), "retry once only");
+        assert!(
+            !is_stale_quit_exit(0, false, quick, 1),
+            "quit was asked for"
+        );
+        assert!(!is_stale_quit_exit(-1, true, quick, 1), "a real failure");
+        assert!(!is_stale_quit_exit(0, true, Duration::from_secs(3), 1));
+    }
 
     #[test]
     fn hev_yaml_points_to_shim_and_disables_ipv6() {

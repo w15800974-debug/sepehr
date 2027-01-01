@@ -4,17 +4,40 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import org.json.JSONObject
 import org.sepehr.app.MainActivity
 import org.sepehr.app.NativeCore
-import org.sepehr.app.R
 
 class SepehrTileService : TileService() {
+    private val handler = Handler(Looper.getMainLooper())
+
+    // requestListeningState() only reaches "active mode" tiles, so while the shade is open
+    // this tile has to follow the connection itself.
+    private val poll = object : Runnable {
+        override fun run() {
+            syncTile()
+            handler.postDelayed(this, POLL_MS)
+        }
+    }
+
     override fun onStartListening() {
         super.onStartListening()
-        syncTile()
+        handler.removeCallbacks(poll)
+        poll.run()
+    }
+
+    override fun onStopListening() {
+        handler.removeCallbacks(poll)
+        super.onStopListening()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(poll)
+        super.onDestroy()
     }
 
     override fun onClick() {
@@ -27,12 +50,12 @@ class SepehrTileService : TileService() {
     }
 
     private fun handleTileClick() {
+        // the service counts as active before the session reports "connecting"
         val phase = currentPhase()
-        val serviceRetrying = phase == "error" && SepehrVpnService.isServiceActive()
-        val active = phase == "connected" ||
+        val active = SepehrVpnService.isServiceActive() ||
+            phase == "connected" ||
             phase == "connecting" ||
-            phase == "reconnecting" ||
-            serviceRetrying
+            phase == "reconnecting"
         if (active) {
             SepehrVpnService.stop(this)
             syncTile(Tile.STATE_INACTIVE, "")
@@ -89,7 +112,8 @@ class SepehrTileService : TileService() {
             res.optJSONObject("data")
         }.getOrNull()
         val fa = readLanguage() == "fa"
-        val phase = status?.optString("phase", "idle") ?: "idle"
+        var phase = status?.optString("phase", "idle") ?: "idle"
+        if (phase == "idle" && SepehrVpnService.isServiceActive()) phase = "connecting"
         val serviceRetrying = phase == "error" && SepehrVpnService.isServiceActive()
         val active = phase == "connected" ||
             phase == "connecting" ||
@@ -104,13 +128,17 @@ class SepehrTileService : TileService() {
                 "connecting" -> if (fa) "در حال اتصال…" else "Connecting…"
                 "reconnecting" -> if (fa) "اتصال مجدد…" else "Reconnecting…"
                 "error" -> if (serviceRetrying) {
-                    if (fa) getString(R.string.tile_retrying) else "Error · Retrying…"
+                    if (fa) "خطا · تلاش مجدد…" else "Error · Retrying…"
                 } else {
-                    if (fa) getString(R.string.tile_error) else "Error"
+                    if (fa) "خطای اتصال" else "Error"
                 }
                 else -> ""
             }
         }
         tile.updateTile()
+    }
+
+    private companion object {
+        const val POLL_MS = 1500L
     }
 }

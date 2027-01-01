@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
+import android.os.PersistableBundle
 import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -40,7 +41,13 @@ class AppBridge(
         cmd == "notif_status" ||
         cmd == "get_system_status" ||
         cmd == "apply_theme" ||
-        cmd == "copy_text"
+        cmd == "copy_text" ||
+        // never queued behind a slow command of the worker pool
+        cmd == "disconnect" ||
+        // one thread, so settings are written in the order the UI sent them
+        cmd == "save_settings" ||
+        cmd == "set_mode_live" ||
+        cmd == "connect"
 
     @JavascriptInterface
     fun postMessage(callId: String, cmd: String, argsJson: String) {
@@ -163,10 +170,18 @@ class AppBridge(
                 }
                 "copy_text" -> {
                     val text = args.optString("text", "")
+                    val sensitive = args.optBoolean("sensitive", false)
                     activity.runOnUiThread {
                         val res = runCatching {
                             val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("Sepehr", text))
+                            val clip = ClipData.newPlainText("Sepehr", text)
+                            if (sensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                // keeps passwords out of the Android 13+ clipboard preview
+                                clip.description.extras = PersistableBundle().apply {
+                                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+                                }
+                            }
+                            cm?.setPrimaryClip(clip)
                         }
                         if (res.isSuccess) {
                             reply(callId, true, JSONObject().put("copied", true), null)

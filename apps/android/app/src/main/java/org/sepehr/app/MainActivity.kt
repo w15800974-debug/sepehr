@@ -37,6 +37,7 @@ import androidx.webkit.WebViewAssetLoader
 import org.json.JSONObject
 import org.sepehr.app.ui.AppBridge
 import org.sepehr.app.vpn.SepehrVpnService
+import java.io.ByteArrayInputStream
 
 class MainActivity : AppCompatActivity() {
     private lateinit var rootLayout: FrameLayout
@@ -143,7 +144,13 @@ class MainActivity : AppCompatActivity() {
                 view: WebView,
                 request: WebResourceRequest
             ): WebResourceResponse? {
-                return assetLoader.shouldInterceptRequest(request.url)
+                val local = assetLoader.shouldInterceptRequest(request.url)
+                if (local != null) return local
+                // The UI is fully bundled: nothing from the network may load into the bridged
+                // WebView. `data:` URLs (the CAPTCHA images) also come through here.
+                val scheme = request.url.scheme
+                if (scheme != "http" && scheme != "https") return null
+                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
             }
 
             override fun shouldOverrideUrlLoading(
@@ -468,13 +475,14 @@ class MainActivity : AppCompatActivity() {
                 val pm = context.getSystemService(PowerManager::class.java)
                 pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
             }.getOrDefault(false)
-            val alwaysOn = runCatching {
+            val vpnState = SepehrVpnService.alwaysOnState(context)
+            val alwaysOn = vpnState?.first ?: runCatching {
                 val app = Settings.Secure.getString(context.contentResolver, "always_on_vpn_app")
                 app == context.packageName
             }.getOrDefault(false)
-            val lockdown = alwaysOn && runCatching {
+            val lockdown = vpnState?.second ?: (alwaysOn && runCatching {
                 Settings.Secure.getInt(context.contentResolver, "always_on_vpn_lockdown", 0) != 0
-            }.getOrDefault(false)
+            }.getOrDefault(false))
             val privateDns = getPrivateDnsMode(context)
             val abi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
             val (verName, verCode) = getAppVersionInfo(context)

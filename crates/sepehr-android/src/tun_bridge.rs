@@ -129,8 +129,9 @@ impl TunCoordinator {
                 return Err(anyhow!("TUN session stopped"));
             }
             *up = None;
+            // pushed under the lock: a concurrent exit clears the queue only after this
+            self.push_event(TunEvent::Up(mtu));
         }
-        self.push_event(TunEvent::Up(mtu));
         let mut guard = self.up_result.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while guard.is_none() {
@@ -174,8 +175,21 @@ impl TunCoordinator {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let mut hev = self.hev.lock().unwrap_or_else(|e| e.into_inner());
-            hev.start(dir.as_ref(), mtu, SHIM_PORT, tun_fd)
-                .map_err(|e| format!("{e:#}"))
+            // `signal_exit` sets the flag before it takes this lock, and `signal_exit_fast`
+            // only tries the lock: check on both sides of the start, or the relay outlives it.
+            if self.cancelled.load(Ordering::SeqCst) {
+                Err("TUN session stopped".to_string())
+            } else {
+                let started = hev
+                    .start(dir.as_ref(), mtu, SHIM_PORT, tun_fd)
+                    .map_err(|e| format!("{e:#}"));
+                if self.cancelled.load(Ordering::SeqCst) {
+                    hev.stop();
+                    Err("TUN session stopped".to_string())
+                } else {
+                    started
+                }
+            }
         };
         let out = res.clone().map_err(|e| anyhow!(e));
         *self.up_result.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);

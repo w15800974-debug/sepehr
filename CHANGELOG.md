@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Fixed (Android audit)
+* A stop that reached hev-socks5-tunnel while it was not running made the next tunnel exit at once.
+* Network handling follows only the network that carries traffic; with Wi-Fi and mobile data both up the tunnel no longer reconnects repeatedly. A network switch is no longer lost to the debounce.
+* The per-network tactic memory uses a stable network name, so it is reused after rejoining a network.
+* Races between stop, revoke, restart and a new start could orphan a session, leave the relay running or stop the new session.
+* Disconnect is no longer queued behind slow commands; settings are saved in order.
+* Quick Settings tile follows the connection while the panel is open, and a tap during startup stops it.
+* Always-on / lockdown warnings work on Android 12+.
+* The ongoing notification can no longer be re-posted after disconnect; tile and notification texts follow the in-app language.
+* The native library unwinds on panic, so a panic no longer kills the whole app.
+
+### Security (Android audit)
+* App data is excluded from device-to-device transfer.
+* The WebView loads bundled assets only (CSP, network requests refused); copied passwords and hashes are marked sensitive.
+* Signing out of Windscribe drops a pending CAPTCHA login or sign-up.
+* The native build fails if a library is not 16 KB page aligned.
+
 ### Fixed (shared core audit, second pass)
 * A connect that failed at the connection check left the uplink controller spinning on a CPU core.
 * IKEv2 one-click install (apt) reported success when both the install and `apt-get update` failed.
