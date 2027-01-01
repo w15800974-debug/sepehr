@@ -291,6 +291,19 @@ fn redact_ipv6_tokens(s: &str) -> String {
     out
 }
 
+/// Offset of the quote that ends a value, skipping `\"` escapes. An empty value ends at once.
+fn closing_quote(b: &[u8], quote: u8) -> Option<usize> {
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            c if c == quote => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 fn redact_inner(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     // 1. URL credentials
@@ -370,10 +383,13 @@ fn redact_inner(s: &str) -> String {
             }
             if j > i {
                 res.push_str(&out[i..j]);
-                let end = out[j..]
-                    .find([' ', ',', '"', '\'', '}', '&', ';', ')'])
-                    .map(|e| j + e)
-                    .unwrap_or(out.len());
+                // a quoted value runs to its closing quote, spaces and commas included
+                let end = match bytes[j - 1] {
+                    q @ (b'"' | b'\'') => closing_quote(&bytes[j..], q),
+                    _ => out[j..].find([' ', ',', '"', '\'', '}', '&', ';', ')']),
+                }
+                .map(|e| j + e)
+                .unwrap_or(out.len());
                 if end > j {
                     res.push_str("***");
                 }
@@ -425,6 +441,13 @@ fn redact_inner(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quoted_secret_with_spaces_is_hidden_whole() {
+        let r = redact(r#"{"password":"correct \"horse\" battery, staple","n":1}"#);
+        assert!(!r.contains("horse") && !r.contains("staple"), "{r}");
+        assert!(r.contains(r#""n":1"#), "{r}");
+    }
 
     #[test]
     fn credentials_are_masked() {

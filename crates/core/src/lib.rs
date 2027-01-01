@@ -111,3 +111,36 @@ pub(crate) fn default_gateway_entries(route_table: &str) -> Vec<(&str, &str)> {
         })
         .collect()
 }
+
+/// The next line of a child's output, invalid UTF-8 replaced. `None` at the end of the stream.
+/// A line longer than 64 KiB is returned in pieces, so a broken engine cannot exhaust memory.
+pub(crate) async fn next_lossy_line<R: tokio::io::AsyncBufRead + Unpin>(
+    r: &mut R,
+    raw: &mut Vec<u8>,
+) -> Option<String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    raw.clear();
+    match r.take(64 * 1024).read_until(b'\n', raw).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(
+            String::from_utf8_lossy(raw)
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    #[tokio::test]
+    async fn a_broken_byte_does_not_end_the_output_stream() {
+        let data: &[u8] = b"ok\r\nbad \xff byte\nlast";
+        let mut r = tokio::io::BufReader::new(data);
+        let mut raw = Vec::new();
+        let mut got = Vec::new();
+        while let Some(l) = super::next_lossy_line(&mut r, &mut raw).await {
+            got.push(l);
+        }
+        assert_eq!(got, ["ok", "bad \u{fffd} byte", "last"]);
+    }
+}

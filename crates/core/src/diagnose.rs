@@ -132,7 +132,7 @@ fn helper_access() -> (bool, String) {
     } else {
         (
             false,
-            format!("{name} is not in the 'sepehr' group — TUN mode will ask Polkit each time (fix: sudo usermod -aG sepehr {name}, then log in again)"),
+            format!("{name} is not in the 'sepehr' group — TUN mode asks for an administrator password through Polkit (fix: sudo usermod -aG sepehr {name}, then log in again)"),
         )
     }
 }

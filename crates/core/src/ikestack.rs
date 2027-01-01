@@ -2332,7 +2332,7 @@ async fn handshake_with_roots(
                 Duration::from_millis(2500)
             };
             let deadline = Instant::now() + wait;
-            let mut buf = vec![0u8; 8192];
+            let mut buf = vec![0u8; 65536]; // an unfragmented certificate chain is large
             while Instant::now() < deadline {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 match tokio::time::timeout(rem, udp.recv_from(&mut buf)).await {

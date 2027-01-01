@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::{Child, Command};
 
 #[cfg(target_os = "android")]
@@ -382,8 +382,10 @@ fn drain_lines<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     port: u16,
 ) {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(r).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        // byte lines: one invalid UTF-8 byte must not close the pipe under a running engine
+        let mut r = BufReader::new(r);
+        let mut raw = Vec::new();
+        while let Some(line) = crate::next_lossy_line(&mut r, &mut raw).await {
             let clean = strip_ansi(&line);
             ready.ingest(&clean);
             if !clean.trim().is_empty() {
@@ -761,6 +763,7 @@ pub async fn measure_quality(addr: SocketAddr, window: Duration) -> Option<crate
 mod tests {
     use super::*;
     use crate::plan::{tactics, Context, Dpi, Family};
+    use tokio::io::AsyncBufReadExt;
 
     fn spec() -> EngineSpec {
         EngineSpec {

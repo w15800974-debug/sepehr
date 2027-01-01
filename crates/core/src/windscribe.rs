@@ -417,6 +417,20 @@ impl Stored {
         crate::wsaccounts::sync(self);
         Ok(())
     }
+    /// Is this still the signed-in account? A request takes seconds; the user may have logged
+    /// out or switched in the meantime.
+    pub fn is_current(&self) -> bool {
+        Stored::load().is_some_and(|s| s.auth_hash == self.auth_hash)
+    }
+    /// Save what a request brought back, without bringing a logged-out account back to disk or
+    /// undoing an account switch.
+    pub fn save_if_current(&self) -> std::io::Result<()> {
+        if self.is_current() {
+            self.save()
+        } else {
+            Ok(())
+        }
+    }
     /// Forget the active account (session file, location cache and its vault entry).
     pub fn clear() {
         crate::wsaccounts::forget_active();
@@ -1595,18 +1609,22 @@ impl Api {
             Ok(v) => {
                 let (_, info) = parse_session(&v)?;
                 st.info = info;
-                let _ = st.save();
+                let _ = st.save_if_current();
                 Ok(st)
             }
             Err(WsError::SessionInvalid) => {
                 // keep the entry (flagged) so the user can see which account expired
-                crate::wsaccounts::mark_invalid_active();
-                Stored::clear_files();
+                if st.is_current() {
+                    crate::wsaccounts::mark_invalid_active();
+                    Stored::clear_files();
+                }
                 Err(WsError::SessionInvalid)
             }
             Err(WsError::Disabled(m)) => {
                 // Keep windscribe.json for single-account error context while flagging vault entry.
-                crate::wsaccounts::mark_invalid_active();
+                if st.is_current() {
+                    crate::wsaccounts::mark_invalid_active();
+                }
                 Err(WsError::Disabled(m))
             }
             Err(e) => Err(e),
@@ -1664,7 +1682,7 @@ impl Api {
                 st.wg_private = pr;
                 st.wg_public = pu;
                 st.hashed_cidr.clear();
-                st.save()?;
+                st.save_if_current()?;
             }
             if st.hashed_cidr.is_empty() || force {
                 let v = self
@@ -1683,7 +1701,7 @@ impl Api {
                         st.preshared = init.preshared_key;
                         st.allowed_ips = init.allowed_ips;
                         st.hashed_cidr = init.hashed_cidr[0].clone();
-                        st.save()?;
+                        st.save_if_current()?;
                     }
                     Err(WsError::KeyLimit) if !force => {
                         force = true; // drop the account's oldest key
@@ -2203,7 +2221,7 @@ impl Api {
         st.ike_user = username.clone();
         st.ike_pass = password.clone();
         st.ike_fetched_at = unix_now();
-        let _ = st.save();
+        let _ = st.save_if_current();
         Ok((username, password))
     }
 
@@ -2250,7 +2268,7 @@ impl Api {
                     st.ike_user = u.clone();
                     st.ike_pass = p.clone();
                     st.ike_fetched_at = unix_now();
-                    let _ = st.save();
+                    let _ = st.save_if_current();
                 }
                 (u, p)
             }

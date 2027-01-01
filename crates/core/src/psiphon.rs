@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 
 #[cfg(target_os = "android")]
@@ -383,8 +383,9 @@ fn pick_alt_port(avoid: u16) -> Option<u16> {
 
 fn drain<R: AsyncRead + Unpin + Send + 'static>(r: R, shared: Arc<Shared>) {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(r).lines();
-        while let Ok(Some(l)) = lines.next_line().await {
+        let mut r = BufReader::new(r);
+        let mut raw = Vec::new();
+        while let Some(l) = crate::next_lossy_line(&mut r, &mut raw).await {
             shared.handle(&l);
         }
     });

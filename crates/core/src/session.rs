@@ -1470,7 +1470,12 @@ async fn monitor(
         tokio::select! {
             _ = cancelled(crx) => return Exit::Stop,
             c = next_cmd(cmds) => {
-                if let Some(exit) = handle_command(c, settings, live, tx).await {
+                // a live switch can take a minute: "disconnect" must not wait for it
+                let exit = tokio::select! {
+                    _ = cancelled(crx) => return Exit::Stop,
+                    exit = handle_command(c, settings, live, tx) => exit,
+                };
+                if let Some(exit) = exit {
                     return exit;
                 }
             }
@@ -1529,7 +1534,11 @@ async fn monitor(
                     }
                     if live.health.should_rotate() {
                         // stage 2 only; stage 1 stays up
-                        if let Err(e) = rotate_stage2(live, tx).await {
+                        let rotated = tokio::select! {
+                            _ = cancelled(crx) => return Exit::Stop,
+                            r = rotate_stage2(live, tx) => r,
+                        };
+                        if let Err(e) = rotated {
                             return Exit::Reconnect(format!("Psiphon rotation failed: {e}"));
                         }
                     }

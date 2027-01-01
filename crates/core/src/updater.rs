@@ -506,17 +506,22 @@ pub fn open_package(path: &str, name: &str, caller_uid: u32) -> Result<std::fs::
 // --------------------------------------------------------------- network --
 
 fn trusted_url(u: &str) -> bool {
-    let Some(rest) = u.strip_prefix("https://") else {
+    // parsed the way the request will be: `https://github.com:x@evil.example/` is evil.example
+    let Ok(u) = reqwest::Url::parse(u) else {
         return false;
     };
-    let host = rest.split(['/', ':']).next().unwrap_or("");
-    matches!(
-        host,
-        "github.com"
-            | "api.github.com"
-            | "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-    )
+    u.scheme() == "https"
+        && u.username().is_empty()
+        && u.password().is_none()
+        && matches!(
+            u.host_str(),
+            Some(
+                "github.com"
+                    | "api.github.com"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+            )
+        )
 }
 
 fn client(proxy: Option<SocketAddr>) -> Result<reqwest::Client> {
@@ -1102,6 +1107,16 @@ async fn install_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_in_a_url_cannot_disguise_the_host() {
+        assert!(trusted_url(
+            "https://github.com/o/r/releases/download/v1.0.0/a"
+        ));
+        assert!(!trusted_url("https://github.com:x@evil.example/a"));
+        assert!(!trusted_url("https://github.com@evil.example/a"));
+        assert!(!trusted_url("http://github.com/a"));
+    }
 
     #[test]
     fn semver_comparison() {

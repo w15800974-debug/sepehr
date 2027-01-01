@@ -7,6 +7,7 @@ use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
@@ -47,6 +48,7 @@ impl WgUser {
         let driver = WgDriver {
             tunn,
             obuf: vec![0u8; 65536 + 64],
+            last_handshake: None,
         };
         let inner = TunnelUser::spawn(driver, udp, addr, dns, mtu).await?;
         Ok(WgUser(inner))
@@ -87,6 +89,20 @@ fn key32(b64: &str) -> Result<[u8; 32]> {
 struct WgDriver {
     tunn: Tunn,
     obuf: Vec<u8>,
+    last_handshake: Option<Instant>,
+}
+
+/// The age to publish. boringtun forgets an expired session and then reports no handshake at
+/// all, which reads as "nothing to worry about yet": keep counting from the last one we saw,
+/// so that a dead tunnel does turn stale.
+fn handshake_age_ms(last: &mut Option<Instant>, reported: Option<Duration>, now: Instant) -> u64 {
+    if let Some(at) = reported.and_then(|age| now.checked_sub(age)) {
+        *last = Some(at);
+    }
+    match reported.or_else(|| last.map(|at| now.saturating_duration_since(at))) {
+        Some(age) => age.as_millis() as u64,
+        None => u64::MAX,
+    }
 }
 
 impl TunnelDriver for WgDriver {
@@ -135,7 +151,7 @@ impl TunnelDriver for WgDriver {
 
     fn sync_stats(&mut self, stats: &TunnelStats, hs_notify: &Notify) -> bool {
         let (age, _, _, _, _) = self.tunn.stats();
-        let new_age = age.map(|d| d.as_millis() as u64).unwrap_or(u64::MAX);
+        let new_age = handshake_age_ms(&mut self.last_handshake, age, Instant::now());
         let prev = stats.handshake_age_ms.swap(new_age, Ordering::Relaxed);
         if prev == u64::MAX && new_age != u64::MAX {
             hs_notify.notify_waiters();
@@ -221,6 +237,19 @@ mod tests {
     /// A fake Windscribe node: a boringtun peer that answers a TCP SYN with SYN-ACK and
     /// replies "pong" to the first data segment. Proves the whole path:
     /// SOCKS5 → smoltcp → boringtun → UDP → boringtun → plain IP packets, and back.
+    #[test]
+    fn an_expired_session_keeps_ageing_instead_of_looking_new() {
+        let mut last = None;
+        let t0 = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(handshake_age_ms(&mut last, None, t0), u64::MAX);
+        assert_eq!(
+            handshake_age_ms(&mut last, Some(Duration::from_secs(5)), t0),
+            5_000
+        );
+        let later = t0 + Duration::from_secs(600);
+        assert_eq!(handshake_age_ms(&mut last, None, later), 605_000);
+    }
+
     #[tokio::test]
     async fn userspace_tunnel_completes_a_handshake_and_carries_tcp_over_socks5() {
         let (cpriv, cpub) = keypair();
