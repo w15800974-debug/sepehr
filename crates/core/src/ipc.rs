@@ -428,7 +428,11 @@ impl Client {
     /// `sepehr-helper.exe` via UAC (Windows).
     #[cfg(windows)]
     pub async fn connect_or_launch() -> Result<Client> {
-        let bin = crate::paths::find_binary(HELPER_BIN)
+        // only the copy next to us is ever elevated: never one found through PATH
+        let bin = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.join(format!("{HELPER_BIN}.exe"))))
+            .filter(|p| p.is_file())
             .ok_or_else(|| anyhow!("sepehr-helper.exe was not found next to the app"))?;
         let pipe_id = rand_hex16();
         let token = rand_hex16();

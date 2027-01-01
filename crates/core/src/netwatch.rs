@@ -238,13 +238,19 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
     }
 }
 
+/// Did the machine sleep during a `wait`? On Windows the monotonic clock (QPC) keeps counting
+/// through sleep and hibernation, so the wall clock alone running ahead of it never happens.
+#[cfg(any(windows, test))]
+fn woke_from_sleep(wall_gap: Duration, mono_gap: Duration, wait: Duration) -> bool {
+    const SLACK: Duration = Duration::from_secs(30);
+    mono_gap > wait + SLACK || wall_gap > mono_gap + SLACK
+}
+
 /// Windows network/resume watcher polling physical default route + wall-clock wake jumps.
 #[cfg(windows)]
 pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
     let mut emitted_fp = fingerprint();
     let mut last_fp = emitted_fp.clone();
-    let mut last_wall = SystemTime::now();
-    let mut last_mono = Instant::now();
     let mut stable_since = Instant::now();
     let mut pending = false;
     loop {
@@ -253,14 +259,11 @@ pub async fn watch(tx: tokio::sync::mpsc::Sender<Event>) {
         } else {
             Duration::from_secs(3)
         };
+        // measured around the sleep only: a slow receiver must not look like a suspend
+        let (wall, mono) = (SystemTime::now(), Instant::now());
         tokio::time::sleep(wait).await;
-        let wall_gap = SystemTime::now()
-            .duration_since(last_wall)
-            .unwrap_or_default();
-        let mono_gap = last_mono.elapsed();
-        last_wall = SystemTime::now();
-        last_mono = Instant::now();
-        if wall_gap > mono_gap + Duration::from_secs(30) {
+        let wall_gap = SystemTime::now().duration_since(wall).unwrap_or_default();
+        if woke_from_sleep(wall_gap, mono.elapsed(), wait) {
             crate::windscribe::reset_reachability_cache();
             if tx.send(Event::Resumed).await.is_err() {
                 return;
@@ -410,5 +413,19 @@ wlp3s0\t00BD510A\t00000000\t0001\n";
             crate::default_gateway_entries(route),
             vec![("wlp3s0", "E9BD510A")]
         );
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    #[test]
+    fn resume_is_seen_on_either_clock() {
+        let s = std::time::Duration::from_secs;
+        assert!(!super::woke_from_sleep(s(3), s(3), s(3)));
+        // Windows: both clocks jumped together
+        assert!(super::woke_from_sleep(s(3600), s(3600), s(3)));
+        // a clock that stops during sleep
+        assert!(super::woke_from_sleep(s(3600), s(3), s(3)));
+        assert!(!super::woke_from_sleep(s(20), s(20), s(3)));
     }
 }

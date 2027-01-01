@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Fixed (Windows audit)
+* After a shutdown or logoff while connected, the system proxy stayed pointed at the dead local port ("no internet") until Sepehr was opened again; it is now restored at the next logon. Closing the CLI console window restores it too.
+* Resume from sleep / hibernation was never detected, so the tunnel was not rebuilt after waking up.
+* TUN without the kill switch asked for UAC again on every automatic reconnect; the helper is now reused.
+* Kill switch: the addresses permitted during a reconnect were silently ignored, and a failed hold could make the next one fail too.
+* TUN: fragmented UDP datagrams were forwarded corrupted; LAN discovery (multicast / broadcast) was sent to the proxy; new UDP flows were dropped once 256 were open.
+* TUN: disconnecting no longer deletes routes that existed before Sepehr; bypass routes are journaled before they are added.
+* A stale `ctl.json` whose port another program took over made Sepehr think a session was running.
+* LAN sharing showed the tunnel address instead of the machine's LAN address in TUN mode.
+* `sepehr.exe` no longer echoes typed passwords.
+* The WebView2 check in diagnostics no longer passes after the runtime was uninstalled.
+
+### Security (Windows audit)
+* The helper's named pipe is limited to the launching user, SYSTEM and Administrators, refuses remote clients and name squatting, and no longer falls back to the default ACL.
+* The TUN route journal moved from `%ProgramData%` (which any local user could pre-create and control) to `HKLM`.
+* The elevated helper only reads (and deletes) its own launch files, bounds input from an unauthenticated client, validates values passed to `netsh` and runs it from System32.
+* Only the `sepehr-helper.exe` next to the app is elevated, never one found through `PATH`.
+* The installer calls `taskkill.exe` by its System32 path (a planted copy in the download folder would have run elevated) and validates the version string.
+
 ### Fixed (Android audit)
 * A stop that reached hev-socks5-tunnel while it was not running made the next tunnel exit at once.
 * Network handling follows only the network that carries traffic; with Wi-Fi and mobile data both up the tunnel no longer reconnects repeatedly. A network switch is no longer lost to the debounce.

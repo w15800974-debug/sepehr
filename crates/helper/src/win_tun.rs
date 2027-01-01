@@ -5,8 +5,9 @@
 //! * Wintun is session-scoped: when `sepehr-helper.exe` exits or crashes, Windows immediately
 //!   destroys the `Sepehr` adapter together with its `0.0.0.0/1` / `128.0.0.0/1` routes and DNS.
 //! * WFP rules live in a `FWPM_SESSION_FLAG_DYNAMIC` session (auto-deleted by the kernel).
-//! * Added physical-gateway bypass routes are journaled in `%ProgramData%\Sepehr\tun-state.json`
-//!   so `cleanup_stale()` removes every leftover route after a hard crash or uninstall.
+//! * Added physical-gateway bypass routes are journaled in `HKLM\SOFTWARE\Sepehr` (writable by
+//!   administrators only) so `cleanup_stale()` removes every leftover route after a hard crash
+//!   or uninstall.
 use crate::relay::{run_relay, PacketSink, WINTUN_IP};
 use crate::win_wfp::WfpGuard;
 use anyhow::{anyhow, bail, Context, Result};
@@ -14,6 +15,7 @@ use sepehr_core::ipc::UpParams;
 use sepehr_core::winnet::{physical_route, to_wide, PhysicalRoute};
 use std::ffi::c_void;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +35,11 @@ use windows_sys::Win32::Networking::WinSock::{
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
+use windows_sys::Win32::System::Registry::{
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_LOCAL_MACHINE, REG_BINARY,
+    RRF_RT_REG_BINARY,
+};
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 const ADAPTER_NAME: &str = "Sepehr";
@@ -233,22 +240,104 @@ struct RouteEntry {
     prefix_len: u8,
     gateway: String,
     if_index: u32,
+    /// `false`: the route existed before us, so it is not ours to delete.
+    #[serde(skip, default = "owned_by_default")]
+    owned: bool,
 }
 
-fn state_path() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("Sepehr").join("tun-state.json")
+fn owned_by_default() -> bool {
+    true
 }
+
+impl RouteEntry {
+    fn new(prefix: Ipv4Addr, prefix_len: u8, gateway: Ipv4Addr, if_index: u32) -> Self {
+        Self {
+            prefix: prefix.to_string(),
+            prefix_len,
+            gateway: gateway.to_string(),
+            if_index,
+            owned: true,
+        }
+    }
+}
+
+// The journal lives under HKLM: a folder in %ProgramData% can be created (and then controlled)
+// by any local user, who could make this elevated process delete routes of their choice.
+const STATE_KEY: &str = r"SOFTWARE\Sepehr";
+const STATE_VALUE: &str = "TunRoutes";
 
 fn save_state(routes: &[RouteEntry]) {
-    let p = state_path();
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
+    let owned: Vec<&RouteEntry> = routes.iter().filter(|r| r.owned).collect();
+    let Ok(bytes) = serde_json::to_vec(&owned) else {
+        return;
+    };
+    let (key, value) = (to_wide(STATE_KEY), to_wide(STATE_VALUE));
+    // SAFETY: NUL-terminated names; `bytes` is valid for the given length.
+    unsafe {
+        let _ = RegSetKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            REG_BINARY,
+            bytes.as_ptr().cast(),
+            bytes.len() as u32,
+        );
     }
-    if let Ok(bytes) = serde_json::to_vec(routes) {
-        let _ = std::fs::write(&p, bytes);
+}
+
+fn load_state() -> Option<Vec<u8>> {
+    let (key, value) = (to_wide(STATE_KEY), to_wide(STATE_VALUE));
+    let mut len = 0u32;
+    // SAFETY: a null buffer asks for the size only.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_BINARY,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    // SAFETY: `buf` holds `len` bytes.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_BINARY,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    buf.truncate(len as usize);
+    Some(buf)
+}
+
+fn clear_state() {
+    let (key, value) = (to_wide(STATE_KEY), to_wide(STATE_VALUE));
+    // SAFETY: NUL-terminated names.
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr());
+    }
+}
+
+/// Delete the routes we own. A default route (`/0`) is never ours and never touched.
+fn remove_routes(routes: &[RouteEntry]) {
+    for r in routes.iter().filter(|r| r.owned && r.prefix_len > 0) {
+        if let (Ok(prefix), Ok(gw)) = (r.prefix.parse::<Ipv4Addr>(), r.gateway.parse::<Ipv4Addr>())
+        {
+            del_route(prefix, r.prefix_len, gw, r.if_index);
+        }
     }
 }
 
@@ -285,17 +374,28 @@ fn build_row(
     row
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Added {
+    New,
+    /// ERROR_OBJECT_ALREADY_EXISTS: in place, but not created by this call.
+    Existing,
+    Failed,
+}
+
 fn add_route(
     prefix: Ipv4Addr,
     prefix_len: u8,
     gateway: Ipv4Addr,
     if_index: u32,
     metric: u32,
-) -> bool {
+) -> Added {
     let row = build_row(prefix, prefix_len, gateway, if_index, metric);
-    let rc = unsafe { CreateIpForwardEntry2(&row) };
-    // ERROR_OBJECT_ALREADY_EXISTS (5010) means already installed.
-    rc == 0 || rc == 5010
+    // SAFETY: a fully initialised row.
+    match unsafe { CreateIpForwardEntry2(&row) } {
+        0 => Added::New,
+        5010 => Added::Existing,
+        _ => Added::Failed,
+    }
 }
 
 fn del_route(prefix: Ipv4Addr, prefix_len: u8, gateway: Ipv4Addr, if_index: u32) {
@@ -312,8 +412,19 @@ fn parse_cidr_v4(s: &str) -> Option<(Ipv4Addr, u8)> {
     (bits <= 32).then_some((ip, bits))
 }
 
+/// netsh from System32: an elevated process must not pick one up next to its own .exe.
+fn netsh_path() -> PathBuf {
+    let mut buf = [0u16; 260];
+    // SAFETY: the buffer length is passed along.
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return PathBuf::from(r"C:\Windows\System32\netsh.exe");
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])).join("netsh.exe")
+}
+
 fn run_netsh(args: &[&str]) -> Result<()> {
-    let mut c = Command::new("netsh");
+    let mut c = Command::new(netsh_path());
     c.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -392,20 +503,13 @@ fn configure_adapter(mtu: u32, dns_virtual: &str) -> Result<()> {
 
 /// Remove any bypass routes left behind by a crashed helper process.
 pub fn cleanup_stale() {
-    let p = state_path();
-    let Ok(bytes) = std::fs::read(&p) else {
+    let Some(bytes) = load_state() else {
         return;
     };
     if let Ok(entries) = serde_json::from_slice::<Vec<RouteEntry>>(&bytes) {
-        for r in entries {
-            if let (Ok(prefix), Ok(gw)) =
-                (r.prefix.parse::<Ipv4Addr>(), r.gateway.parse::<Ipv4Addr>())
-            {
-                del_route(prefix, r.prefix_len, gw, r.if_index);
-            }
-        }
+        remove_routes(&entries);
     }
-    let _ = std::fs::remove_file(&p);
+    clear_state();
 }
 
 // ------------------------------------------------------------------ Relay ---
@@ -469,25 +573,37 @@ impl WinTun {
         if !relay.ip().is_loopback() {
             bail!("relay_socks must be loopback");
         }
+        // both values end up on a netsh command line
+        if !(576..=65535).contains(&p.mtu) {
+            bail!("invalid MTU {}", p.mtu);
+        }
+        p.dns_virtual
+            .parse::<Ipv4Addr>()
+            .map_err(|_| anyhow!("invalid tunnel DNS address"))?;
         let phys = physical_route()
             .ok_or_else(|| anyhow!("cannot detect physical default route gateway"))?;
         let dev = Arc::new(WintunDev::open(app_dir)?);
         configure_adapter(p.mtu, &p.dns_virtual)?;
 
-        let mut added = Vec::new();
         // 1. Add bypass routes via physical gateway (LAN + Iran + split + keep_direct peer IPs).
-        for cidr in p.bypass_cidrs.iter().chain(p.keep_direct.iter()) {
-            if let Some((prefix, len)) = parse_cidr_v4(cidr) {
-                if add_route(prefix, len, phys.gateway, phys.if_index, 5) {
-                    added.push(RouteEntry {
-                        prefix: prefix.to_string(),
-                        prefix_len: len,
-                        gateway: phys.gateway.to_string(),
-                        if_index: phys.if_index,
-                    });
-                }
-            }
-        }
+        let mut added: Vec<RouteEntry> = p
+            .bypass_cidrs
+            .iter()
+            .chain(p.keep_direct.iter())
+            .filter_map(|c| parse_cidr_v4(c))
+            .filter(|&(_, len)| len > 0)
+            .map(|(prefix, len)| RouteEntry::new(prefix, len, phys.gateway, phys.if_index))
+            .collect();
+        // journal the intent first: a crash half-way through must not leave unknown routes
+        save_state(&added);
+        added.retain_mut(|r| {
+            let Ok(prefix) = r.prefix.parse::<Ipv4Addr>() else {
+                return false;
+            };
+            let rc = add_route(prefix, r.prefix_len, phys.gateway, phys.if_index, 5);
+            r.owned = rc == Added::New;
+            rc != Added::Failed
+        });
         save_state(&added);
 
         // 2. Capture all other IPv4 traffic via split /1 routes (physical default route untouched).
@@ -495,25 +611,18 @@ impl WinTun {
             (Ipv4Addr::new(0, 0, 0, 0), 1u8),
             (Ipv4Addr::new(128, 0, 0, 0), 1u8),
         ] {
-            if !add_route(pfx, len, Ipv4Addr::UNSPECIFIED, dev.if_index, 1) {
+            if add_route(pfx, len, Ipv4Addr::UNSPECIFIED, dev.if_index, 1) == Added::Failed {
                 // Without the capture routes "connected" would silently leak everything.
-                for r in &added {
-                    if let (Ok(pf), Ok(gw)) =
-                        (r.prefix.parse::<Ipv4Addr>(), r.gateway.parse::<Ipv4Addr>())
-                    {
-                        del_route(pf, r.prefix_len, gw, r.if_index);
-                    }
-                }
-                let _ = std::fs::remove_file(state_path());
+                remove_routes(&added);
+                clear_state();
                 bail!("cannot install the {pfx}/{len} route into the tunnel");
-            } else {
-                added.push(RouteEntry {
-                    prefix: pfx.to_string(),
-                    prefix_len: len,
-                    gateway: "0.0.0.0".into(),
-                    if_index: dev.if_index,
-                });
             }
+            added.push(RouteEntry::new(
+                pfx,
+                len,
+                Ipv4Addr::UNSPECIFIED,
+                dev.if_index,
+            ));
         }
         save_state(&added);
 
@@ -529,14 +638,8 @@ impl WinTun {
             Ok(w) => Some(w),
             Err(e) => {
                 // Tear down routes + adapter cleanly if WFP fails.
-                for r in &added {
-                    if let (Ok(pf), Ok(gw)) =
-                        (r.prefix.parse::<Ipv4Addr>(), r.gateway.parse::<Ipv4Addr>())
-                    {
-                        del_route(pf, r.prefix_len, gw, r.if_index);
-                    }
-                }
-                let _ = std::fs::remove_file(state_path());
+                remove_routes(&added);
+                clear_state();
                 return Err(e);
             }
         };
@@ -578,27 +681,28 @@ impl WinTun {
         for s in ips {
             if let Ok(ip) = s.parse::<Ipv4Addr>() {
                 let prefix = ip.to_string();
-                if !ip.is_loopback()
-                    && !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && !self
+                if ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || self
                         .routes
                         .iter()
                         .any(|r| r.prefix == prefix && r.prefix_len == 32)
-                    && add_route(ip, 32, self.phys.gateway, self.phys.if_index, 5)
                 {
-                    self.routes.push(RouteEntry {
-                        prefix: ip.to_string(),
-                        prefix_len: 32,
-                        gateway: self.phys.gateway.to_string(),
-                        if_index: self.phys.if_index,
-                    });
-                    // the kill switch must let this address out on the physical NIC too
-                    if let Some(wfp) = self.wfp.as_mut() {
-                        let _ = wfp.permit_ip(ip);
-                    }
-                    changed = true;
+                    continue;
                 }
+                let rc = add_route(ip, 32, self.phys.gateway, self.phys.if_index, 5);
+                if rc == Added::Failed {
+                    continue;
+                }
+                let mut entry = RouteEntry::new(ip, 32, self.phys.gateway, self.phys.if_index);
+                entry.owned = rc == Added::New;
+                self.routes.push(entry);
+                // the kill switch must let this address out on the physical NIC too
+                if let Some(wfp) = self.wfp.as_mut() {
+                    let _ = wfp.permit_ip(ip);
+                }
+                changed = true;
             }
         }
         if changed {
@@ -620,13 +724,13 @@ impl WinTun {
             let _ = t.join();
         }
         drop(self.wfp.take());
-        for r in self.routes.drain(..) {
-            if let (Ok(pf), Ok(gw)) = (r.prefix.parse::<Ipv4Addr>(), r.gateway.parse::<Ipv4Addr>())
-            {
-                del_route(pf, r.prefix_len, gw, r.if_index);
-            }
+        // `down()` is followed by `Drop`: only the first call may touch the journal, which a
+        // newer tunnel may own by then
+        if !self.routes.is_empty() {
+            remove_routes(&self.routes);
+            self.routes.clear();
+            clear_state();
         }
-        let _ = std::fs::remove_file(state_path());
         drop(self.dev.take());
     }
 }

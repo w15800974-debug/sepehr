@@ -153,6 +153,7 @@ pub async fn serve(
     let h = tokio::spawn(async move {
         loop {
             let Ok((s, peer)) = l.accept().await else {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             };
             if !peer.ip().is_loopback() {
@@ -251,11 +252,22 @@ pub fn is_running_blocking() -> bool {
     }
     #[cfg(windows)]
     {
-        let Some((port, _)) = read_endpoint() else {
+        use std::io::{BufRead, Read, Write};
+        let Some((port, token)) = read_endpoint() else {
             return false;
         };
         let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
-        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_ok()
+        let wait = std::time::Duration::from_secs(2);
+        let ask = || -> std::io::Result<String> {
+            let mut s = std::net::TcpStream::connect_timeout(&addr, wait)?;
+            s.set_read_timeout(Some(wait))?;
+            s.set_write_timeout(Some(wait))?;
+            writeln!(s, "{}", json!({"cmd": "status", "token": token}))?;
+            let mut line = String::new();
+            std::io::BufReader::new(s.take(1 << 20)).read_line(&mut line)?;
+            Ok(line)
+        };
+        ask().is_ok_and(|line| answered_ok(&line))
     }
 }
 
@@ -264,17 +276,32 @@ pub async fn is_running() -> bool {
     {
         UnixStream::connect(paths::control_socket()).await.is_ok()
     }
+    // Not just "something accepts on the port": after a crash `ctl.json` stays behind and
+    // Windows may hand its port to another program.
     #[cfg(windows)]
     {
-        let Some((port, _)) = read_endpoint() else {
-            return false;
-        };
-        tokio::time::timeout(
-            std::time::Duration::from_millis(250),
-            tokio::net::TcpStream::connect(("127.0.0.1", port)),
-        )
-        .await
-        .is_ok_and(|r| r.is_ok())
+        request(json!({"cmd": "status"}))
+            .await
+            .is_ok_and(|r| r["ok"] == true)
+    }
+}
+
+/// Is `line` a successful answer of a Sepehr control server?
+#[cfg(windows)]
+fn answered_ok(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|v| v["ok"] == true)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    #[test]
+    fn only_a_sepehr_answer_counts_as_running() {
+        assert!(super::answered_ok("{\"ok\":true}\n"));
+        assert!(!super::answered_ok(
+            "{\"ok\":false,\"error\":\"unauthorized\"}"
+        ));
+        assert!(!super::answered_ok("HTTP/1.1 400 Bad Request"));
+        assert!(!super::answered_ok(""));
     }
 }
 

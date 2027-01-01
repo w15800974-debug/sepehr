@@ -158,8 +158,9 @@ fn cond_v4_mask(mask: *mut FWP_V4_ADDR_AND_MASK) -> FWPM_FILTER_CONDITION0 {
     }
 }
 
+/// `a.b.c.d/n`, or a bare address (= /32): the reconnect permits arrive without a prefix.
 fn parse_cidr(s: &str) -> Option<(u32, u32)> {
-    let (ip_s, bits_s) = s.split_once('/')?;
+    let (ip_s, bits_s) = s.split_once('/').unwrap_or((s, "32"));
     let ip: Ipv4Addr = ip_s.parse().ok()?;
     let bits: u32 = bits_s.parse().ok()?;
     if bits > 32 {
@@ -682,5 +683,19 @@ impl Drop for WfpGuard {
             }
             self.engine = std::ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_cidr;
+
+    #[test]
+    fn bare_addresses_are_host_routes() {
+        assert_eq!(parse_cidr("1.2.3.4"), Some((0x0102_0304, u32::MAX)));
+        assert_eq!(parse_cidr("10.1.2.3/8"), Some((0x0a00_0000, 0xff00_0000)));
+        assert_eq!(parse_cidr("0.0.0.0/0"), Some((0, 0)));
+        assert_eq!(parse_cidr("1.2.3.4/33"), None);
+        assert_eq!(parse_cidr("example.com"), None);
     }
 }

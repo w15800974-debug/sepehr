@@ -85,6 +85,10 @@ pub fn local_ip() -> Option<Ipv4Addr> {
         }
         tun_ips
     };
+    #[cfg(windows)]
+    if let Some(ip) = crate::winnet::physical_local_ip() {
+        return Some(ip);
+    }
     let s = UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("192.0.2.1:9").ok()?;
     match s.local_addr().ok()?.ip() {

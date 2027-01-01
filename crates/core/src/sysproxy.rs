@@ -222,11 +222,46 @@ mod win {
         InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
     };
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ,
+        RegCloseKey, RegDeleteKeyValueW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetKeyValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE,
+        REG_DWORD, REG_SZ,
     };
 
     const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    const RUN_ONCE: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
+    const RUN_ONCE_VALUE: &str = "SepehrRestoreProxy";
+
+    /// A shutdown or logoff while connected would leave the user pointing at a dead local
+    /// proxy ("no internet") until Sepehr is opened again: let the next logon restore it.
+    pub fn arm_logon_restore() {
+        let Some(cmd) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| super::logon_restore_command(&exe))
+        else {
+            return;
+        };
+        let (key, value, data) = (to_wide(RUN_ONCE), to_wide(RUN_ONCE_VALUE), to_wide(&cmd));
+        // SAFETY: NUL-terminated UTF-16 strings; the size is in bytes and includes the NUL.
+        unsafe {
+            let _ = RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                value.as_ptr(),
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            );
+        }
+    }
+
+    pub fn disarm_logon_restore() {
+        let (key, value) = (to_wide(RUN_ONCE), to_wide(RUN_ONCE_VALUE));
+        // SAFETY: NUL-terminated UTF-16 strings.
+        unsafe {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr());
+        }
+    }
 
     fn open(access: u32) -> Result<HKEY> {
         let mut hkey: HKEY = std::ptr::null_mut();
@@ -425,6 +460,18 @@ mod win {
     }
 }
 
+/// Command line of the Windows `RunOnce` entry. Only Sepehr's own programs understand
+/// `recover-proxy`, and `RunOnce` takes at most 260 characters.
+#[cfg(any(windows, test))]
+fn logon_restore_command(exe: &std::path::Path) -> Option<String> {
+    let name = exe.file_name()?.to_str()?.to_ascii_lowercase();
+    if name != "sepehr.exe" && name != "sepehr-desktop.exe" {
+        return None;
+    }
+    let cmd = format!("\"{}\" recover-proxy", exe.to_str()?);
+    (cmd.len() <= 260).then_some(cmd)
+}
+
 fn write_backup(b: &Backup) -> Result<()> {
     paths::write_private(&paths::sysproxy_backup(), &serde_json::to_vec_pretty(b)?)?;
     Ok(())
@@ -469,6 +516,7 @@ pub fn apply(host: &str, http_port: u16, socks_port: u16) -> Result<String> {
         let mut prev = win::backup_current()?;
         prev.entries = original_values(stale, Desktop::Windows, prev.entries);
         write_backup(&prev)?;
+        win::arm_logon_restore();
         if let Err(e) = win::apply_proxy(host, http_port) {
             let _ = restore_unlocked();
             return Err(e);
@@ -640,6 +688,8 @@ fn restore_unlocked() -> Result<()> {
         Desktop::Windows | Desktop::Other => {}
     }
     if all_ok {
+        #[cfg(windows)]
+        win::disarm_logon_restore();
         let _ = std::fs::remove_file(&path);
         log::info(TAG, "system proxy restored");
         Ok(())
@@ -786,5 +836,23 @@ mod tests {
         let j = serde_json::to_string(&b).unwrap();
         let back: Backup = serde_json::from_str(&j).unwrap();
         assert_eq!(back.entries, b.entries);
+    }
+}
+
+#[cfg(test)]
+mod logon_tests {
+    use super::logon_restore_command;
+    use std::path::Path;
+
+    #[test]
+    fn only_sepehr_programs_are_registered_for_logon() {
+        assert_eq!(
+            logon_restore_command(Path::new("/Program Files/Sepehr/sepehr.exe")).as_deref(),
+            Some("\"/Program Files/Sepehr/sepehr.exe\" recover-proxy")
+        );
+        assert!(logon_restore_command(Path::new("/x/Sepehr-Desktop.exe")).is_some());
+        assert!(logon_restore_command(Path::new("/x/sepehr_core-1a2b.exe")).is_none());
+        let long = format!("/{}/sepehr.exe", "d".repeat(260));
+        assert!(logon_restore_command(Path::new(&long)).is_none());
     }
 }

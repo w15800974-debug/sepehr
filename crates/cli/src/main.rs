@@ -110,6 +110,14 @@ Windscribe account (v0.4.2):
 ";
 
 fn main() {
+    // run once at logon by Windows after a shutdown that left the system proxy on
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("recover-proxy") {
+        if !sepehr_core::control::is_running_blocking() {
+            sysproxy::recover(false);
+        }
+        return;
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -530,6 +538,29 @@ async fn connect(args: &[String]) -> Result<i32> {
                 return;
             }
         }
+        // closing the window, logoff and shutdown must restore the system proxy too
+        #[cfg(windows)]
+        {
+            use tokio::signal::windows;
+            if let (Ok(mut brk), Ok(mut close), Ok(mut off), Ok(mut down)) = (
+                windows::ctrl_break(),
+                windows::ctrl_close(),
+                windows::ctrl_logoff(),
+                windows::ctrl_shutdown(),
+            ) {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = brk.recv() => {},
+                    _ = close.recv() => {},
+                    _ = off.recv() => {},
+                    _ = down.recv() => {},
+                }
+                // Windows kills us seconds after these events: the proxy cannot wait for
+                // the session to wind down
+                let _ = sysproxy::restore();
+                return;
+            }
+        }
         let _ = tokio::signal::ctrl_c().await;
     };
     tokio::pin!(shutdown_sig);
@@ -848,13 +879,39 @@ impl Drop for TermiosGuard {
     }
 }
 
-#[cfg(not(unix))]
-struct TermiosGuard;
+#[cfg(windows)]
+struct TermiosGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    mode: u32,
+}
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 impl TermiosGuard {
     fn disable_echo() -> Option<Self> {
-        None
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
+        };
+        // SAFETY: querying and changing the mode of our own console input.
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            let mut mode = 0;
+            if GetConsoleMode(handle, &mut mode) == 0
+                || SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) == 0
+            {
+                return None;
+            }
+            Some(Self { handle, mode })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TermiosGuard {
+    fn drop(&mut self) {
+        // SAFETY: restores the mode captured on construction.
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleMode(self.handle, self.mode);
+        }
     }
 }
 
@@ -874,7 +931,6 @@ fn read_secret(prompt: &str, hide: bool) -> Result<String> {
     };
     let mut line = String::new();
     let r = std::io::stdin().lock().read_line(&mut line);
-    #[cfg(unix)]
     drop(_guard);
     if tty && hide {
         eprintln!();

@@ -1404,6 +1404,14 @@ async fn tray_loop(handle: AppHandle) {
 }
 
 fn main() {
+    // run once at logon by Windows after a shutdown that left the system proxy on
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("recover-proxy") {
+        if !control::is_running_blocking() {
+            sysproxy::recover(false);
+        }
+        return;
+    }
     let app = tauri::Builder::default()
         // must be the first plugin: a second launch only shows the first window
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {

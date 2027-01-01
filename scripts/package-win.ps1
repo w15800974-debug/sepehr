@@ -8,6 +8,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 $V = $Version.TrimStart("v")
+# $V lands in file names and in the generated NSIS script: accept nothing but a version number.
+if ($V -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$') {
+    throw "Invalid version: $Version"
+}
 $Root = (Get-Location).Path
 $In = if ($env:IN) { $env:IN } else { Join-Path $Root "dist-in" }
 $Out = if ($env:OUT) { $env:OUT } else { Join-Path $Root "dist-win" }
@@ -151,21 +155,23 @@ Section "Sepehr" SecMain
 
   # Stop every Sepehr process (a running engine keeps its .exe locked), remove stale TUN routes
   # and give the user back their own proxy settings.
-  nsExec::ExecToStack 'taskkill /F /IM sepehr-desktop.exe'
+  nsExec::ExecToStack '"`$SYSDIR\taskkill.exe" /F /IM sepehr-desktop.exe'
   Pop `$0
   Pop `$1
-  nsExec::ExecToStack 'taskkill /F /IM sepehr.exe'
+  nsExec::ExecToStack '"`$SYSDIR\taskkill.exe" /F /IM sepehr.exe'
   Pop `$0
   Pop `$1
-  nsExec::ExecToStack 'taskkill /F /IM sepehr-helper.exe'
+  nsExec::ExecToStack '"`$SYSDIR\taskkill.exe" /F /IM sepehr-helper.exe'
   Pop `$0
   Pop `$1
-  nsExec::ExecToStack 'taskkill /F /IM aether.exe'
+  nsExec::ExecToStack '"`$SYSDIR\taskkill.exe" /F /IM aether.exe'
   Pop `$0
   Pop `$1
-  nsExec::ExecToStack 'taskkill /F /IM psiphon-tunnel-core.exe'
+  nsExec::ExecToStack '"`$SYSDIR\taskkill.exe" /F /IM psiphon-tunnel-core.exe'
   Pop `$0
   Pop `$1
+  # a killed process keeps its .exe locked for a moment
+  Sleep 1500
   `${If} `${FileExists} "`$INSTDIR\sepehr-helper.exe"
     nsExec::ExecToStack '"`$INSTDIR\sepehr-helper.exe" cleanup'
     Pop `$0
@@ -212,21 +218,23 @@ Section "Uninstall"
   SetRegView 64
   # Stop every Sepehr process (a running engine keeps its .exe locked), remove stale TUN routes
   # and give the user back their own proxy settings.
-  nsExec::ExecToStack 'taskkill /F /IM sepehr-desktop.exe'
+  nsExec::ExecToStack '"`$SYSDIR\taskkill.exe" /F /IM sepehr-desktop.exe'
   Pop `$0
   Pop `$1
-  nsExec::ExecToStack 'taskkill /F /IM sepehr.exe'
+  nsExec::ExecToStack '"`$SYSDIR\taskkill.exe" /F /IM sepehr.exe'
   Pop `$0
   Pop `$1
-  nsExec::ExecToStack 'taskkill /F /IM sepehr-helper.exe'
+  nsExec::ExecToStack '"`$SYSDIR\taskkill.exe" /F /IM sepehr-helper.exe'
   Pop `$0
   Pop `$1
-  nsExec::ExecToStack 'taskkill /F /IM aether.exe'
+  nsExec::ExecToStack '"`$SYSDIR\taskkill.exe" /F /IM aether.exe'
   Pop `$0
   Pop `$1
-  nsExec::ExecToStack 'taskkill /F /IM psiphon-tunnel-core.exe'
+  nsExec::ExecToStack '"`$SYSDIR\taskkill.exe" /F /IM psiphon-tunnel-core.exe'
   Pop `$0
   Pop `$1
+  # a killed process keeps its .exe locked for a moment
+  Sleep 1500
   `${If} `${FileExists} "`$INSTDIR\sepehr-helper.exe"
     nsExec::ExecToStack '"`$INSTDIR\sepehr-helper.exe" cleanup'
     Pop `$0

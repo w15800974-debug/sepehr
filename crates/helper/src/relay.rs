@@ -129,6 +129,19 @@ fn build_ipv4_udp(
     pkt
 }
 
+/// May this UDP datagram go to the proxy? `header` is the IPv4 header.
+fn relayable_udp(header: &[u8], dst: Ipv4Addr) -> bool {
+    // Fragments are not reassembled here: the first one is truncated and the others carry no
+    // ports at all, so forwarding them would deliver garbage.
+    let fragment = u16::from_be_bytes([header[6], header[7]]) & 0x3FFF != 0;
+    // Windows sends LLMNR / SSDP / NetBIOS discovery out of every adapter: that is for the
+    // local network and names this machine, not something for the far end of the tunnel.
+    let local_only = dst.is_multicast()
+        || dst.is_broadcast()
+        || dst == Ipv4Addr::from(u32::from(WINTUN_IP) | (u32::MAX >> WINTUN_PREFIX));
+    !fragment && !local_only
+}
+
 /// Where the relay writes the IPv4 packets it produces (the Wintun session, or a test double).
 pub trait PacketSink: Send + Sync + 'static {
     fn send_packet(&self, pkt: &[u8]);
@@ -260,6 +273,9 @@ pub async fn run_relay<S: PacketSink>(
                 }
                 vdev.rx.push_back(pkt);
             } else if proto == 17 && body.len() >= 8 {
+                if !relayable_udp(&pkt[..ihl], dst_ip) {
+                    continue;
+                }
                 let src_port = u16::from_be_bytes([body[0], body[1]]);
                 let dst_port = u16::from_be_bytes([body[2], body[3]]);
                 let payload = body[8..].to_vec();
@@ -267,6 +283,13 @@ pub async fn run_relay<S: PacketSink>(
                 // a flow whose association failed or idled out must be rebuilt, not reused
                 if udp_flows.get(&ukey).is_some_and(|f| f.tx.is_closed()) {
                     udp_flows.remove(&ukey);
+                }
+                // full: the longest-idle association makes room (DNS alone uses many ports)
+                if !udp_flows.contains_key(&ukey) && udp_flows.len() >= MAX_UDP_FLOWS {
+                    let oldest = udp_flows.iter().min_by_key(|(_, f)| f.last_seen);
+                    if let Some(k) = oldest.map(|(k, _)| *k) {
+                        udp_flows.remove(&k);
+                    }
                 }
                 if !udp_flows.contains_key(&ukey) && udp_flows.len() < MAX_UDP_FLOWS {
                     let (utx, mut urx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(64);
@@ -459,6 +482,31 @@ mod tests {
             }
         });
         (addr, got)
+    }
+
+    #[test]
+    fn fragments_and_local_discovery_stay_out_of_the_proxy() {
+        let dst = Ipv4Addr::new(1, 1, 1, 1);
+        let mut pkt = build_ipv4_udp(WINTUN_IP, 5000, dst, 53, b"x");
+        assert!(relayable_udp(&pkt[..20], dst));
+        pkt[6] = 0x40; // don't fragment
+        assert!(relayable_udp(&pkt[..20], dst));
+        pkt[6] = 0x20; // more fragments
+        assert!(!relayable_udp(&pkt[..20], dst));
+        (pkt[6], pkt[7]) = (0, 185); // a later fragment
+        assert!(!relayable_udp(&pkt[..20], dst));
+        pkt[7] = 0;
+        for local in [
+            "224.0.0.252",
+            "239.255.255.250",
+            "255.255.255.255",
+            "198.19.255.255",
+        ] {
+            assert!(
+                !relayable_udp(&pkt[..20], local.parse().unwrap()),
+                "{local}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

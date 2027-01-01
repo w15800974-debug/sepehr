@@ -18,14 +18,20 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
-use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_WAIT,
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+};
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, OpenProcessToken, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 #[derive(Deserialize)]
 struct LaunchSpec {
@@ -54,10 +60,65 @@ fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn create_secure_pipe(pipe_name: &str) -> Result<HANDLE> {
-    // Allow SYSTEM (SY), Administrators (BA), and Authenticated Users (AU — restricted further
-    // by the random 128-bit launch token sent on the first line).
-    let sddl = wide("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)");
+/// SID (`S-1-…`) of the user who owns process `pid`.
+fn process_user_sid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: every handle and allocation made here is released before returning; the buffer is
+    // 8-byte aligned and as large as the size the system asked for.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut token: HANDLE = std::ptr::null_mut();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        CloseHandle(process);
+        if opened == 0 {
+            return None;
+        }
+        let mut len = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+        let mut text: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 || text.is_null() {
+            return None;
+        }
+        let n = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+        windows_sys::Win32::Foundation::LocalFree(text.cast());
+        Some(sid)
+    }
+}
+
+/// SYSTEM, Administrators and the user who launched us. Only when that user cannot be told
+/// (the prompt was answered with another account) any authenticated user, who still needs the
+/// random 128-bit launch token.
+fn pipe_sddl(user_sid: Option<&str>) -> String {
+    let who = user_sid
+        .filter(|s| {
+            s.starts_with("S-1-") && s[1..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        })
+        .unwrap_or("AU");
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{who})")
+}
+
+/// The launch file we are willing to read (and delete, elevated): only the app's own.
+fn is_launch_file(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("helper-launch-") && n.ends_with(".json"))
+}
+
+fn create_secure_pipe(pipe_name: &str, user_sid: Option<&str>) -> Result<HANDLE> {
+    let sddl = wide(&pipe_sddl(user_sid));
     let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
     let ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -67,17 +128,24 @@ fn create_secure_pipe(pipe_name: &str) -> Result<HANDLE> {
             std::ptr::null_mut(),
         )
     };
+    if ok == 0 {
+        // never fall back to the default DACL
+        return Err(anyhow!(
+            "cannot build the pipe security descriptor ({})",
+            std::io::Error::last_os_error()
+        ));
+    }
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: if ok != 0 { sd } else { std::ptr::null_mut() },
+        lpSecurityDescriptor: sd,
         bInheritHandle: 0,
     };
     let name_w = wide(pipe_name);
     let h = unsafe {
         CreateNamedPipeW(
             name_w.as_ptr(),
-            PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             64 * 1024,
             64 * 1024,
@@ -105,6 +173,9 @@ fn write_resp(w: &mut std::fs::File, r: &Response) -> std::io::Result<()> {
 }
 
 fn run_serve(launch_path: &str) -> Result<()> {
+    if !is_launch_file(std::path::Path::new(launch_path)) {
+        return Err(anyhow!("not a Sepehr launch file"));
+    }
     let raw = std::fs::read_to_string(launch_path)?;
     // Delete the launch file immediately so the secret token never lingers on disk.
     let _ = std::fs::remove_file(launch_path);
@@ -139,7 +210,8 @@ fn run_serve(launch_path: &str) -> Result<()> {
         });
     }
 
-    let pipe_h = create_secure_pipe(&spec.pipe)?;
+    let user_sid = process_user_sid(spec.parent_pid);
+    let pipe_h = create_secure_pipe(&spec.pipe, user_sid.as_deref())?;
     // A client that gave up never connects: do not linger as an elevated process forever.
     let authenticated = Arc::new(AtomicBool::new(false));
     {
@@ -168,7 +240,12 @@ fn run_serve(launch_path: &str) -> Result<()> {
 
     // First line must authenticate with the launch token.
     let mut line = String::new();
-    if reader.read_line(&mut line).is_err() || line.is_empty() {
+    // bounded: this client has not authenticated yet
+    if std::io::Read::take(&mut reader, 4096)
+        .read_line(&mut line)
+        .is_err()
+        || line.is_empty()
+    {
         return Ok(());
     }
     let auth_ok = serde_json::from_str::<serde_json::Value>(&line)
@@ -215,8 +292,8 @@ fn run_serve(launch_path: &str) -> Result<()> {
                     // a replaced tunnel must not open a gap in the kill switch
                     if let Some(p) = current.as_ref().filter(|p| p.kill_switch) {
                         if hold.is_none() {
-                            slot = !slot;
-                            hold = WfpGuard::hold(&app_dir, &p.keep_direct, false, slot).ok();
+                            hold = WfpGuard::hold(&app_dir, &p.keep_direct, false, !slot).ok();
+                            slot ^= hold.is_some();
                         }
                     }
                     old.down();
@@ -243,9 +320,10 @@ fn run_serve(launch_path: &str) -> Result<()> {
                         .take(64)
                         .collect();
                     let mut g = tun.lock().unwrap_or_else(|e| e.into_inner());
-                    slot = !slot;
-                    match WfpGuard::hold(&app_dir, &permit, dns, slot) {
+                    // the key set changes only on success: the current hold keeps its own
+                    match WfpGuard::hold(&app_dir, &permit, dns, !slot) {
                         Ok(h) => {
+                            slot = !slot;
                             hold = Some(h);
                             if let Some(t) = g.take() {
                                 t.down();
@@ -328,5 +406,38 @@ pub fn main() {
         _ => {
             eprintln!("sepehr-helper {}", sepehr_core::VERSION);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipe_is_limited_to_the_launching_user() {
+        assert_eq!(
+            pipe_sddl(Some("S-1-5-21-1-2-3-1001")),
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;S-1-5-21-1-2-3-1001)"
+        );
+        for bad in [None, Some("WD"), Some("S-1-5)(A;;GA;;;WD")] {
+            assert!(pipe_sddl(bad).ends_with("(A;;GRGW;;;AU)"));
+        }
+        let own = process_user_sid(std::process::id()).expect("own SID");
+        assert!(own.starts_with("S-1-"));
+        let h = create_secure_pipe(
+            &format!(r"\\.\pipe\sepehr-test-{}", std::process::id()),
+            Some(&own),
+        )
+        .expect("pipe");
+        // SAFETY: the handle was just created.
+        unsafe { CloseHandle(h) };
+    }
+
+    #[test]
+    fn only_our_launch_files_are_touched() {
+        let p = std::path::Path::new;
+        assert!(is_launch_file(p(r"C:\u\run\helper-launch-ab12.json")));
+        assert!(!is_launch_file(p(r"C:\Windows\System32\drivers\etc\hosts")));
+        assert!(!is_launch_file(p(r"C:\u\settings.json")));
     }
 }

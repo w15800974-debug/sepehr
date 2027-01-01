@@ -424,17 +424,28 @@ impl Live {
                 let _ = sysproxy::restore();
             }
             if let Some(mut h) = self.helper.take() {
-                match keep.filter(|_| self.tun && self.kill_switch) {
-                    Some(k) if hold_traffic(&mut h, &k.permits, k.needs_dns, 0).await => {
+                let mut keep = keep;
+                let held = match keep.as_mut() {
+                    Some(k) if self.tun && self.kill_switch => {
+                        hold_traffic(&mut h, &k.permits, k.needs_dns, 0).await
+                    }
+                    _ => false,
+                };
+                if held {
+                    if let Some(k) = keep {
                         k.holding = true;
                         k.helper = Some(h);
                     }
-                    _ => {
-                        if self.tun {
-                            let _ = h.request(&Request::Down).await;
-                        }
-                        #[cfg(target_os = "linux")]
-                        let _ = h.request(&Request::UnblockUdp).await;
+                } else {
+                    if self.tun {
+                        let _ = h.request(&Request::Down).await;
+                    }
+                    #[cfg(target_os = "linux")]
+                    let _ = h.request(&Request::UnblockUdp).await;
+                    // a new helper means a new UAC prompt: the reconnect reuses this one
+                    #[cfg(windows)]
+                    if let Some(k) = keep.filter(|_| self.tun) {
+                        k.helper = Some(h);
                     }
                 }
             }
@@ -1799,6 +1810,12 @@ async fn establish(
                 _ => false,
             };
             if !held {
+                // Windows keeps the (idle) helper: every new one means a new UAC prompt.
+                #[cfg(windows)]
+                if let Some(h) = helper.as_mut() {
+                    let _ = h.request(&Request::Down).await;
+                }
+                #[cfg(not(windows))]
                 if let Some(mut h) = helper.take() {
                     let _ = h.request(&Request::Down).await;
                 }

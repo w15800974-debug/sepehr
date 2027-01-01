@@ -86,6 +86,21 @@ pub fn physical_fingerprint() -> String {
     }
 }
 
+/// The IPv4 address of the physical NIC. A plain "which source would reach X" socket answers
+/// with the tunnel's own address while TUN mode is up.
+#[cfg(windows)]
+pub fn physical_local_ip() -> Option<Ipv4Addr> {
+    use std::os::windows::io::AsRawSocket;
+    let route = physical_route()?;
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    set_unicast_if(sock.as_raw_socket() as usize, route.if_index);
+    sock.connect("192.0.2.1:9").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
+        _ => None,
+    }
+}
+
 /// Bind a raw Windows socket handle to the physical interface via `IP_UNICAST_IF`
 /// (network byte order interface index per Winsock docs).
 #[cfg(windows)]
@@ -210,10 +225,11 @@ pub fn to_wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-/// Returns `true` when Microsoft Edge WebView2 Runtime appears installed (HKLM/HKCU registry key).
+/// Returns `true` when the Microsoft Edge WebView2 Runtime is installed. Microsoft's rule: the
+/// `pv` value exists and is not empty or `0.0.0.0` (the key itself can outlive an uninstall).
 pub fn webview2_installed() -> bool {
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+        RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
     };
     let paths: [(HKEY, &str); 3] = [
         (
@@ -229,15 +245,28 @@ pub fn webview2_installed() -> bool {
             r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
         ),
     ];
-    for (root, sub) in paths {
-        let wide = to_wide(sub);
-        let mut hkey: HKEY = std::ptr::null_mut();
-        // SAFETY: valid HKEY and null-terminated UTF-16 subkey path.
-        let rc = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut hkey) };
-        if rc == 0 {
-            unsafe { RegCloseKey(hkey) };
-            return true;
-        }
-    }
-    false
+    let pv = to_wide("pv");
+    paths.into_iter().any(|(root, sub)| {
+        let sub = to_wide(sub);
+        let mut buf = [0u16; 64];
+        let mut len = std::mem::size_of_val(&buf) as u32;
+        // SAFETY: NUL-terminated names; `len` is the size of `buf` in bytes.
+        let rc = unsafe {
+            RegGetValueW(
+                root,
+                sub.as_ptr(),
+                pv.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        rc == 0
+            && !matches!(
+                String::from_utf16_lossy(&buf[..end]).as_str(),
+                "" | "0.0.0.0"
+            )
+    })
 }
