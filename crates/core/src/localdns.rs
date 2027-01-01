@@ -43,7 +43,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::task::JoinSet;
 
-const UPSTREAM_TIMEOUT_FIRST: Duration = Duration::from_millis(1500);
+/// A lost datagram is asked again this soon; the socket stays, so a late first answer still counts.
+const UPSTREAM_TIMEOUT_FIRST: Duration = Duration::from_millis(700);
+const UPSTREAM_TIMEOUT_LAST: Duration = Duration::from_millis(3300);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_millis(2500);
 const TCP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECT_ACK_TIMEOUT: Duration = Duration::from_millis(150);
@@ -301,7 +303,7 @@ impl LocalResolver {
             let wait = if attempt == 0 {
                 UPSTREAM_TIMEOUT_FIRST
             } else {
-                UPSTREAM_TIMEOUT
+                UPSTREAM_TIMEOUT_LAST
             };
             let got = tokio::time::timeout(wait, async {
                 loop {

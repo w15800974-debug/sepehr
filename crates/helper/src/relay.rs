@@ -208,6 +208,9 @@ pub async fn run_relay<S: PacketSink>(
                     let tx = tcp::SocketBuffer::new(vec![0u8; TCP_BUF]);
                     let mut sock = tcp::Socket::new(rx, tx);
                     sock.set_ack_delay(Some(smoltcp::time::Duration::from_millis(1)));
+                    // Windows delays its ACKs (up to 200 ms): Nagle's algorithm would hold
+                    // back the tail of every response until then
+                    sock.set_nagle_enabled(false);
                     // reap half-open / vanished local peers
                     sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
                     sock.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
@@ -507,6 +510,100 @@ mod tests {
                 "{local}"
             );
         }
+    }
+
+    /// Windows delays ACKs by up to 200 ms: with Nagle's algorithm in the relay, a small piece
+    /// of a download would sit there until the one before it is acknowledged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn small_download_pieces_do_not_wait_for_the_applications_ack() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut hello = [0u8; 3];
+            s.read_exact(&mut hello).await.unwrap();
+            s.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            s.write_all(&[1u8; 100]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            s.write_all(&[2u8; 100]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let (to_relay, relay_rx) = mpsc::channel(512);
+        let (sink_tx, mut from_relay) = mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let relay = tokio::spawn(run_relay(
+            Arc::new(Sink(sink_tx)),
+            relay_rx,
+            socks_addr,
+            1500,
+            stop.clone(),
+        ));
+        let mut dev = VirtDev {
+            rx: VecDeque::new(),
+            tx_out: Vec::new(),
+            mtu: 1500,
+        };
+        let mut iface =
+            Interface::new(SConfig::new(HardwareAddress::Ip), &mut dev, SInstant::now());
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(WINTUN_IP), WINTUN_PREFIX));
+        });
+        iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Addr::new(198, 18, 0, 2))
+            .unwrap();
+        let mut sockets = SocketSet::new(vec![]);
+        let mut app = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 65536]),
+            tcp::SocketBuffer::new(vec![0u8; 65536]),
+        );
+        app.set_ack_delay(Some(smoltcp::time::Duration::from_millis(1000)));
+        let handle = sockets.add(app);
+        sockets
+            .get_mut::<tcp::Socket>(handle)
+            .connect(
+                iface.context(),
+                (IpAddress::v4(93, 184, 216, 34), 80),
+                40000,
+            )
+            .unwrap();
+
+        let started = Instant::now();
+        let mut first = None;
+        let mut got = 0;
+        while got < 200 {
+            assert!(started.elapsed() < Duration::from_secs(5), "stalled: {got}");
+            while let Ok(p) = from_relay.try_recv() {
+                dev.rx.push_back(p);
+            }
+            iface.poll(SInstant::now(), &mut dev, &mut sockets);
+            let s = sockets.get_mut::<tcp::Socket>(handle);
+            while s.can_recv() {
+                got += s.recv(|d| (d.len(), d.len())).unwrap();
+                first.get_or_insert_with(Instant::now);
+            }
+            iface.poll(SInstant::now(), &mut dev, &mut sockets);
+            for p in dev.tx_out.drain(..) {
+                to_relay.send(p).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let gap = first.unwrap().elapsed();
+        assert!(
+            gap < Duration::from_millis(500),
+            "second piece held back: {gap:?}"
+        );
+        stop.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(1), relay)
+            .await
+            .expect("relay must stop")
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

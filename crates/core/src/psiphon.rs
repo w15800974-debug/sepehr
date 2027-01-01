@@ -571,7 +571,7 @@ impl Psiphon {
                     budget.as_secs()
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 

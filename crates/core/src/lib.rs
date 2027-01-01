@@ -16,6 +16,7 @@ pub mod config;
 pub mod control;
 pub mod diagnose;
 pub mod dns;
+pub mod dnsup;
 pub mod engine;
 pub mod ikecrypto;
 #[cfg(target_os = "linux")]

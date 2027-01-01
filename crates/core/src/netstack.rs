@@ -21,9 +21,18 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 const MAX_CONNS: usize = 384;
 const MAX_DNSQ: usize = 256;
+// These sockets are the real end-to-end TCP through the tunnel, so the window caps each
+// connection at `buffer / RTT`: 256 KiB on a 200 ms path is only ~10 Mbit/s. The first
+// [`LARGE_CONNS`] connections get big buffers. The memory is zero-allocated and smoltcp reuses
+// the start of an empty ring, so pages become resident only as far as data actually queues.
+const LARGE_CONNS: usize = 64;
+const LARGE_RX_BUF: usize = 1024 * 1024;
+const LARGE_TX_BUF: usize = 256 * 1024;
 const RX_BUF: usize = 256 * 1024;
 const TX_BUF: usize = 128 * 1024;
-const CHANNEL_CAP: usize = 256;
+/// Chunks (each at most [`COPY_BUF`]) queued between a SOCKS client and the stack, per
+/// direction. The buffers above do the windowing; a deep queue here would only hold memory.
+const CHANNEL_CAP: usize = 32;
 const COPY_BUF: usize = 64 * 1024;
 const UDP_BURST_MAX: usize = 256;
 const TX_QUEUE_MAX: usize = 2048;
@@ -341,6 +350,15 @@ async fn send_net_all(udp: &UdpSocket, pkts: &mut Vec<Vec<u8>>) {
     }
 }
 
+/// `(receive, send)` buffer sizes of a new connection when `open` others exist.
+fn socket_buffers(open: usize) -> (usize, usize) {
+    if open < LARGE_CONNS {
+        (LARGE_RX_BUF, LARGE_TX_BUF)
+    } else {
+        (RX_BUF, TX_BUF)
+    }
+}
+
 fn handle_req(
     req: Req,
     iface: &mut Interface,
@@ -364,9 +382,10 @@ fn handle_req(
                 let _ = reply.send(Err("no ephemeral ports available".into()));
                 return;
             };
+            let (rx_buf, tx_buf) = socket_buffers(conns.len());
             let mut s = tcp::Socket::new(
-                tcp::SocketBuffer::new(vec![0u8; RX_BUF]),
-                tcp::SocketBuffer::new(vec![0u8; TX_BUF]),
+                tcp::SocketBuffer::new(vec![0u8; rx_buf]),
+                tcp::SocketBuffer::new(vec![0u8; tx_buf]),
             );
             s.set_nagle_enabled(false);
             s.set_ack_delay(Some(smoltcp::time::Duration::from_millis(1)));
@@ -912,6 +931,10 @@ mod tests {
     /// The far end of the tunnel: one TCP server which reads until the client's
     /// FIN, then sends `answer` bytes and closes.
     async fn remote(net: UdpSocket, answer: usize) {
+        remote_with(net, answer, 65536).await
+    }
+
+    async fn remote_with(net: UdpSocket, answer: usize, tx_buf: usize) {
         let t0 = Instant::now();
         let now = || SInstant::from_millis(t0.elapsed().as_millis() as i64);
         let mut dev = Dev {
@@ -927,7 +950,7 @@ mod tests {
         });
         let mut sock = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0u8; 65536]),
-            tcp::SocketBuffer::new(vec![0u8; 65536]),
+            tcp::SocketBuffer::new(vec![0u8; tx_buf]),
         );
         sock.listen(80).unwrap();
         let mut sockets = SocketSet::new(vec![]);
@@ -960,6 +983,76 @@ mod tests {
                 let _ = net.send(&p).await;
             }
         }
+    }
+
+    /// A long path: forwards datagrams between the two sockets `one_way` late.
+    async fn long_path(a: UdpSocket, b: UdpSocket, one_way: Duration) {
+        let (a, b) = (Arc::new(a), Arc::new(b));
+        for (from, to) in [(a.clone(), b.clone()), (b, a)] {
+            let (tx, mut rx) = mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                while let Ok(n) = from.recv(&mut buf).await {
+                    let _ = tx.send((tokio::time::Instant::now() + one_way, buf[..n].to_vec()));
+                }
+            });
+            tokio::spawn(async move {
+                while let Some((due, p)) = rx.recv().await {
+                    tokio::time::sleep_until(due).await;
+                    let _ = to.send(&p).await;
+                }
+            });
+        }
+    }
+
+    async fn linked_pair() -> (UdpSocket, UdpSocket) {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        a.connect(b.local_addr().unwrap()).await.unwrap();
+        b.connect(a.local_addr().unwrap()).await.unwrap();
+        crate::wgudp::tune_udp_socket(&a, 4 * 1024 * 1024);
+        crate::wgudp::tune_udp_socket(&b, 4 * 1024 * 1024);
+        (a, b)
+    }
+
+    /// Download speed of one connection over a 200 ms path. A benchmark, not a CI check:
+    /// `cargo test -p sepehr-core --release -- --ignored --nocapture long_path`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn long_path_download_speed() {
+        const ANSWER: usize = 8 * 1024 * 1024;
+        let (ours, near) = linked_pair().await;
+        let (far, theirs) = linked_pair().await;
+        long_path(near, far, Duration::from_millis(100)).await;
+        tokio::spawn(remote_with(theirs, ANSWER, 2 * 1024 * 1024));
+        let ip = Ipv4Addr::new(10, 9, 0, 2);
+        let t = TunnelUser::spawn(Plain, ours, ip, Ipv4Addr::new(10, 9, 0, 1), 1400)
+            .await
+            .unwrap();
+        let mut c = TcpStream::connect(t.socks).await.unwrap();
+        c.write_all(&[5, 1, 0, 5, 1, 0, 1, 10, 9, 0, 1, 0, 80])
+            .await
+            .unwrap();
+        let mut head = [0u8; 12];
+        c.read_exact(&mut head).await.unwrap();
+        let start = Instant::now();
+        c.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got.len(), ANSWER);
+        let secs = start.elapsed().as_secs_f64();
+        println!("{:.1} Mbit/s ({secs:.2} s)", ANSWER as f64 * 8e-6 / secs);
+    }
+
+    #[test]
+    fn only_the_first_connections_get_large_windows() {
+        assert_eq!(socket_buffers(0), (LARGE_RX_BUF, LARGE_TX_BUF));
+        assert_eq!(
+            socket_buffers(LARGE_CONNS - 1),
+            (LARGE_RX_BUF, LARGE_TX_BUF)
+        );
+        assert_eq!(socket_buffers(LARGE_CONNS), (RX_BUF, TX_BUF));
+        assert_eq!(socket_buffers(MAX_CONNS), (RX_BUF, TX_BUF));
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@
 //! * Added physical-gateway bypass routes are journaled in `HKLM\SOFTWARE\Sepehr` (writable by
 //!   administrators only) so `cleanup_stale()` removes every leftover route after a hard crash
 //!   or uninstall.
-use crate::relay::{run_relay, PacketSink, WINTUN_IP};
+use crate::relay::{run_relay, PacketSink, WINTUN_IP, WINTUN_PREFIX};
 use crate::win_wfp::WfpGuard;
 use anyhow::{anyhow, bail, Context, Result};
 use sepehr_core::ipc::UpParams;
@@ -25,12 +25,14 @@ use tokio::sync::mpsc;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, DeleteIpForwardEntry2,
-    InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
+    ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
+    DeleteIpForwardEntry2, GetIpInterfaceEntry, InitializeIpForwardEntry,
+    InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry, SetIpInterfaceEntry,
+    MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_INET,
+    IpDadStatePreferred, AF_INET, IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_INET,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -446,11 +448,68 @@ fn run_netsh(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn configure_adapter(mtu: u32, dns_virtual: &str) -> Result<()> {
-    let ip_s = WINTUN_IP.to_string();
+/// Address, MTU and metric through the IP Helper API: microseconds, where every `netsh.exe`
+/// run costs a process start. `Err` is the Win32 error code.
+fn set_ip_native(luid: u64, mtu: u32) -> std::result::Result<(), u32> {
+    let luid = NET_LUID_LH { Value: luid };
+    // SAFETY: both rows are initialised by their Initialize* function before use.
+    unsafe {
+        let mut addr: MIB_UNICASTIPADDRESS_ROW = std::mem::zeroed();
+        InitializeUnicastIpAddressEntry(&mut addr);
+        addr.InterfaceLuid = luid;
+        addr.Address = make_sockaddr_v4(WINTUN_IP);
+        addr.OnLinkPrefixLength = WINTUN_PREFIX;
+        // usable at once: there is nobody on a point-to-point tunnel to clash with
+        addr.DadState = IpDadStatePreferred;
+        let rc = CreateUnicastIpAddressEntry(&addr);
+        // 5010: ERROR_OBJECT_ALREADY_EXISTS
+        if rc != 0 && rc != 5010 {
+            return Err(rc);
+        }
+        let mut row: MIB_IPINTERFACE_ROW = std::mem::zeroed();
+        InitializeIpInterfaceEntry(&mut row);
+        row.Family = AF_INET;
+        row.InterfaceLuid = luid;
+        let rc = GetIpInterfaceEntry(&mut row);
+        if rc != 0 {
+            return Err(rc);
+        }
+        // must be zero when an IPv4 row is written back
+        row.SitePrefixLength = 0;
+        row.NlMtu = mtu;
+        row.UseAutomaticMetric = false;
+        row.Metric = 1;
+        let rc = SetIpInterfaceEntry(&mut row);
+        if rc != 0 {
+            return Err(rc);
+        }
+    }
+    Ok(())
+}
+
+/// Retry `step` every `pause` while the new adapter is still settling.
+fn retry<E>(
+    tries: u32,
+    pause: Duration,
+    mut step: impl FnMut() -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let mut left = tries;
+    loop {
+        match step() {
+            Err(_) if left > 1 => {
+                left -= 1;
+                std::thread::sleep(pause);
+            }
+            done => return done,
+        }
+    }
+}
+
+/// The `netsh` route to the same settings, for a system where the API refuses.
+fn set_ip_netsh(mtu: u32) -> Result<()> {
     let mask = "255.254.0.0"; // /15
     let name_arg = format!("name={ADAPTER_NAME}");
-    let addr_arg = format!("addr={ip_s}");
+    let addr_arg = format!("addr={WINTUN_IP}");
     let mask_arg = format!("mask={mask}");
     let set_address = [
         "interface",
@@ -462,14 +521,7 @@ fn configure_adapter(mtu: u32, dns_virtual: &str) -> Result<()> {
         &addr_arg,
         &mask_arg,
     ];
-    let mut tries = 0;
-    while let Err(e) = run_netsh(&set_address) {
-        tries += 1;
-        if tries >= 10 {
-            return Err(e);
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
+    retry(10, Duration::from_millis(300), || run_netsh(&set_address))?;
     let _ = run_netsh(&[
         "interface",
         "ipv4",
@@ -487,17 +539,27 @@ fn configure_adapter(mtu: u32, dns_virtual: &str) -> Result<()> {
         ADAPTER_NAME,
         "metric=1",
     ]);
-    run_netsh(&[
-        "interface",
-        "ipv4",
-        "set",
-        "dnsservers",
-        &format!("name={ADAPTER_NAME}"),
-        "source=static",
-        &format!("address={dns_virtual}"),
-        "register=none",
-        "validate=no",
-    ])?;
+    Ok(())
+}
+
+fn configure_adapter(luid: u64, mtu: u32, dns_virtual: &str) -> Result<()> {
+    if retry(10, Duration::from_millis(50), || set_ip_native(luid, mtu)).is_err() {
+        set_ip_netsh(mtu)?;
+    }
+    // DNS stays with netsh: the API for it does not exist before Windows 10 2004
+    retry(5, Duration::from_millis(200), || {
+        run_netsh(&[
+            "interface",
+            "ipv4",
+            "set",
+            "dnsservers",
+            &format!("name={ADAPTER_NAME}"),
+            "source=static",
+            &format!("address={dns_virtual}"),
+            "register=none",
+            "validate=no",
+        ])
+    })?;
     Ok(())
 }
 
@@ -583,7 +645,7 @@ impl WinTun {
         let phys = physical_route()
             .ok_or_else(|| anyhow!("cannot detect physical default route gateway"))?;
         let dev = Arc::new(WintunDev::open(app_dir)?);
-        configure_adapter(p.mtu, &p.dns_virtual)?;
+        configure_adapter(dev.luid, p.mtu, &p.dns_virtual)?;
 
         // 1. Add bypass routes via physical gateway (LAN + Iran + split + keep_direct peer IPs).
         let mut added: Vec<RouteEntry> = p

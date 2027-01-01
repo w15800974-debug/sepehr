@@ -17,12 +17,13 @@
 //!
 //! TCP flows keep using plain `CONNECT` through the bridge unchanged.
 use crate::dns;
+use crate::dnsup;
 use crate::routes::{RouteIndex, Verdict};
 use crate::socks::{self, Target};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -65,6 +66,10 @@ pub struct Shim {
     pub drop_aaaa: bool,
     pub routes: Arc<RouteIndex>,
     pub cache: dns::Cache,
+    /// Kept resolver connections (see [`dnsup`]).
+    pool: Arc<dnsup::Pool>,
+    /// Stale answers that are being fetched again.
+    refreshing: Mutex<HashSet<(String, u16, u16)>>,
     pub stats: ShimStats,
     /// Aether-only mode: non-DNS UDP is relayed to this SOCKS5 server.
     udp_upstream: RwLock<Option<SocketAddr>>,
@@ -102,6 +107,8 @@ impl Shim {
             drop_aaaa,
             routes,
             cache: dns::Cache::default(),
+            pool: Arc::default(),
+            refreshing: Mutex::default(),
             stats: ShimStats::default(),
             udp_upstream: RwLock::new(udp_upstream),
             bypass_tx,
@@ -191,8 +198,55 @@ impl Shim {
         *self.egress.read().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Ask upstream through the tunnel, bounded to 10 s in total.
+    async fn lookup_upstream(&self, query: &[u8]) -> Option<Vec<u8>> {
+        let hops = self.dns_hops();
+        let routes: Vec<dnsup::Route> = self
+            .resolvers
+            .iter()
+            .flat_map(|r| hops.iter().map(move |hop| (*hop, *r)))
+            .collect();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            dnsup::resolve(&self.pool, &routes, query, dnsup::HEDGE_DELAY),
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Fetch an expired answer again in the background (once at a time per name).
+    fn refresh(self: &Arc<Self>, q: &dns::Question, query: &[u8]) {
+        let key = (q.name.clone(), q.qtype, q.qclass);
+        let first = self
+            .refreshing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        if !first {
+            return;
+        }
+        let (shim, query) = (self.clone(), query.to_vec());
+        tokio::spawn(async move {
+            let (name, qtype, qclass) = &key;
+            if let Some(ans) = shim.lookup_upstream(&query).await {
+                if shim.routes.blocked_alias(&dns::answer_cnames(&ans)) {
+                    shim.cache.remove_q(name, *qtype, *qclass);
+                } else {
+                    shim.cache.put_q(name, *qtype, *qclass, &ans);
+                    shim.learn_lanes(name, *qtype, &ans);
+                    shim.note_direct(name, *qtype, &ans).await;
+                }
+            }
+            shim.refreshing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        });
+    }
+
     /// Answer one DNS query (bounded to ~10 s total; returns SERVFAIL when all upstreams fail).
-    pub async fn answer_dns(&self, query: &[u8]) -> Option<Vec<u8>> {
+    pub async fn answer_dns(self: &Arc<Self>, query: &[u8]) -> Option<Vec<u8>> {
         let q = dns::parse_question(query)?;
         let verdict = self.routes.judge_host(&q.name);
         if verdict == Verdict::Block {
@@ -206,43 +260,18 @@ impl Shim {
             self.stats.aaaa_suppressed.fetch_add(1, Ordering::Relaxed);
             return dns::nodata(query);
         }
-        if let Some(hit) = self
-            .cache
-            .get_q(&q.name, q.qtype, q.qclass, [query[0], query[1]])
+        if let Some((hit, stale)) =
+            self.cache
+                .get_stale_q(&q.name, q.qtype, q.qclass, [query[0], query[1]])
         {
+            if stale {
+                self.refresh(&q, query);
+            }
             self.learn_lanes(&q.name, q.qtype, &hit);
             self.note_direct(&q.name, q.qtype, &hit).await;
             return Some(hit);
         }
-        let hops = self.dns_hops();
-        let lookup = tokio::time::timeout(Duration::from_secs(10), async {
-            for r in &self.resolvers {
-                for hop in &hops {
-                    let ans = async {
-                        let mut s =
-                            socks::connect_via(*hop, &Target::Ip(*r), Duration::from_millis(2500))
-                                .await
-                                .ok()?;
-                        let a = tokio::time::timeout(
-                            Duration::from_millis(2500),
-                            dns::tcp_exchange(&mut s, query),
-                        )
-                        .await
-                        .ok()?
-                        .ok()?;
-                        dns::reply_matches(query, &a).then_some(a)
-                    };
-                    if let Some(a) = ans.await {
-                        return Some(a);
-                    }
-                }
-            }
-            None
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(ans) = lookup {
+        if let Some(ans) = self.lookup_upstream(query).await {
             if self.routes.blocked_alias(&dns::answer_cnames(&ans)) {
                 self.stats.ads_blocked.fetch_add(1, Ordering::Relaxed);
                 return dns::nxdomain(query);

@@ -16,7 +16,7 @@ sha2 = "0.10"
 md-5 = "0.10"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 boringtun = { version = "0.6", default-features = false }
-smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp"] }
+smoltcp = { version = "0.14.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp", "assembler-max-segment-count-32"] }
 ring = "0.17"
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 webpki-roots = "1.0"

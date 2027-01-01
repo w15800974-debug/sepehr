@@ -2952,15 +2952,15 @@ async fn bring_up_stage1(
             let v = plan::adapt(q.drain(..).collect(), &knowledge);
             *q = v.into();
         }
-        let mut cands: Vec<Tactic> = if settings.race {
-            queues.iter_mut().filter_map(|q| q.pop_front()).collect()
-        } else {
-            vec![]
-        };
-        if !settings.race {
-            for q in queues.iter_mut() {
-                if let Some(t) = q.pop_front() {
-                    cands.push(t);
+        // remember which queue each candidate came from: a race that was cut short gives the
+        // unfinished ones back
+        let mut from_queue: Vec<usize> = vec![];
+        let mut cands: Vec<Tactic> = vec![];
+        for (i, q) in queues.iter_mut().enumerate() {
+            if let Some(t) = q.pop_front() {
+                from_queue.push(i);
+                cands.push(t);
+                if !settings.race {
                     break;
                 }
             }
@@ -2970,9 +2970,16 @@ async fn bring_up_stage1(
         }
 
         let raced = cands.len() > 1;
+        let proven = mem
+            .entry(&net)
+            .filter(|e| e.proven(memory::now_secs()))
+            .and_then(|e| e.tactic_id.clone());
+        let mut cut_short = false;
+        let mut unmeasured = false;
         let candidates: Vec<(Tactic, Option<Engine>)> = if raced {
-            let winners = race(
+            let outcome = race(
                 &cands,
+                proven.as_deref(),
                 bin,
                 mark,
                 settings,
@@ -2983,6 +2990,9 @@ async fn bring_up_stage1(
                 remaining,
             )
             .await;
+            cut_short = outcome.cut_short;
+            unmeasured = outcome.unmeasured;
+            let winners = outcome.winners;
             if winners.is_empty() {
                 last_err = "every raced lane failed".into();
                 mem.save();
@@ -3008,7 +3018,7 @@ async fn bring_up_stage1(
                 }
             };
             match ready {
-                Ok(mut e) => match engine::connection_gate(e.addr(), Duration::from_secs(20)).await
+                Ok(mut e) => match engine::connection_gate(e.addr(), gate_budget(unmeasured)).await
                 {
                     Ok(info) => {
                         log::info(
@@ -3042,6 +3052,19 @@ async fn bring_up_stage1(
                 engine::adopt_race_gateways(&paths::aether_dir());
             }
             return Ok(hit);
+        }
+        // the proven lane let us down: its rival was stopped early, not beaten, so it
+        // still gets its turn
+        if cut_short {
+            let now = memory::now_secs();
+            for (t, q) in cands.iter().zip(&from_queue) {
+                let failed = mem
+                    .entry(&net)
+                    .is_some_and(|e| e.failed(&plan::memory_key(t), now));
+                if !failed {
+                    queues[*q].push_front(t.clone());
+                }
+            }
         }
         mem.save();
     }
@@ -3178,12 +3201,40 @@ async fn bring_up_special(
     bail!("Aether could not establish a tunnel: {last_err}")
 }
 
+/// Gate budget of a raced lane. One that was not measured first has not proven that it carries
+/// anything, so a dead one must not cost the full 20 s.
+fn gate_budget(unmeasured: bool) -> Duration {
+    Duration::from_secs(if unmeasured { 10 } else { 20 })
+}
+
+/// How long the race still waits for rivals once a lane is ready: not at all when that lane is
+/// the one this network already proved, else 2.5–3.5 s.
+fn rival_window(ready: &Tactic, proven: Option<&str>, elapsed_ms: u64) -> Duration {
+    if proven == Some(plan::memory_key(ready).as_str()) {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(
+            (elapsed_ms / 4).clamp(plan::QUALITY_WINDOW_MIN_MS, plan::QUALITY_WINDOW_MAX_MS),
+        )
+    }
+}
+
+struct RaceOutcome {
+    /// Working lanes, best first.
+    winners: Vec<(Tactic, Engine)>,
+    /// The proven lane was ready and the others were stopped without waiting for them.
+    cut_short: bool,
+    /// There was only one ready lane, so no quality measurement ran.
+    unmeasured: bool,
+}
+
 /// Fair parallel race: all candidates start together on identities of their
-/// own; after the first is ready the others get a 2.5–3.5 s window; returns
+/// own; after the first is ready the others get a [`rival_window`]; returns
 /// all working lanes ranked best-first so the caller can keep runner-ups alive
 /// until one passes `connection_gate()`.
 async fn race(
     cands: &[Tactic],
+    proven: Option<&str>,
     bin: &std::path::Path,
     mark: Option<u32>,
     settings: &Settings,
@@ -3192,7 +3243,7 @@ async fn race(
     net: &str,
     tx: &watch::Sender<Status>,
     max_wait: Duration,
-) -> Vec<(Tactic, Engine)> {
+) -> RaceOutcome {
     say(
         tx,
         Phase::Connecting,
@@ -3238,6 +3289,7 @@ async fn race(
     let raw_budget = cands.iter().map(|c| c.budget_ms).max().unwrap_or(20_000);
     let budget = Duration::from_millis(raw_budget + 2_000).min(max_wait);
     let mut window_end: Option<Instant> = None;
+    let mut cut_short = false;
     loop {
         let mut pending = false;
         let mut probe_set = tokio::task::JoinSet::new();
@@ -3296,11 +3348,12 @@ async fn race(
         while let Some(res) = probe_set.join_next().await {
             if let Ok((i, elapsed, true)) = res {
                 lanes[i].ready_at = Some(Instant::now());
-                if window_end.is_none() {
-                    let w = (elapsed / 4)
-                        .clamp(plan::QUALITY_WINDOW_MIN_MS, plan::QUALITY_WINDOW_MAX_MS);
-                    window_end = Some(Instant::now() + Duration::from_millis(w));
+                let w = rival_window(&lanes[i].t, proven, elapsed);
+                if w.is_zero() {
+                    cut_short = true;
                 }
+                let end = Instant::now() + w;
+                window_end = Some(window_end.map_or(end, |old| old.min(end)));
             }
         }
         let still_pending = lanes
@@ -3311,7 +3364,7 @@ async fn race(
         if all_done || window_over || start.elapsed() > budget {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     // learn from the losers/failures
@@ -3334,6 +3387,26 @@ async fn race(
             mem.record_failure(net, &plan::memory_key(&l.t));
             log::info(TAG, &format!("race: {} did not make it ({:?})", l.t.id, v));
         }
+    }
+
+    // Measuring only serves to order two or more lanes: a single ready one goes straight to the
+    // connection gate (which proves it carries traffic), saving the probes and the test download.
+    let ready = lanes.iter().filter(|l| l.ready_at.is_some()).count();
+    if ready == 1 {
+        let mut winners = vec![];
+        for l in lanes {
+            let Some(mut e) = l.e else { continue };
+            if l.ready_at.is_some() {
+                winners.push((l.t, e));
+            } else {
+                e.stop().await;
+            }
+        }
+        return RaceOutcome {
+            winners,
+            cut_short,
+            unmeasured: true,
+        };
     }
 
     // measure the ready lanes at the same time
@@ -3388,7 +3461,11 @@ async fn race(
         let mut e = leftover.1;
         e.stop().await;
     }
-    out
+    RaceOutcome {
+        winners: out,
+        cut_short,
+        unmeasured: false,
+    }
 }
 
 #[cfg(test)]
@@ -3410,6 +3487,27 @@ mod tests {
             .extra_env
             .iter()
             .any(|(k, v)| *k == "AETHER_UPSTREAM" && v.contains("s3cret")));
+    }
+
+    #[test]
+    fn a_proven_lane_ends_the_race_and_others_keep_the_quality_window() {
+        let t = plan::tactics(
+            plan::Family::Masque,
+            plan::Context {
+                dpi: plan::Dpi::Open,
+                quic: Some(true),
+                prefer_tcp: false,
+            },
+        )
+        .remove(0);
+        let key = plan::memory_key(&t);
+        assert!(rival_window(&t, Some(&key), 8_000).is_zero());
+        for proven in [None, Some("something-else:off")] {
+            let w = rival_window(&t, proven, 8_000);
+            assert!(w.as_millis() >= u128::from(plan::QUALITY_WINDOW_MIN_MS));
+            assert!(w.as_millis() <= u128::from(plan::QUALITY_WINDOW_MAX_MS));
+        }
+        assert!(gate_budget(true) < gate_budget(false));
     }
 
     #[test]

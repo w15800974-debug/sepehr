@@ -335,9 +335,10 @@ impl Engine {
                 if socks::greeting_ok(self.addr(), per).await {
                     return Ok(());
                 }
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             } else {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                // cheap (a flag and `try_wait`): every ms here is added to the connect time
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let fail = |reason: &str, abandoned: bool, me: &Self| Failure {
                 reason: reason.to_string(),
@@ -483,39 +484,40 @@ fn client_direct() -> Result<reqwest::Client> {
 }
 
 async fn run_gate(c: reqwest::Client, timeout: Duration) -> Result<GateInfo> {
-    let deadline = Instant::now() + timeout;
-    let rem = || deadline.saturating_duration_since(Instant::now());
-    let t0 = Instant::now();
-    let per = rem();
-    if per.is_zero() {
+    if timeout.is_zero() {
         return Err(anyhow!("HTTP probe timed out"));
     }
-    let r = tokio::time::timeout(
-        per,
-        c.get("http://cp.cloudflare.com/generate_204")
-            .timeout(per)
-            .send(),
-    )
-    .await
-    .map_err(|_| anyhow!("HTTP probe timed out"))??;
-    if !(r.status().as_u16() == 204 || r.status().is_success()) {
-        return Err(anyhow!("HTTP probe answered {}", r.status()));
-    }
-    let rtt_ms = t0.elapsed().as_millis() as u64;
-    let per = rem();
-    if per.is_zero() {
-        return Err(anyhow!("HTTPS probe timed out"));
-    }
-    let body = tokio::time::timeout(per, async {
-        c.get("https://www.cloudflare.com/cdn-cgi/trace")
-            .timeout(per)
-            .send()
-            .await?
-            .text()
-            .await
-    })
-    .await
-    .map_err(|_| anyhow!("HTTPS probe timed out"))??;
+    // Both probes run at once: over a long path, one after the other costs the user a whole
+    // extra round trip (plus a handshake) on every connect. Both still have to succeed.
+    let http = async {
+        let t0 = Instant::now();
+        let r = tokio::time::timeout(
+            timeout,
+            c.get("http://cp.cloudflare.com/generate_204")
+                .timeout(timeout)
+                .send(),
+        )
+        .await
+        .map_err(|_| anyhow!("HTTP probe timed out"))??;
+        if !(r.status().as_u16() == 204 || r.status().is_success()) {
+            return Err(anyhow!("HTTP probe answered {}", r.status()));
+        }
+        Ok(t0.elapsed().as_millis() as u64)
+    };
+    let https = async {
+        tokio::time::timeout(timeout, async {
+            c.get("https://www.cloudflare.com/cdn-cgi/trace")
+                .timeout(timeout)
+                .send()
+                .await?
+                .text()
+                .await
+        })
+        .await
+        .map_err(|_| anyhow!("HTTPS probe timed out"))?
+        .map_err(anyhow::Error::from)
+    };
+    let (rtt_ms, body) = tokio::try_join!(http, https)?;
     let mut info = parse_trace(&body);
     info.rtt_ms = rtt_ms;
     if info.ip.is_empty() {

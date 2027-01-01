@@ -209,6 +209,10 @@ const CACHE_MIN_TTL_SECS: u32 = 10;
 const CACHE_MAX_TTL_SECS: u32 = 600;
 const NEG_CACHE_TTL: Duration = Duration::from_secs(15);
 const CACHE_MAX: usize = 4096;
+/// How long past its TTL a positive answer may still be served while it is fetched again.
+const STALE_MAX: Duration = Duration::from_secs(600);
+/// TTL handed to clients with such an answer (RFC 8767 §4 recommends 30 s).
+const STALE_TTL_SECS: u32 = 30;
 
 impl Cache {
     pub fn get(&self, name: &str, qtype: u16, id: [u8; 2]) -> Option<Vec<u8>> {
@@ -216,18 +220,57 @@ impl Cache {
     }
 
     pub fn get_q(&self, name: &str, qtype: u16, qclass: u16, id: [u8; 2]) -> Option<Vec<u8>> {
+        self.lookup(name, qtype, qclass, id, Instant::now())
+            .filter(|(_, stale)| !stale)
+            .map(|(a, _)| a)
+    }
+
+    /// Like [`Cache::get_q`], but an expired positive answer is returned too (for at most ten
+    /// minutes, with a short TTL) and flagged `true`: the caller serves it and refreshes it.
+    pub fn get_stale_q(
+        &self,
+        name: &str,
+        qtype: u16,
+        qclass: u16,
+        id: [u8; 2],
+    ) -> Option<(Vec<u8>, bool)> {
+        self.lookup(name, qtype, qclass, id, Instant::now())
+    }
+
+    fn lookup(
+        &self,
+        name: &str,
+        qtype: u16,
+        qclass: u16,
+        id: [u8; 2],
+        now: Instant,
+    ) -> Option<(Vec<u8>, bool)> {
         let key = (name.to_ascii_lowercase(), qtype, qclass);
-        let now = Instant::now();
         let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let (_, expires, ans) = g.get(&key)?;
-        if now >= *expires {
+        let stale = now >= *expires;
+        let positive = ans[3] & 0x0F == 0 && (ans[6], ans[7]) != (0, 0);
+        // a "no such name" must not outlive its short TTL
+        if stale && (!positive || now.duration_since(*expires) >= STALE_MAX) {
             g.remove(&key);
             return None;
         }
         let mut a = ans.clone();
         a[0] = id[0];
         a[1] = id[1];
-        Some(a)
+        if stale {
+            cap_ttls(&mut a, STALE_TTL_SECS);
+        }
+        Some((a, stale))
+    }
+
+    /// Forget one answer.
+    pub fn remove_q(&self, name: &str, qtype: u16, qclass: u16) {
+        let key = (name.to_ascii_lowercase(), qtype, qclass);
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
     }
 
     pub fn put(&self, name: &str, qtype: u16, ans: &[u8]) {
@@ -272,6 +315,32 @@ impl Cache {
             }
         }
         g.insert(key, (now, now + ttl, ans.to_vec()));
+    }
+}
+
+/// Lower every record TTL of a response to at most `max`. Stops quietly at anything malformed.
+fn cap_ttls(p: &mut [u8], max: u32) {
+    if p.len() < 12 {
+        return;
+    }
+    let count = |i: usize| u16::from_be_bytes([p[i], p[i + 1]]) as usize;
+    let (qd, records) = (count(4), count(6) + count(8) + count(10));
+    let mut i = 12;
+    for _ in 0..qd.min(8) {
+        let Some(n) = skip_name(p, i) else { return };
+        i = n + 4;
+    }
+    for _ in 0..records.min(256) {
+        let Some(n) = skip_name(p, i) else { return };
+        if n + 10 > p.len() {
+            return;
+        }
+        // an OPT pseudo-record (41) keeps flags where others keep the TTL
+        if u16::from_be_bytes([p[n], p[n + 1]]) != 41 {
+            let ttl = u32::from_be_bytes([p[n + 4], p[n + 5], p[n + 6], p[n + 7]]);
+            p[n + 4..n + 8].copy_from_slice(&ttl.min(max).to_be_bytes());
+        }
+        i = n + 10 + u16::from_be_bytes([p[n + 8], p[n + 9]]) as usize;
     }
 }
 
@@ -453,6 +522,34 @@ mod tests {
         assert_eq!(r[3] & 0x0F, 0, "NOERROR");
         assert_eq!(&r[6..8], &[0, 0], "no answers");
         assert_eq!(parse_question(&r).unwrap().name, "www.example.com");
+    }
+
+    #[test]
+    fn an_expired_positive_answer_is_served_stale_for_a_while_only() {
+        let mut ans = build_query(1, "x.example", TYPE_A);
+        ans[2] = 0x81;
+        ans[3] = 0x80;
+        ans[7] = 1;
+        ans.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 1, 0x2C, 0, 4, 1, 2, 3, 4]);
+        let cache = Cache::default();
+        cache.put("x.example", TYPE_A, &ans);
+        cache.put("gone.example", TYPE_A, &nxdomain(&ans).unwrap());
+        let now = Instant::now();
+        let at = |name: &str, secs: u64| {
+            let later = now + Duration::from_secs(secs);
+            cache.lookup(name, TYPE_A, CLASS_IN, [9, 9], later)
+        };
+        let (fresh, stale) = at("x.example", 1).unwrap();
+        assert!(!stale);
+        assert_eq!(min_ttl(&fresh), Some(300));
+        let (old, stale) = at("x.example", 301).unwrap();
+        assert!(stale);
+        assert_eq!(old[..2], [9, 9]);
+        assert_eq!(min_ttl(&old), Some(STALE_TTL_SECS));
+        assert_eq!(answer_ipv4s(&old), answer_ipv4s(&ans));
+        // negative answers are never served stale, and nothing is served for ever
+        assert!(at("gone.example", 16).is_none());
+        assert!(at("x.example", 302 + STALE_MAX.as_secs()).is_none());
     }
 
     #[test]

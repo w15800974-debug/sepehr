@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Performance: connect and reconnect
+* When the tactic this network already proved is ready first, the race no longer waits 2.5–3.5 s for the other lane. If that lane then fails the connection gate, the stopped rival gets its turn.
+* A single ready lane goes straight to the connection gate (10 s) instead of first running the quality probes and the 400 KB test download, which only serve to order two lanes.
+* The connection gate runs its HTTP and HTTPS probes at the same time (both must still pass), saving one round trip through the tunnel.
+* Engine readiness, race and Psiphon polling intervals are shorter.
+* Windows TUN: address, MTU and metric are set with the IP Helper API instead of three `netsh.exe` runs (`netsh` remains the fallback).
+
+### Performance: throughput and latency
+* Userspace WireGuard / IKEv2: the first 64 connections get a 1 MiB receive and 256 KiB send window (was 256 / 128 KiB). In a local benchmark with a 200 ms round trip one download went from 9 to 36 Mbit/s. The per-connection queues are now 32 chunks instead of 256, and more out-of-order segments are kept after a loss.
+* Windows TUN: Nagle's algorithm is off, so the tail of a response no longer waits for Windows' delayed ACK (up to 200 ms).
+
+### Performance: DNS
+* TUN DNS reuses its connections to the resolvers (one tunnel round trip per lookup instead of two).
+* A resolver or hop that is silent for 900 ms is overtaken by the next one, instead of waiting for its timeouts. With two engines a slow lookup can therefore also go through the second one.
+* An expired answer is served at once (TTL 30 s, for at most 10 minutes) while it is fetched again; negative answers are never served stale.
+* Kernel tunnel resolver: a lost query is sent again after 0.7 s instead of 1.5 s.
+
 ### Fixed (Windows audit)
 * After a shutdown or logoff while connected, the system proxy stayed pointed at the dead local port ("no internet") until Sepehr was opened again; it is now restored at the next logon. Closing the CLI console window restores it too.
 * Resume from sleep / hibernation was never detected, so the tunnel was not rebuilt after waking up.
