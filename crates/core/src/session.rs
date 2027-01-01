@@ -3373,7 +3373,6 @@ async fn race(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
     #[test]
     fn the_bridge_login_reaches_the_engine_through_the_environment_only() {
         let t = plan::special_tactics(false, true, false).remove(0);
@@ -3401,6 +3400,7 @@ mod tests {
         assert!(hold_allows_dns(true, 0));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn file_capability_and_engine_copy_checks() {
         let cap = |flags: u32, permitted: u32| {

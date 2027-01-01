@@ -454,7 +454,13 @@ pub async fn serve_udp_associate(mut ctl: TcpStream, shim: Arc<Shim>) {
                 }
             }
             r = sock.recv_from(&mut buf) => {
-                let Ok((n, from)) = r else { return };
+                let (n, from) = match r {
+                    Ok(v) => v,
+                    // Windows reports a reply to an already closed client port here: one lost
+                    // datagram, not the end of the association (and of all DNS with it)
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Err(_) => return,
+                };
                 if !from.ip().is_loopback() {
                     continue;
                 }
