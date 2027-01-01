@@ -119,10 +119,9 @@ pub async fn read_target<R: AsyncReadExt + Unpin>(r: &mut R) -> Result<Target, S
             let mut b = vec![0u8; n];
             r.read_exact(&mut b).await?;
             let port = r.read_u16().await?;
-            Ok(Target::Domain(
-                String::from_utf8_lossy(&b).into_owned(),
-                port,
-            ))
+            // never lossy: replacement characters could push the name past 255 bytes
+            let name = String::from_utf8(b).map_err(|_| SocksError::Protocol("bad domain"))?;
+            Ok(Target::Domain(name, port))
         }
         _ => Err(SocksError::Protocol("bad ATYP")),
     }
@@ -150,7 +149,7 @@ pub fn parse_target(b: &[u8]) -> Option<(Target, usize)> {
             if n == 0 || b.len() < 2 + n + 2 {
                 return None;
             }
-            let d = String::from_utf8_lossy(&b[2..2 + n]).into_owned();
+            let d = std::str::from_utf8(&b[2..2 + n]).ok()?.to_string();
             let port = u16::from_be_bytes([b[2 + n], b[3 + n]]);
             Some((Target::Domain(d, port), 4 + n))
         }
@@ -209,6 +208,14 @@ pub async fn connect_via(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_domain_that_is_not_utf8_is_refused_instead_of_growing_past_the_limit() {
+        let mut d = vec![0x03, 255];
+        d.extend(std::iter::repeat_n(0xff, 255));
+        d.extend_from_slice(&53u16.to_be_bytes());
+        assert!(parse_target(&d).is_none());
+    }
 
     #[test]
     fn target_encode_parse_roundtrip() {
