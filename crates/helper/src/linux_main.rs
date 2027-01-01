@@ -70,8 +70,17 @@ struct Active {
     params: UpParams,
 }
 
+/// The kill switch of a tunnel that is being re-established (locked after `active`).
+struct Held {
+    owner: u64,
+    params: UpParams,
+}
+
 struct State {
     active: Mutex<Option<Active>>,
+    held: Mutex<Option<Held>>,
+    /// Users an administrator authorised through Polkit while this helper runs.
+    granted: Mutex<Vec<u32>>,
     next_conn: AtomicU64,
     allowed_uids: Vec<u32>,
     once: bool,
@@ -277,7 +286,14 @@ fn read_line_limited(r: &mut BufReader<UnixStream>, max: usize) -> std::io::Resu
 }
 
 fn authorized(st: &State, uid: u32) -> bool {
-    uid == 0 || st.allowed_uids.contains(&uid) || in_sepehr_group(uid)
+    uid == 0
+        || st.allowed_uids.contains(&uid)
+        || st
+            .granted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&uid)
+        || in_sepehr_group(uid)
 }
 
 fn respond(w: &mut UnixStream, r: &Response) -> bool {
@@ -295,6 +311,27 @@ fn teardown_if_owner(st: &State, conn: u64) {
             crate::hlog!("sepehr-helper: lease ended — TUN torn down");
         }
     }
+    release_held(st, conn);
+}
+
+/// The owner disconnected on purpose (or died): lift a held kill switch.
+fn release_held(st: &State, conn: u64) {
+    let mut h = st.held.lock().unwrap_or_else(|e| e.into_inner());
+    if h.as_ref().is_some_and(|h| h.owner == conn) {
+        *h = None;
+        tun::release_hold();
+    }
+}
+
+/// Addresses the reconnect must still reach; anything that is not a plain IP is dropped.
+fn hold_permits(permit: &[String], params: &UpParams) -> Vec<std::net::IpAddr> {
+    permit
+        .iter()
+        .chain(params.ike.as_ref().map(|k| &k.server))
+        .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+        .filter(|ip| !ip.is_unspecified())
+        .take(64)
+        .collect()
 }
 
 fn handle(st: Arc<State>, stream: UnixStream) {
@@ -311,6 +348,9 @@ fn handle(st: Arc<State>, stream: UnixStream) {
         Err(_) => return,
     };
     if !authorized(&st, uid) {
+        // take the request first: closing over unread data resets the peer before it reads us
+        let mut first = BufReader::new(stream);
+        let _ = read_line_limited(&mut first, MAX_REQ_BYTES);
         respond(
             &mut w,
             &Response::err("not authorized: add your user to the 'sepehr' group or use pkexec"),
@@ -372,6 +412,20 @@ fn handle(st: Arc<State>, stream: UnixStream) {
                         continue;
                     }
                 }
+                if st
+                    .held
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|h| h.owner != conn)
+                {
+                    wipe_params_secrets(&mut p);
+                    respond(
+                        &mut w,
+                        &Response::err("another client already owns the TUN"),
+                    );
+                    continue;
+                }
                 // Validate BEFORE tearing down any live TUN so invalid input cannot drop protection.
                 if let Err(e) = tun::validate(&p) {
                     wipe_params_secrets(&mut p);
@@ -380,12 +434,26 @@ fn handle(st: Arc<State>, stream: UnixStream) {
                 }
                 if let Some(old) = g.take() {
                     let params = old.params.clone();
+                    // a replaced tunnel must not open a gap in the kill switch
+                    if params.kill_switch {
+                        let permit = hold_permits(&params.keep_direct, &params);
+                        match tun::hold(&params, &permit, false) {
+                            Ok(()) => {
+                                *st.held.lock().unwrap_or_else(|e| e.into_inner()) = Some(Held {
+                                    owner: conn,
+                                    params: params.clone(),
+                                })
+                            }
+                            Err(e) => crate::hlog!("sepehr-helper: cannot hold traffic: {e:#}"),
+                        }
+                    }
                     old.tun.down(&params);
                 }
                 let res = tun::up(&p);
                 wipe_params_secrets(&mut p);
                 match res {
                     Ok(t) => {
+                        *st.held.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         let pid = t.pid();
                         *g = Some(Active {
                             owner: conn,
@@ -396,6 +464,44 @@ fn handle(st: Arc<State>, stream: UnixStream) {
                         Response::data(serde_json::json!({"relay_pid": pid}))
                     }
                     Err(e) => Response::err(format!("{e:#}")),
+                }
+            }
+            Ok(Request::Hold { permit, dns }) => {
+                let mut g = st.active.lock().unwrap_or_else(|e| e.into_inner());
+                let mut held = st.held.lock().unwrap_or_else(|e| e.into_inner());
+                let params = match (g.as_ref(), held.as_ref()) {
+                    (Some(a), _) if a.owner == conn => Some(a.params.clone()),
+                    (None, Some(h)) if h.owner == conn => Some(h.params.clone()),
+                    _ => None,
+                };
+                match params {
+                    Some(params) if params.kill_switch => {
+                        match tun::hold(&params, &hold_permits(&permit, &params), dns) {
+                            Ok(()) => {
+                                if let Some(a) = g.take() {
+                                    a.tun.down(&params);
+                                }
+                                *held = Some(Held {
+                                    owner: conn,
+                                    params,
+                                });
+                                Response::ok()
+                            }
+                            Err(e) => Response::err(format!("{e:#}")),
+                        }
+                    }
+                    _ => Response::err("no kill switch of yours to hold"),
+                }
+            }
+            Ok(Request::Authorize { uid: target }) => {
+                if uid != 0 {
+                    Response::err("only root may authorise a user")
+                } else {
+                    let mut g = st.granted.lock().unwrap_or_else(|e| e.into_inner());
+                    if !g.contains(&target) && g.len() < 64 {
+                        g.push(target);
+                    }
+                    Response::ok()
                 }
             }
             Ok(Request::Down) => {
@@ -567,6 +673,8 @@ fn serve(once: bool, mut allowed: Vec<u32>) -> Result<()> {
     tun::cleanup_stale();
     let st = Arc::new(State {
         active: Mutex::new(None),
+        held: Mutex::new(None),
+        granted: Mutex::new(Vec::new()),
         next_conn: AtomicU64::new(1),
         allowed_uids: allowed,
         once,
@@ -614,11 +722,40 @@ fn serve(once: bool, mut allowed: Vec<u32>) -> Result<()> {
         let params = a.params.clone();
         a.tun.down(&params);
     }
+    tun::release_hold();
     tun::unblock_udp();
     if !systemd_activated {
         let _ = std::fs::remove_file(HELPER_SOCKET);
     }
     crate::hlog!("sepehr-helper: shut down cleanly");
+    Ok(())
+}
+
+/// `pkexec sepehr-helper authorize`: let the user who passed the Polkit prompt use the helper
+/// that is already running (they are not in the `sepehr` group). A second helper could not: it
+/// must not take over a live one's socket or tunnel. The grant is held in memory only.
+fn authorize(arg: Option<&str>) -> Result<()> {
+    // pkexec names the authenticated user itself; an argument is only honoured without it (sudo)
+    let uid: u32 = std::env::var("PKEXEC_UID")
+        .ok()
+        .or_else(|| arg.map(str::to_string))
+        .and_then(|u| u.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("no user to authorise"))?;
+    let mut s = UnixStream::connect(HELPER_SOCKET)?;
+    if peer_cred(&s).map(|c| c.0) != Some(0) {
+        anyhow::bail!("the helper socket is not served by root");
+    }
+    s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    s.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let mut line = serde_json::to_vec(&Request::Authorize { uid })?;
+    line.push(b'\n');
+    s.write_all(&line)?;
+    let mut answer = String::new();
+    std::io::BufRead::read_line(&mut BufReader::new(&s), &mut answer)?;
+    let r: Response = serde_json::from_str(&answer)?;
+    if !r.ok {
+        anyhow::bail!(r.error.unwrap_or_else(|| "authorisation failed".into()));
+    }
     Ok(())
 }
 
@@ -646,6 +783,7 @@ pub fn main() -> Result<()> {
             }
             Ok(())
         }
+        Some("authorize") => authorize(args.get(1).map(String::as_str)),
         Some("cleanup") => {
             tun::cleanup_stale();
             Ok(())
@@ -655,7 +793,7 @@ pub fn main() -> Result<()> {
             Ok(())
         }
         _ => {
-            crate::hlog!("usage: sepehr-helper serve [--once] [--allow-uid N] | cleanup | print-nft [--chain] [--wg|--ike] NAME | version");
+            crate::hlog!("usage: sepehr-helper serve [--once] [--allow-uid N] | authorize [UID] | cleanup | print-nft [--chain] [--wg|--ike] NAME | version");
             std::process::exit(2);
         }
     }

@@ -6,11 +6,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use sepehr_core::ipc::{IkeParams, UpParams, WgParams};
 use sepehr_core::routes::CidrSet;
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const RUN_DIR: &str = "/run/sepehr";
@@ -721,6 +721,17 @@ pub fn print_all_rulesets(chain: bool, wg: bool, ike: bool) -> Vec<(&'static str
         ("main-replace", nft_main_replace(&p)),
         ("killswitch", nft_killswitch(&p)),
         ("block-udp", nft_block_udp(1000)),
+        (
+            "hold",
+            replace_ks(&nft_hold(
+                &p,
+                &[
+                    IpAddr::from([185, 1, 2, 3]),
+                    IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]),
+                ],
+                chain,
+            )),
+        ),
         ("dns-redirect", nft_dns_redirect(18185)),
     ]
 }
@@ -748,6 +759,64 @@ pub fn nft_killswitch(p: &UpParams) -> String {
     }
     s.push_str("    drop\n  }\n}\n");
     s
+}
+
+/// Set while traffic is held back between two tunnels: teardowns then leave [`NFT_KS`] alone.
+static HOLDING: AtomicBool = AtomicBool::new(false);
+/// The hold ruleset, re-applied when a new bring-up fails.
+static HOLD_RULES: Mutex<String> = Mutex::new(String::new());
+
+/// `table; delete table; table {…}` is one nft transaction: the rules are swapped with no gap.
+/// (A bare `table {…}` over an existing one would append behind its final `drop`.)
+fn replace_ks(rules: &str) -> String {
+    format!("table inet {NFT_KS}\ndelete table inet {NFT_KS}\n{rules}")
+}
+
+fn apply_killswitch(p: &UpParams) -> Result<()> {
+    nft_apply(&replace_ks(&nft_killswitch(p)))
+}
+
+/// The kill switch while there is no tunnel: only loopback, the LAN, Aether's marked sockets,
+/// split-tunnelled users and the reconnect's own destinations (`permit`) may leave. DNS is
+/// refused (also towards the LAN router) unless the reconnect has to resolve a name.
+pub fn nft_hold(p: &UpParams, permit: &[IpAddr], dns: bool) -> String {
+    let mut s = format!("table inet {NFT_KS} {{\n  chain out {{\n    type filter hook output priority 10; policy accept;\n    oifname \"lo\" accept\n    meta mark 0x{:x} accept\n", p.mark);
+    let uids = unique_uids(&p.bypass_uids);
+    if !uids.is_empty() {
+        let ids: Vec<String> = uids.iter().map(|u| u.to_string()).collect();
+        s.push_str(&format!("    meta skuid {{ {} }} accept\n", ids.join(", ")));
+    }
+    for ip in permit {
+        let family = if ip.is_ipv4() { "ip" } else { "ip6" };
+        s.push_str(&format!("    {family} daddr {ip} accept\n"));
+    }
+    for proto in ["udp", "tcp"] {
+        let verdict = if dns { "accept" } else { "drop" };
+        s.push_str(&format!("    {proto} dport 53 {verdict}\n"));
+    }
+    s.push_str("    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255 } accept\n");
+    s.push_str("    udp sport 68 udp dport 67 accept\n");
+    s.push_str(
+        "    icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept\n",
+    );
+    s.push_str("    drop\n  }\n}\n");
+    s
+}
+
+/// Block everything but the reconnect; stays in force across [`Tun::down`] until [`up`]
+/// succeeds or [`release_hold`] is called.
+pub fn hold(p: &UpParams, permit: &[IpAddr], dns: bool) -> Result<()> {
+    let rules = replace_ks(&nft_hold(p, permit, dns));
+    nft_apply(&rules)?;
+    *HOLD_RULES.lock().unwrap_or_else(|e| e.into_inner()) = rules;
+    HOLDING.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+pub fn release_hold() {
+    if HOLDING.swap(false, Ordering::SeqCst) {
+        nft_drop("inet", NFT_KS);
+    }
 }
 
 /// Anti-WebRTC in proxy mode: STUN/TURN discovery ports are refused for this user.
@@ -1086,6 +1155,28 @@ fn rp_all_restore(prev: Option<&str>) {
 }
 
 pub fn up(p: &UpParams) -> Result<Tun> {
+    let res = up_inner(p);
+    if HOLDING.load(Ordering::SeqCst) {
+        match &res {
+            // the session's own kill switch (if any) has replaced the hold rules
+            Ok(_) => {
+                HOLDING.store(false, Ordering::SeqCst);
+                if !p.kill_switch {
+                    nft_drop("inet", NFT_KS);
+                }
+            }
+            Err(_) => {
+                let rules = HOLD_RULES.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = nft_apply(&rules) {
+                    crate::hlog!("sepehr-helper: could not restore the kill switch: {e:#}");
+                }
+            }
+        }
+    }
+    res
+}
+
+fn up_inner(p: &UpParams) -> Result<Tun> {
     let (relay, dns) = validate(p)?;
     for c in ["ip", "nft"] {
         if !have(c) {
@@ -1158,7 +1249,7 @@ pub fn up(p: &UpParams) -> Result<Tun> {
         nft_apply(&nft_route(p, sepehr_gid()))?;
         nft_apply(&nft_main(p))?;
         if p.kill_switch {
-            nft_apply(&nft_killswitch(p))?;
+            apply_killswitch(p)?;
         }
         ip_batch(&route_batch(p, true), false)?;
         nm_connectivity_pause(true);
@@ -1380,7 +1471,7 @@ fn up_wg(p: &UpParams, w: &WgParams, rp_all: Option<String>, dns: Ipv4Addr) -> R
         nft_apply(&nft_route(p, sepehr_gid()))?;
         nft_apply(&nft_main(p))?;
         if p.kill_switch {
-            nft_apply(&nft_killswitch(p))?;
+            apply_killswitch(p)?;
         }
         ip_batch(&route_batch(p, true), false)?;
         nm_connectivity_pause(true);
@@ -1419,6 +1510,9 @@ fn teardown_system(name: &str, batch: Option<&str>, rp_all: Option<&str>) {
         ike::cleanup();
     }
     for (family, table) in TEARDOWN_TABLES {
+        if table == NFT_KS && HOLDING.load(Ordering::SeqCst) {
+            continue;
+        }
         nft_drop(family, table);
     }
     rp_all_restore(rp_all);
@@ -1634,6 +1728,9 @@ fn cleanup_stale_inner(drop_udp: bool) {
         nm_hands_off(false);
         nm_connectivity_pause(false);
         for (family, table) in TEARDOWN_TABLES {
+            if table == NFT_KS && HOLDING.load(Ordering::SeqCst) {
+                continue;
+            }
             nft_drop(family, table);
         }
     }
@@ -1807,6 +1904,21 @@ pub fn grant_mark_cap(path: &str, peer_uid: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_hold_rules_refuse_dns_before_the_lan_exemption() {
+        let p = params();
+        let node = IpAddr::from([185, 1, 2, 3]);
+        let h = nft_hold(&p, &[node], false);
+        let drop53 = h.find("udp dport 53 drop").expect("dns refused");
+        assert!(drop53 < h.find("10.0.0.0/8").unwrap());
+        assert!(h.contains("ip daddr 185.1.2.3 accept"));
+        assert!(!h.contains(&p.tun_name), "no tunnel interface is allowed");
+        assert!(h.trim_end().ends_with("drop\n  }\n}"));
+        assert!(nft_hold(&p, &[], true).contains("udp dport 53 accept"));
+        // an atomic swap, never an append behind the old `drop`
+        assert!(replace_ks(&h).starts_with("table inet sepehr_ks\ndelete table inet sepehr_ks\n"));
+    }
+
+    #[test]
     fn stale_resolv_backup_restores_only_our_own_file() {
         let dir = std::env::temp_dir().join(format!("sepehr-resolv-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1877,7 +1989,7 @@ mod tests {
     fn every_ruleset_is_generated_for_ci() {
         for chain in [false, true] {
             let all = print_all_rulesets(chain, false, false);
-            assert_eq!(all.len(), 6);
+            assert_eq!(all.len(), 7);
             assert!(all.iter().all(|(_, r)| r.contains("table ")));
         }
     }

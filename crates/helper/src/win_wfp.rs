@@ -52,6 +52,21 @@ const SESSION_GUID: GUID = GUID {
     data4: [0x9A, 0x42, 0x8B, 0x51, 0x3D, 0x6E, 0x10, 0x02],
 };
 
+// The hold session lives next to the tunnel's own, so neither may reuse the other's keys.
+const HOLD_SUBLAYER_GUID: GUID = GUID {
+    data1: 0x5E9E_4A10,
+    data2: 0x7C2D,
+    data3: 0x4F31,
+    data4: [0x9A, 0x42, 0x8B, 0x51, 0x3D, 0x6E, 0x10, 0x03],
+};
+
+const HOLD_SESSION_GUID: GUID = GUID {
+    data1: 0x5E9E_4A10,
+    data2: 0x7C2D,
+    data3: 0x4F31,
+    data4: [0x9A, 0x42, 0x8B, 0x51, 0x3D, 0x6E, 0x10, 0x04],
+};
+
 pub struct WfpGuard {
     engine: *mut c_void,
     wintun_luid: u64,
@@ -163,10 +178,22 @@ unsafe fn add_filter(
     weight: u8,
     conds: &[FWPM_FILTER_CONDITION0],
 ) -> Result<u64> {
+    add_filter_in(engine, SUBLAYER_GUID, name, layer, action, weight, conds)
+}
+
+unsafe fn add_filter_in(
+    engine: *mut c_void,
+    sublayer: GUID,
+    name: &[u16],
+    layer: GUID,
+    action: u32,
+    weight: u8,
+    conds: &[FWPM_FILTER_CONDITION0],
+) -> Result<u64> {
     let mut f: FWPM_FILTER0 = std::mem::zeroed();
     f.displayData.name = name.as_ptr().cast_mut();
     f.layerKey = layer;
-    f.subLayerKey = SUBLAYER_GUID;
+    f.subLayerKey = sublayer;
     f.weight = weight_val(weight);
     f.action = FWPM_ACTION0 {
         r#type: action,
@@ -451,6 +478,154 @@ impl WfpGuard {
                 Ok(guard)
             }
             Err(e) => {
+                unsafe { FwpmTransactionAbort0(engine) };
+                Err(e)
+            }
+        }
+    }
+
+    /// The kill switch while there is no tunnel: loopback, Sepehr's own programs (the reconnect),
+    /// the LAN, DHCP and `permits` may leave; DNS of other programs only when `dns` is set.
+    /// `slot` alternates between two key sets so a new hold is installed before the old one goes.
+    pub fn hold(app_dir: &Path, permits: &[String], dns: bool, slot: bool) -> Result<Self> {
+        let keys = |mut g: GUID| {
+            g.data4[6] ^= u8::from(slot);
+            g
+        };
+        let hold_sublayer = keys(HOLD_SUBLAYER_GUID);
+        let sname = wide("Sepehr Reconnect Hold");
+        let mut session: FWPM_SESSION0 = unsafe { std::mem::zeroed() };
+        session.sessionKey = keys(HOLD_SESSION_GUID);
+        session.displayData.name = sname.as_ptr().cast_mut();
+        session.flags = FWPM_SESSION_FLAG_DYNAMIC;
+        let mut engine: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid session struct passed to FwpmEngineOpen0.
+        let rc = unsafe {
+            FwpmEngineOpen0(
+                std::ptr::null(),
+                RPC_C_AUTHN_DEFAULT,
+                std::ptr::null(),
+                &session,
+                &mut engine,
+            )
+        };
+        if rc != 0 || engine.is_null() {
+            return Err(anyhow!("FwpmEngineOpen0 failed (0x{rc:08x})"));
+        }
+        // dropping the guard closes the session, which removes whatever was added
+        let guard = Self {
+            engine,
+            wintun_luid: 0,
+            quic_filter_id: None,
+            kill_switch: true,
+        };
+        // SAFETY: the engine handle is open.
+        let rc = unsafe { FwpmTransactionBegin0(engine, 0) };
+        if rc != 0 {
+            return Err(anyhow!("FwpmTransactionBegin0 failed (0x{rc:08x})"));
+        }
+        let mut apps: Vec<*mut FWP_BYTE_BLOB> = Vec::new();
+        for exe in [
+            "aether.exe",
+            "psiphon-tunnel-core.exe",
+            "sepehr-desktop.exe",
+            "sepehr.exe",
+            "sepehr-helper.exe",
+        ] {
+            let p = app_dir.join(exe);
+            if p.is_file() {
+                let wp = wide(&p.to_string_lossy());
+                let mut blob: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
+                // SAFETY: NUL-terminated path; the blob is freed below.
+                let rc = unsafe { FwpmGetAppIdFromFileName0(wp.as_ptr(), &mut blob) };
+                if rc == 0 && !blob.is_null() {
+                    apps.push(blob);
+                }
+            }
+        }
+        let res = (|| -> Result<()> {
+            let sl_name = wide("Sepehr Hold Sublayer");
+            let mut sublayer: FWPM_SUBLAYER0 = unsafe { std::mem::zeroed() };
+            sublayer.subLayerKey = hold_sublayer;
+            sublayer.displayData.name = sl_name.as_ptr().cast_mut();
+            sublayer.weight = 0xFFFE;
+            // SAFETY: valid sublayer struct; the name outlives the call.
+            let rc = unsafe { FwpmSubLayerAdd0(engine, &sublayer, std::ptr::null_mut()) };
+            if rc != 0 {
+                return Err(anyhow!("FwpmSubLayerAdd0 failed (0x{rc:08x})"));
+            }
+            let name = wide("Sepehr Reconnect Hold");
+            let add = |layer: GUID, action, weight, conds: &[FWPM_FILTER_CONDITION0]| {
+                // SAFETY: conditions and the memory they point to outlive the call.
+                unsafe { add_filter_in(engine, hold_sublayer, &name, layer, action, weight, conds) }
+            };
+            let v4 = FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+            let v6 = FWPM_LAYER_ALE_AUTH_CONNECT_V6;
+            let loopback = [cond_uint32(
+                FWPM_CONDITION_FLAGS,
+                FWP_MATCH_FLAGS_ALL_SET,
+                FWP_CONDITION_FLAG_IS_LOOPBACK,
+            )];
+            add(v4, FWP_ACTION_PERMIT, 15, &loopback)?;
+            add(v6, FWP_ACTION_PERMIT, 15, &loopback)?;
+            add(v6, FWP_ACTION_BLOCK, 1, &[])?;
+            for &blob in &apps {
+                add(v4, FWP_ACTION_PERMIT, 14, &[cond_app_id(blob)])?;
+            }
+            let dhcp = [
+                cond_uint8(FWPM_CONDITION_IP_PROTOCOL, FWP_MATCH_EQUAL, IPPROTO_UDP),
+                cond_uint16(FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_EQUAL, 67),
+            ];
+            add(v4, FWP_ACTION_PERMIT, 13, &dhcp)?;
+            for proto in [IPPROTO_UDP, IPPROTO_TCP] {
+                let conds = [
+                    cond_uint8(FWPM_CONDITION_IP_PROTOCOL, FWP_MATCH_EQUAL, proto),
+                    cond_uint16(FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_EQUAL, 53),
+                ];
+                let action = if dns {
+                    FWP_ACTION_PERMIT
+                } else {
+                    FWP_ACTION_BLOCK
+                };
+                add(v4, action, 9, &conds)?;
+            }
+            for cidr in [
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "169.254.0.0/16",
+                "224.0.0.0/4",
+                "255.255.255.255/32",
+            ]
+            .into_iter()
+            .chain(permits.iter().map(String::as_str))
+            {
+                if let Some((addr, mask)) = parse_cidr(cidr) {
+                    let mut m = FWP_V4_ADDR_AND_MASK { addr, mask };
+                    let c = [cond_v4_mask(&mut m)];
+                    add(v4, FWP_ACTION_PERMIT, 8, &c)?;
+                }
+            }
+            add(v4, FWP_ACTION_BLOCK, 1, &[])?;
+            Ok(())
+        })();
+        for blob in apps {
+            let mut raw = blob.cast::<c_void>();
+            // SAFETY: allocated by FwpmGetAppIdFromFileName0, freed once.
+            unsafe { FwpmFreeMemory0(&mut raw) };
+        }
+        match res {
+            Ok(()) => {
+                // SAFETY: a transaction is open on this engine.
+                let rc = unsafe { FwpmTransactionCommit0(engine) };
+                if rc != 0 {
+                    unsafe { FwpmTransactionAbort0(engine) };
+                    return Err(anyhow!("FwpmTransactionCommit0 failed (0x{rc:08x})"));
+                }
+                Ok(guard)
+            }
+            Err(e) => {
+                // SAFETY: a transaction is open on this engine.
                 unsafe { FwpmTransactionAbort0(engine) };
                 Err(e)
             }

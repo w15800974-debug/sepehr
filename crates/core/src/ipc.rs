@@ -176,6 +176,17 @@ pub enum Request {
         #[serde(default)]
         proxy: Option<String>,
     },
+    /// Between two tunnels: tear the current one down but keep its kill switch, letting only
+    /// the addresses the reconnect needs (`permit`, plain IPs) and, if asked, DNS through.
+    /// Lifted by the next successful `Up`, by `Down`, or when the connection closes.
+    Hold {
+        permit: Vec<String>,
+        dns: bool,
+    },
+    /// Root only (`sepehr-helper authorize` through pkexec): let `uid` use this helper.
+    Authorize {
+        uid: u32,
+    },
     /// v0.5.6: install the strongSwan packages IKEv2 needs with the distribution's package
     /// manager (apt / dnf / pacman, detected by the helper) and restart strongSwan. Takes no
     /// parameters on purpose: the package list is fixed inside the helper.
@@ -468,8 +479,14 @@ impl Client {
     #[cfg(unix)]
     pub async fn connect_or_launch() -> Result<Client> {
         let sock = Path::new(HELPER_SOCKET);
-        if let Ok(c) = Self::connect_to(sock).await {
-            return Ok(c);
+        let mut refused = false;
+        if let Ok(mut c) = Self::connect_to(sock).await {
+            if !c.is_refused().await {
+                // the probe used up nothing: the helper answers any number of requests
+                return Ok(c);
+            }
+            // a helper is running but this user is not in the `sepehr` group
+            refused = true;
         }
         // Polkit only authorises the installed, root-owned path - never a copy inside an AppImage
         let system = [
@@ -485,6 +502,9 @@ impl Client {
             anyhow!("sepehr-helper is not installed (run install.sh or install the .deb/.rpm; TUN mode needs it)")
         })?;
         let bin = std::fs::canonicalize(&bin).unwrap_or(bin);
+        if refused {
+            return Self::authorize_and_connect(&bin, sock).await;
+        }
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
         crate::log::info("helper", "starting sepehr-helper through pkexec");
@@ -544,6 +564,67 @@ impl Client {
             t.abort();
         }
         Err(anyhow!("timed out waiting for sepehr-helper"))
+    }
+
+    /// Does the helper on the other end turn this user away? (Helpers before the
+    /// `authorize` command close right after saying so, hence the request is sent and the
+    /// answer read even if sending fails.)
+    #[cfg(unix)]
+    async fn is_refused(&mut self) -> bool {
+        let wait = std::time::Duration::from_secs(10);
+        let mut line = serde_json::to_vec(&Request::Ping).unwrap_or_default();
+        line.push(b'\n');
+        let _ = tokio::time::timeout(wait, self.w.write_all(&line)).await;
+        let answer =
+            tokio::time::timeout(wait, read_line_limited(&mut self.r, MAX_RESPONSE_BYTES)).await;
+        match answer {
+            Ok(Ok(bytes)) => serde_json::from_slice::<Response>(&bytes)
+                .is_ok_and(|r| !r.ok && r.error.is_some_and(|e| e.starts_with("not authorized"))),
+            _ => {
+                self.poisoned = true;
+                false
+            }
+        }
+    }
+
+    /// Ask Polkit (through `pkexec`) to admit this user to the running helper.
+    #[cfg(unix)]
+    async fn authorize_and_connect(bin: &Path, sock: &Path) -> Result<Client> {
+        crate::log::info(
+            "helper",
+            "asking Polkit for access to the running sepehr-helper",
+        );
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            tokio::process::Command::new("pkexec")
+                .arg(bin)
+                .arg("authorize")
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out waiting for the Polkit prompt"))?
+        .map_err(|e| anyhow!("pkexec is not available: {e}"))?;
+        if !out.status.success() {
+            let tail = String::from_utf8_lossy(&out.stderr);
+            return Err(anyhow!(
+                "not authorized to use sepehr-helper (add your user to the 'sepehr' group): {}",
+                crate::log::redact(tail.trim())
+            ));
+        }
+        let mut c = Self::connect_to(sock).await?;
+        if c.is_refused().await {
+            return Err(anyhow!(
+                "not authorized: add your user to the 'sepehr' group and log in again"
+            ));
+        }
+        Ok(c)
+    }
+
+    /// `false` once a request was cut off: this connection can only be dropped.
+    pub fn is_usable(&self) -> bool {
+        !self.poisoned
     }
 
     pub async fn request(&mut self, req: &Request) -> Result<Response> {
@@ -614,6 +695,36 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A helper that reads one request and answers `reply`.
+    #[cfg(unix)]
+    async fn refused_by(reply: &'static str) -> bool {
+        let path = std::env::temp_dir().join(format!(
+            "sepehr-refuse-{}-{}.sock",
+            std::process::id(),
+            reply.len()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let l = tokio::net::UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let mut s = BufReader::new(s);
+            let mut line = String::new();
+            s.read_line(&mut line).await.unwrap();
+            s.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        });
+        let mut c = Client::connect_to(&path).await.unwrap();
+        let refused = c.is_refused().await;
+        let _ = std::fs::remove_file(&path);
+        refused
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_not_authorized_answer_leads_to_polkit() {
+        assert!(refused_by("{\"ok\":false,\"error\":\"not authorized: add your user\"}\n").await);
+        assert!(!refused_by("{\"ok\":true}\n").await);
+    }
 
     #[test]
     fn requests_use_snake_case_tags() {

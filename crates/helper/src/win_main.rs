@@ -9,8 +9,9 @@
 //! Monitors the launching parent process handle; if the GUI/CLI dies or disconnects, it
 //! tears everything down cleanly and exits.
 use crate::win_tun::{cleanup_stale, WinTun};
+use crate::win_wfp::WfpGuard;
 use anyhow::{anyhow, Result};
-use sepehr_core::ipc::{Request, Response};
+use sepehr_core::ipc::{Request, Response, UpParams};
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
@@ -185,6 +186,11 @@ fn run_serve(launch_path: &str) -> Result<()> {
     authenticated.store(true, Ordering::SeqCst);
     let _ = write_resp(&mut writer, &Response::ok());
 
+    // The kill switch between two tunnels, and the parameters of the current one. A dynamic WFP
+    // session: it disappears with this process whatever happens.
+    let mut hold: Option<WfpGuard> = None;
+    let mut slot = false;
+    let mut current: Option<UpParams> = None;
     loop {
         line.clear();
         match reader.read_line(&mut line) {
@@ -206,18 +212,54 @@ fn run_serve(launch_path: &str) -> Result<()> {
             Request::Up(params) => {
                 let mut g = tun.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(old) = g.take() {
+                    // a replaced tunnel must not open a gap in the kill switch
+                    if let Some(p) = current.as_ref().filter(|p| p.kill_switch) {
+                        if hold.is_none() {
+                            slot = !slot;
+                            hold = WfpGuard::hold(&app_dir, &p.keep_direct, false, slot).ok();
+                        }
+                    }
                     old.down();
                 }
                 match WinTun::up(&params, &app_dir) {
                     Ok(t) => {
                         let idx = t.phys.if_index;
                         *g = Some(t);
+                        hold = None; // the new tunnel has its own filters
+                        current = Some(params);
                         Response::data(json!({ "phys_if_index": idx }))
                     }
                     Err(e) => Response::err(format!("{e:#}")),
                 }
             }
+            Request::Hold { permit, dns } => match current.as_ref().filter(|p| p.kill_switch) {
+                Some(_) => {
+                    let permit: Vec<String> = permit
+                        .into_iter()
+                        .filter(|s| {
+                            s.parse::<std::net::Ipv4Addr>()
+                                .is_ok_and(|ip| !ip.is_unspecified())
+                        })
+                        .take(64)
+                        .collect();
+                    let mut g = tun.lock().unwrap_or_else(|e| e.into_inner());
+                    slot = !slot;
+                    match WfpGuard::hold(&app_dir, &permit, dns, slot) {
+                        Ok(h) => {
+                            hold = Some(h);
+                            if let Some(t) = g.take() {
+                                t.down();
+                            }
+                            Response::ok()
+                        }
+                        Err(e) => Response::err(format!("{e:#}")),
+                    }
+                }
+                None => Response::err("no kill switch to hold"),
+            },
             Request::Down => {
+                hold = None;
+                current = None;
                 if let Some(t) = tun.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     t.down();
                 }

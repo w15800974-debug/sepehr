@@ -212,8 +212,8 @@ class SepehrVpnService : VpnService() {
                                 JSONObject(attachRes).optBoolean("ok", false)
                             }.getOrDefault(false)
                             if (!attachOk && fd >= 0) {
+                                // the session closes it ("down") or holds it for the next attempt
                                 Log.w(TAG, "attachTunFd failed: $attachRes")
-                                closeTunInterface()
                             }
                         }
                         ev == "down" -> {
@@ -318,8 +318,10 @@ class SepehrVpnService : VpnService() {
     }
 
     private fun establishTunnel(mtu: Int, myWorkerGen: Long): Pair<Int, String> {
-        closeTunInterface()
+        // A held interface (reconnect) stays open until the new one replaces it: closing it first
+        // would let traffic out around the VPN.
         if (destroyed || revoked || !isActiveWorker(myWorkerGen)) {
+            closeTunInterface()
             return Pair(-1, "VPN service stopping")
         }
         return try {
@@ -439,7 +441,12 @@ class SepehrVpnService : VpnService() {
                 runCatching { pfd.close() }
                 return Pair(-1, "VPN service stopped during establish")
             }
-            tunInterface = pfd
+            val previous = synchronized(lifecycleLock) {
+                val old = tunInterface
+                tunInterface = pfd
+                old
+            }
+            previous?.let { runCatching { it.close() } }
             Pair(pfd.fd, "")
         } catch (e: Throwable) {
             Pair(-1, e.message ?: e.javaClass.simpleName)

@@ -156,6 +156,9 @@ pub trait AndroidTun: Send + Sync + 'static {
     fn start(&self, mtu: u32) -> Result<()>;
     /// Stop `hev-socks5-tunnel` and close the `VpnService` interface.
     fn stop(&self);
+    /// Stop the relay but leave the interface open, so that nothing leaves the device outside
+    /// the VPN while the session reconnects (the app itself is excluded from the VPN).
+    fn hold(&self);
     /// Returns `true` while both the TUN fd and `hev-socks5-tunnel` are running.
     fn is_alive(&self) -> bool;
 }
@@ -246,6 +249,112 @@ impl Session {
     }
 }
 
+// ------------------------------------------------------------------ hold --
+
+/// What outlives one connection attempt, so that the kill switch can stay up between two
+/// tunnels (reconnect after a crash, a network change, sleep or a mode change).
+#[derive(Default)]
+struct Keep {
+    /// The helper lease: its rules (and on Linux the Polkit grant) live as long as it does.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    helper: Option<ipc::Client>,
+    /// Traffic is being held back: by the helper's rules, or on Android by the open VPN.
+    holding: bool,
+    /// Addresses the reconnect must still reach while traffic is held.
+    permits: Vec<String>,
+    /// The reconnect has host names to resolve (bridge server, Windscribe API).
+    needs_dns: bool,
+    /// Failed attempts since the last connection.
+    failures: u32,
+}
+
+/// After this many failed attempts name resolution is let through the hold as well: names
+/// only, but an engine that needs one would otherwise never get back.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+const HOLD_DNS_AFTER: u32 = 2;
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn hold_allows_dns(needs_dns: bool, failures: u32) -> bool {
+    needs_dns || failures >= HOLD_DNS_AFTER
+}
+
+/// Ask the helper to hold traffic (and drop the current tunnel, if any).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+async fn hold_traffic(
+    helper: &mut ipc::Client,
+    permits: &[String],
+    needs_dns: bool,
+    failures: u32,
+) -> bool {
+    let req = Request::Hold {
+        permit: permits.to_vec(),
+        dns: hold_allows_dns(needs_dns, failures),
+    };
+    match helper.call(&req).await {
+        Ok(_) => true,
+        Err(e) => {
+            log::warn(
+                TAG,
+                &format!("the kill switch could not be kept while reconnecting: {e}"),
+            );
+            false
+        }
+    }
+}
+
+/// The session is over: give the user their network back.
+async fn release(
+    keep: &mut Keep,
+    #[cfg(target_os = "android")] android_tun: Option<&Arc<dyn AndroidTun>>,
+) {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if let Some(mut h) = keep.helper.take() {
+        if keep.holding {
+            let _ = tokio::time::timeout(Duration::from_secs(5), h.request(&Request::Down)).await;
+        }
+    }
+    #[cfg(target_os = "android")]
+    if keep.holding {
+        if let Some(t) = android_tun {
+            t.stop();
+        }
+    }
+    keep.holding = false;
+}
+
+/// Plain IPv4/IPv6 addresses of the hosts a reconnect talks to itself (Linux needs them in the
+/// hold rules; Windows permits Sepehr's programs and Android excludes the app from the VPN).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+async fn resolve_permits(settings: &Settings) -> (Vec<String>, bool) {
+    let mut hosts: Vec<String> = Vec::new();
+    if settings.bridge_active() {
+        hosts.extend(settings.bridges.iter().map(|b| b.host.clone()));
+    }
+    if settings.mode == Mode::Windscribe {
+        hosts.extend(crate::windscribe::api_hosts(
+            &settings.windscribe_api_domains,
+        ));
+    }
+    let needs_dns = hosts.iter().any(|h| h.parse::<std::net::IpAddr>().is_err());
+    let mut set = tokio::task::JoinSet::new();
+    for h in hosts {
+        set.spawn(async move {
+            let lookup = tokio::net::lookup_host((h.as_str(), 443));
+            match tokio::time::timeout(Duration::from_secs(3), lookup).await {
+                Ok(Ok(a)) => a.map(|a| a.ip().to_string()).collect::<Vec<_>>(),
+                _ => vec![],
+            }
+        });
+    }
+    let mut out = Vec::new();
+    while let Some(Ok(ips)) = set.join_next().await {
+        out.extend(ips);
+    }
+    out.sort();
+    out.dedup();
+    (out, needs_dns)
+}
+
 // ------------------------------------------------------------------ live --
 
 #[allow(dead_code)]
@@ -277,6 +386,8 @@ struct Live {
     tun_params: Option<ipc::UpParams>,
     /// v0.6.0: the Aether lane of the bridges (Aether's SOCKS5 while two engines run, else `None`).
     aether_lane: Arc<RwLock<Option<SocketAddr>>>,
+    /// The user's kill switch setting of this connection.
+    kill_switch: bool,
 }
 
 /// Point the bridges' Aether lane at Aether when two engines run, and at nothing otherwise; follows
@@ -303,7 +414,9 @@ fn live_mode(live: &Live) -> Mode {
 }
 
 impl Live {
-    async fn teardown(mut self) {
+    /// `keep`: a reconnect follows, so traffic stays held back (TUN mode with the kill switch;
+    /// on Android the VPN interface simply stays open).
+    async fn teardown(mut self, keep: Option<&mut Keep>) {
         crate::windscribe::set_tunnel_proxy(None);
         let _ = self.stop_uplink.send(true);
         // 1. routing first, so the user never has a dead proxy/route
@@ -313,19 +426,32 @@ impl Live {
                 let _ = sysproxy::restore();
             }
             if let Some(mut h) = self.helper.take() {
-                if self.tun {
-                    let _ = h.request(&Request::Down).await;
+                match keep.filter(|_| self.tun && self.kill_switch) {
+                    Some(k) if hold_traffic(&mut h, &k.permits, k.needs_dns, 0).await => {
+                        k.holding = true;
+                        k.helper = Some(h);
+                    }
+                    _ => {
+                        if self.tun {
+                            let _ = h.request(&Request::Down).await;
+                        }
+                        #[cfg(target_os = "linux")]
+                        let _ = h.request(&Request::UnblockUdp).await;
+                    }
                 }
-                #[cfg(target_os = "linux")]
-                let _ = h.request(&Request::UnblockUdp).await;
-                drop(h);
             }
         }
         #[cfg(windows)]
         crate::winnet::set_physical_if_index(0);
         #[cfg(target_os = "android")]
         if let Some(t) = self.android_tun.take() {
-            t.stop();
+            match keep {
+                Some(k) if self.tun => {
+                    t.hold();
+                    k.holding = true;
+                }
+                _ => t.stop(),
+            }
         }
         // 2. local listeners, 3. stage 2, 4. stage 1
         for b in &self.bridges {
@@ -385,6 +511,7 @@ async fn run(
     let nw = tokio::spawn(netwatch::watch(nev_tx));
     let mut backoff = 3u64;
     let mut first = true;
+    let mut keep = Keep::default();
     loop {
         if *crx.borrow() {
             break;
@@ -408,12 +535,12 @@ async fn run(
         #[cfg(target_os = "android")]
         let attempt = tokio::select! {
             _ = cancelled(&mut crx) => break,
-            r = establish(&settings, &tx, android_tun.clone()) => r,
+            r = establish(&settings, &tx, android_tun.clone(), &mut keep) => r,
         };
         #[cfg(not(target_os = "android"))]
         let attempt = tokio::select! {
             _ = cancelled(&mut crx) => break,
-            r = establish(&settings, &tx) => r,
+            r = establish(&settings, &tx, &mut keep) => r,
         };
         match attempt {
             Ok(mut live) => {
@@ -430,7 +557,12 @@ async fn run(
                 )
                 .await;
                 say(&tx, Phase::Disconnecting, "disconnecting…");
-                live.teardown().await;
+                let reconnects = match &reason {
+                    Exit::Stop => false,
+                    Exit::Restart => true,
+                    Exit::Reconnect(_) => settings.auto_reconnect,
+                };
+                live.teardown(reconnects.then_some(&mut keep)).await;
                 match reason {
                     Exit::Stop => break,
                     Exit::Restart => {
@@ -442,6 +574,12 @@ async fn run(
                                 s.phase = Phase::Error;
                                 s.message = why.clone();
                             });
+                            release(
+                                &mut keep,
+                                #[cfg(target_os = "android")]
+                                android_tun.as_ref(),
+                            )
+                            .await;
                             return finish(nw, &tx).await;
                         }
                         log::warn(TAG, &format!("reconnecting: {why}"));
@@ -459,13 +597,25 @@ async fn run(
                         s.phase = Phase::Error;
                         s.message = msg.clone();
                     });
+                    release(
+                        &mut keep,
+                        #[cfg(target_os = "android")]
+                        android_tun.as_ref(),
+                    )
+                    .await;
                     return finish(nw, &tx).await;
                 }
                 // Stay in Reconnecting while auto-reconnect backoff runs so UI & Quick Settings
                 // Tile do not treat an actively retrying session as stopped.
+                keep.failures = keep.failures.saturating_add(1);
+                let held = if keep.holding {
+                    ", traffic stays blocked"
+                } else {
+                    ""
+                };
                 publish(&tx, |s| {
                     s.phase = Phase::Reconnecting;
-                    s.message = format!("{msg} (retrying in {backoff}s)");
+                    s.message = format!("{msg} (retrying in {backoff}s{held})");
                 });
                 tokio::select! {
                     _ = cancelled(&mut crx) => break,
@@ -483,6 +633,12 @@ async fn run(
             }
         }
     }
+    release(
+        &mut keep,
+        #[cfg(target_os = "android")]
+        android_tun.as_ref(),
+    )
+    .await;
     finish(nw, &tx).await;
 }
 
@@ -1492,6 +1648,7 @@ async fn establish(
     settings: &Settings,
     tx: &watch::Sender<Status>,
     #[cfg(target_os = "android")] mut android_tun: Option<Arc<dyn AndroidTun>>,
+    keep: &mut Keep,
 ) -> Result<Live> {
     paths::ensure_dir(&paths::data_dir())?;
     // the previous session's tunnel is gone: API calls may not count on it
@@ -1529,35 +1686,60 @@ async fn establish(
     procguard::reclaim_port(SHIM_PORT, &["sepehr", "sepehr-desktop"]);
 
     // TUN: get the privileged helper first on Linux / Windows (so Polkit/UAC is not at the end)
+    // a helper kept from the previous attempt is reused: its rules and authorisation live with it
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    let mut helper = None;
+    {
+        let alive = match keep.helper.as_mut() {
+            Some(h) => {
+                let ping = tokio::time::timeout(Duration::from_secs(4), h.call(&Request::Ping));
+                matches!(ping.await, Ok(Ok(_)))
+            }
+            None => false,
+        };
+        if !alive {
+            // the helper lifts everything when its client goes away
+            keep.helper = None;
+            keep.holding = false;
+        }
+        if tun && settings.kill_switch && !keep.holding {
+            (keep.permits, keep.needs_dns) = resolve_permits(settings).await;
+        }
+    }
+    let holding = keep.holding;
+    let failures = keep.failures;
+    let needs_dns = keep.needs_dns;
+    let permits = &mut keep.permits;
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let helper = &mut keep.helper;
     #[cfg(target_os = "linux")]
     {
         if tun {
-            say(tx, Phase::Connecting, "requesting the privileged helper…");
-            let mut c = ipc::Client::connect_or_launch().await?;
-            c.call(&Request::Ping).await?;
-            if let Some(b) = aether_bin.take() {
-                aether_bin = Some(ensure_mark_capability(&mut c, b).await?);
+            if helper.is_none() {
+                say(tx, Phase::Connecting, "requesting the privileged helper…");
+                let mut c = ipc::Client::connect_or_launch().await?;
+                c.call(&Request::Ping).await?;
+                *helper = Some(c);
             }
-            helper = Some(c);
+            if let (Some(b), Some(c)) = (aether_bin.take(), helper.as_mut()) {
+                aether_bin = Some(ensure_mark_capability(c, b).await?);
+            }
         } else if settings.anti_webrtc && !use_ws {
             // (not with Windscribe: the userspace WireGuard engine itself needs UDP)
             if let Ok(mut c) = ipc::Client::connect_or_launch().await {
                 // SAFETY: getuid has no preconditions.
                 let uid = unsafe { libc::getuid() };
                 if c.call(&Request::BlockUdp { uid }).await.is_ok() {
-                    helper = Some(c);
+                    *helper = Some(c);
                 }
             }
         }
     }
     #[cfg(windows)]
-    if tun {
+    if tun && helper.is_none() {
         say(tx, Phase::Connecting, "requesting the privileged helper…");
         let mut c = ipc::Client::connect_or_launch().await?;
         c.call(&Request::Ping).await?;
-        helper = Some(c);
+        *helper = Some(c);
     }
 
     // ---- upstream bridge (opened before any TUN exists) --------------------
@@ -1576,10 +1758,11 @@ async fn establish(
     if let Some(bin) = aether_bin.as_ref() {
         say(tx, Phase::Connecting, "stage 1: Aether (anti-DPI)…");
         let (e, tactic, gate_info) = if settings.emergency || bridge_server.is_some() {
-            let via = bridge_server.as_ref().map(|b| b.addr);
+            let via = bridge_server.as_ref().map(|b| b.url());
             bring_up_special(settings, bin, tun, via, tx).await?
         } else {
-            bring_up_stage1(settings, bin, tun, tx).await?
+            // a held kill switch swallows the probes: do not mistake that for a filtered network
+            bring_up_stage1(settings, bin, tun, holding, tx).await?
         };
         stage1 = e.addr();
         stage1_gate = Some(gate_info);
@@ -1595,13 +1778,23 @@ async fn establish(
         engine: &mut Option<Engine>,
         #[cfg(any(target_os = "linux", target_os = "windows"))] helper: &mut Option<ipc::Client>,
         #[cfg(target_os = "android")] android_tun: &mut Option<Arc<dyn AndroidTun>>,
+        // `Some((permits, needs_dns, failures))` while traffic is held back
+        hold: Option<(&[String], bool, u32)>,
         psi: &mut Option<Psiphon>,
         ws: &mut Option<WsLive>,
     ) {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
-            if let Some(mut h) = helper.take() {
-                let _ = h.request(&Request::Down).await;
+            let held = match (hold, helper.as_mut()) {
+                (Some((permits, needs_dns, failures)), Some(h)) => {
+                    hold_traffic(h, permits, needs_dns, failures).await
+                }
+                _ => false,
+            };
+            if !held {
+                if let Some(mut h) = helper.take() {
+                    let _ = h.request(&Request::Down).await;
+                }
             }
             let _ = sysproxy::restore();
         }
@@ -1609,7 +1802,11 @@ async fn establish(
         crate::winnet::set_physical_if_index(0);
         #[cfg(target_os = "android")]
         if let Some(t) = android_tun.take() {
-            t.stop();
+            if hold.is_some() {
+                t.hold();
+            } else {
+                t.stop();
+            }
         }
         if let Some(mut p) = psi.take() {
             p.stop().await;
@@ -1649,9 +1846,23 @@ async fn establish(
             Err(e) => {
                 p.stop().await;
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
-                abort(&mut engine, &mut helper, &mut psi, &mut ws).await;
+                abort(
+                    &mut engine,
+                    &mut *helper,
+                    holding.then_some((permits.as_slice(), needs_dns, failures)),
+                    &mut psi,
+                    &mut ws,
+                )
+                .await;
                 #[cfg(target_os = "android")]
-                abort(&mut engine, &mut android_tun, &mut psi, &mut ws).await;
+                abort(
+                    &mut engine,
+                    &mut android_tun,
+                    holding.then_some((permits.as_slice(), needs_dns, failures)),
+                    &mut psi,
+                    &mut ws,
+                )
+                .await;
                 return Err(e);
             }
         };
@@ -1737,9 +1948,23 @@ async fn establish(
             }
             Err(e) => {
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
-                abort(&mut engine, &mut helper, &mut psi, &mut ws).await;
+                abort(
+                    &mut engine,
+                    &mut *helper,
+                    holding.then_some((permits.as_slice(), needs_dns, failures)),
+                    &mut psi,
+                    &mut ws,
+                )
+                .await;
                 #[cfg(target_os = "android")]
-                abort(&mut engine, &mut android_tun, &mut psi, &mut ws).await;
+                abort(
+                    &mut engine,
+                    &mut android_tun,
+                    holding.then_some((permits.as_slice(), needs_dns, failures)),
+                    &mut psi,
+                    &mut ws,
+                )
+                .await;
                 return Err(e);
             }
         }
@@ -1827,7 +2052,7 @@ async fn establish(
         tun,
         no_udp, // the TUN shim rejects IPv6 + QUIC and wgstack/Psiphon carry no UDP (0x07)
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        &mut helper,
+        &mut *helper,
         #[cfg(target_os = "android")]
         android_tun.as_deref(),
         &plan,
@@ -1835,6 +2060,17 @@ async fn establish(
     .await;
     match res {
         Ok((bridges, egress, stats, uplink_h, shim, system_proxy, stop_uplink, _tun_params)) => {
+            // the new tunnel carries its own kill switch again
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if let Some(w) = ws.as_ref().filter(|w| w.relay.is_none()) {
+                // a reconnect to this node must be possible while traffic is held
+                let node = w.cfg.endpoint_ip.to_string();
+                if !permits.contains(&node) {
+                    permits.push(node);
+                }
+            }
+            keep.holding = false;
+            keep.failures = 0;
             // From here on the Windscribe API is asked through the tunnel only.
             crate::windscribe::set_tunnel_proxy(bridges.first().map(|b| b.addr));
             // Quietly cache ServerCredentials & Inventory once any tunnel is up so future
@@ -1860,9 +2096,10 @@ async fn establish(
                 uplink: uplink_h,
                 shim,
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
-                helper,
+                helper: keep.helper.take(),
                 #[cfg(target_os = "android")]
                 android_tun,
+                kill_switch: settings.kill_switch,
                 system_proxy,
                 tun,
                 stop_uplink,
@@ -1877,9 +2114,23 @@ async fn establish(
         }
         Err(e) => {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
-            abort(&mut engine, &mut helper, &mut psi, &mut ws).await;
+            abort(
+                &mut engine,
+                &mut *helper,
+                holding.then_some((permits.as_slice(), needs_dns, failures)),
+                &mut psi,
+                &mut ws,
+            )
+            .await;
             #[cfg(target_os = "android")]
-            abort(&mut engine, &mut android_tun, &mut psi, &mut ws).await;
+            abort(
+                &mut engine,
+                &mut android_tun,
+                holding.then_some((permits.as_slice(), needs_dns, failures)),
+                &mut psi,
+                &mut ws,
+            )
+            .await;
             Err(e)
         }
     }
@@ -2603,6 +2854,7 @@ async fn bring_up_stage1(
     settings: &Settings,
     bin: &std::path::Path,
     tun: bool,
+    held: bool,
     tx: &watch::Sender<Status>,
 ) -> Result<(Engine, Tactic, engine::GateInfo)> {
     let deadline = Instant::now() + STAGE1_DEADLINE;
@@ -2619,8 +2871,8 @@ async fn bring_up_stage1(
     let mut mem = Memory::load();
     let net = memory::network_key();
     let (udp_res, quic_res) = tokio::join!(
-        tokio::task::spawn_blocking(udp_probe),
-        tokio::task::spawn_blocking(quic_probe)
+        tokio::task::spawn_blocking(move || held || udp_probe()),
+        tokio::task::spawn_blocking(move || if held { None } else { quic_probe() })
     );
     let udp_ok = udp_res.unwrap_or(true);
     let quic_ok = quic_res.ok().flatten();
@@ -2779,11 +3031,19 @@ const HANDSHAKE_REGION: &str = "DE";
 
 /// Stage 1 of the emergency switch and of a bridge server: one candidate at a
 /// time, never abandoned early, with patient budgets.
+/// Send the engine through the bridge server's loopback port. Through the environment, not
+/// `--upstream`: the port's login must stay off the command line.
+fn via_bridge(spec: &mut EngineSpec, url: Option<&str>) {
+    if let Some(url) = url {
+        spec.extra_env.push(("AETHER_UPSTREAM", url.to_string()));
+    }
+}
+
 async fn bring_up_special(
     settings: &Settings,
     bin: &std::path::Path,
     tun: bool,
-    upstream: Option<SocketAddr>,
+    upstream: Option<String>,
     tx: &watch::Sender<Status>,
 ) -> Result<(Engine, Tactic, engine::GateInfo)> {
     let emergency = settings.emergency;
@@ -2837,15 +3097,12 @@ async fn bring_up_special(
         if sweep {
             spec.scan = "thorough";
         }
-        if let Some(a) = upstream {
-            spec.extra_args
-                .extend(["--upstream".into(), format!("socks5://{a}")]);
-        }
         if cand.id == plan::MASQUE_VIA {
             spec.extra_args
                 .extend(["--handshake-via".into(), region.clone()]);
         }
         spec.extra_env = env.clone();
+        via_bridge(&mut spec, upstream.as_deref());
         say(
             tx,
             Phase::Connecting,
@@ -3108,6 +3365,33 @@ async fn race(
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
+    #[test]
+    fn the_bridge_login_reaches_the_engine_through_the_environment_only() {
+        let t = plan::special_tactics(false, true, false).remove(0);
+        let mut spec = spec_for(
+            &t,
+            std::path::Path::new("aether"),
+            1819,
+            false,
+            None,
+            &Settings::default(),
+        );
+        via_bridge(&mut spec, Some("socks5://sepehr:s3cret@127.0.0.1:9"));
+        assert!(spec.args().iter().all(|a| !a.contains("s3cret")));
+        assert!(spec
+            .extra_env
+            .iter()
+            .any(|(k, v)| *k == "AETHER_UPSTREAM" && v.contains("s3cret")));
+    }
+
+    #[test]
+    fn dns_passes_a_hold_only_when_needed_or_after_repeated_failures() {
+        assert!(!hold_allows_dns(false, 0));
+        assert!(!hold_allows_dns(false, 1));
+        assert!(hold_allows_dns(false, HOLD_DNS_AFTER));
+        assert!(hold_allows_dns(true, 0));
+    }
+
     #[test]
     fn file_capability_and_engine_copy_checks() {
         let cap = |flags: u32, permitted: u32| {

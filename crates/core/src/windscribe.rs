@@ -1083,6 +1083,14 @@ fn direct_recently_failed() -> bool {
         .is_some_and(|until| std::time::Instant::now() < until)
 }
 
+/// The API host names a direct (no Aether) reconnect asks.
+pub fn api_hosts(extra_domains: &[String]) -> Vec<String> {
+    std::iter::once(PRIMARY_DOMAIN)
+        .chain(extra_domains.iter().map(String::as_str))
+        .map(api_host)
+        .collect()
+}
+
 pub fn api_host(domain: &str) -> String {
     if domain.parse::<IpAddr>().is_ok() {
         domain.to_string()

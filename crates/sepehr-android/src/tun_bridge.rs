@@ -210,6 +210,13 @@ impl TunCoordinator {
         }
     }
 
+    /// Stop the relay only: the `VpnService` interface stays up and swallows all traffic until
+    /// the next `request_up` replaces it.
+    pub fn hold(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.hev.lock().unwrap_or_else(|e| e.into_inner()).stop();
+    }
+
     pub fn ack_down(&self) {
         *self.down_done.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.down_cv.notify_all();
@@ -274,6 +281,10 @@ impl sepehr_core::session::AndroidTun for AndroidTunAdapter {
 
     fn stop(&self) {
         tokio::task::block_in_place(|| self.coord.request_down());
+    }
+
+    fn hold(&self) {
+        tokio::task::block_in_place(|| self.coord.hold());
     }
 
     fn is_alive(&self) -> bool {

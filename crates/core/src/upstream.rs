@@ -3,7 +3,9 @@
 //! only half connected.
 //!
 //! The engines never see the server or its password. They get a loopback
-//! SOCKS5 port that only knows `CONNECT`: `UDP ASSOCIATE` is refused, so a
+//! SOCKS5 port that asks for a random per-session login (other users and
+//! programs of this machine must not ride the user's server) and only knows
+//! `CONNECT`: `UDP ASSOCIATE` is refused, so a
 //! datagram can never slip out directly next to the bridge. Several servers may
 //! be listed; when the one in use stops answering, the next connection moves
 //! down the list.
@@ -37,6 +39,10 @@ const OPEN_TIMEOUT: Duration = if cfg!(test) {
 };
 /// Everything one server may take for one connection.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(40);
+/// A local client gets this long for the SOCKS greeting, login and request.
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_LOCAL_CLIENTS: usize = 1024;
+const LOCAL_USER: &str = "sepehr";
 pub const MAX_SERVERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -521,10 +527,35 @@ impl Pool {
 pub struct Forwarder {
     pub addr: SocketAddr,
     pub ips: Vec<IpAddr>,
+    secret: String,
     _stop: watch::Sender<bool>,
 }
 
-async fn serve_client(mut c: TcpStream, pool: Arc<Pool>) -> Result<()> {
+impl Forwarder {
+    /// The proxy URL with its login. Hand it to an engine through the environment only: a
+    /// command line is readable by every user of the machine.
+    pub fn url(&self) -> String {
+        format!("socks5://{LOCAL_USER}:{}@{}", self.secret, self.addr)
+    }
+}
+
+fn new_secret() -> Result<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut b = [0u8; 24];
+    SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| anyhow!("no random numbers from the system"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Equal without an early exit at the first differing byte (the length is not secret).
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// SOCKS5 greeting, username/password login (RFC 1929) and the request line.
+/// `None`: the client was turned away.
+async fn local_request(c: &mut TcpStream, secret: &str) -> Result<Option<(u8, String, u16)>> {
     let mut h = [0u8; 2];
     c.read_exact(&mut h).await?;
     let mut methods = vec![0u8; h[1] as usize];
@@ -532,12 +563,40 @@ async fn serve_client(mut c: TcpStream, pool: Arc<Pool>) -> Result<()> {
     if h[0] != 5 {
         bail!("not SOCKS5");
     }
-    c.write_all(&[5, 0]).await?;
+    if !methods.contains(&2) {
+        c.write_all(&[5, 0xff]).await?;
+        return Ok(None);
+    }
+    c.write_all(&[5, 2]).await?;
+    let mut field = [[0u8; 255]; 2];
+    let mut len = [0usize; 2];
+    if c.read_u8().await? != 1 {
+        bail!("unknown login version");
+    }
+    for i in 0..2 {
+        len[i] = usize::from(c.read_u8().await?);
+        c.read_exact(&mut field[i][..len[i]]).await?;
+    }
+    let user_ok = same_secret(&field[0][..len[0]], LOCAL_USER.as_bytes());
+    if !(same_secret(&field[1][..len[1]], secret.as_bytes()) & user_ok) {
+        c.write_all(&[1, 1]).await?;
+        return Ok(None);
+    }
+    c.write_all(&[1, 0]).await?;
     let mut req = [0u8; 4];
     c.read_exact(&mut req).await?;
-    let (host, port) = read_socks_host(&mut c, req[3]).await?;
+    let (host, port) = read_socks_host(c, req[3]).await?;
+    Ok(Some((req[1], host, port)))
+}
+
+async fn serve_client(mut c: TcpStream, pool: Arc<Pool>, secret: Arc<str>) -> Result<()> {
+    let Some((cmd, host, port)) =
+        tokio::time::timeout(LOCAL_TIMEOUT, local_request(&mut c, &secret)).await??
+    else {
+        return Ok(());
+    };
     let reply = |code: u8| [5, code, 0, 1, 0, 0, 0, 0, 0, 0];
-    if req[1] != 1 {
+    if cmd != 1 {
         // no UDP through a bridge, ever
         c.write_all(&reply(7)).await?;
         return Ok(());
@@ -558,6 +617,9 @@ async fn listen(pool: Arc<Pool>) -> Result<Forwarder> {
         .context("cannot open the local bridge port")?;
     let addr = listener.local_addr()?;
     let ips = pool.ips();
+    let secret = new_secret()?;
+    log::add_secret(&secret);
+    let login: Arc<str> = secret.as_str().into();
     let (stop, mut stopped) = watch::channel(false);
     tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
@@ -565,9 +627,10 @@ async fn listen(pool: Arc<Pool>) -> Result<Forwarder> {
             tokio::select! {
                 _ = stopped.changed() => break,
                 r = listener.accept() => match r {
-                    Ok((c, _)) => {
-                        tasks.spawn(serve_client(c, pool.clone()));
+                    Ok((c, _)) if tasks.len() < MAX_LOCAL_CLIENTS => {
+                        tasks.spawn(serve_client(c, pool.clone(), login.clone()));
                     }
+                    Ok(_) => {}
                     Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
                 },
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
@@ -577,6 +640,7 @@ async fn listen(pool: Arc<Pool>) -> Result<Forwarder> {
     Ok(Forwarder {
         addr,
         ips,
+        secret,
         _stop: stop,
     })
 }
@@ -707,7 +771,11 @@ mod tests {
         let fwd = listen(pool).await.unwrap();
 
         let c = TcpStream::connect(fwd.addr).await.unwrap();
-        let plain = Server::default();
+        let plain = Server {
+            user: LOCAL_USER.into(),
+            password: fwd.secret.clone(),
+            ..Server::default()
+        };
         let mut c = socks5_dial(c, &plain, "example.com", 80)
             .await
             .unwrap_or_else(|_| panic!("CONNECT through the fallback failed"));
@@ -717,11 +785,29 @@ mod tests {
         assert_eq!(&got, b"ping");
 
         let mut u = TcpStream::connect(fwd.addr).await.unwrap();
-        u.write_all(&[5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
-            .await
-            .unwrap();
-        let mut r = [0u8; 4];
+        let mut hello = vec![5, 1, 2, 1, 6];
+        hello.extend_from_slice(LOCAL_USER.as_bytes());
+        hello.push(fwd.secret.len() as u8);
+        hello.extend_from_slice(fwd.secret.as_bytes());
+        hello.extend_from_slice(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+        u.write_all(&hello).await.unwrap();
+        let mut r = [0u8; 6];
         u.read_exact(&mut r).await.unwrap();
-        assert_eq!(r, [5, 0, 5, 7]);
+        assert_eq!(r, [5, 2, 1, 0, 5, 7]);
+
+        // without the login, or with a wrong one, nothing is forwarded
+        let mut anon = TcpStream::connect(fwd.addr).await.unwrap();
+        anon.write_all(&[5, 1, 0]).await.unwrap();
+        let mut r = [0u8; 2];
+        anon.read_exact(&mut r).await.unwrap();
+        assert_eq!(r, [5, 0xff]);
+        let c = TcpStream::connect(fwd.addr).await.unwrap();
+        let guess = Server {
+            user: LOCAL_USER.into(),
+            password: "0".repeat(48),
+            ..Server::default()
+        };
+        assert!(socks5_dial(c, &guess, "example.com", 80).await.is_err());
+        assert!(fwd.url().starts_with("socks5://sepehr:"));
     }
 }
