@@ -11,9 +11,8 @@
     <svg class="svg-sprite" width="0" height="0" aria-hidden="true" focusable="false">
       <defs>
         <symbol id="i-logo" viewBox="0 0 24 24">
-          <circle cx="12" cy="12" r="9.2" fill="none" stroke="currentColor" stroke-width="1.65" />
-          <ellipse cx="12" cy="12" rx="4.3" ry="9.2" fill="none" stroke="currentColor" stroke-width="1.25" opacity="0.82" />
-          <path d="M3.4 9.1h17.2M3.4 14.9h17.2" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.6" />
+          <path d="M16.4 7.3C15.5 5.6 13.9 4.7 11.9 4.7c-2.6 0-4.5 1.5-4.5 3.6 0 2.300 2.2 3 4.600 3.600 2.5.600 4.6 1.4 4.6 3.800 0 2.100-1.9 3.6-4.600 3.6-2.1 0-3.800-1-4.700-2.700" fill="none" stroke="currentColor" stroke-width="2.600" stroke-linecap="round" />
+          <path d="M19.4 2.4l.75 2.1 2.1.75-2.1.75-.75 2.1-.75-2.1-2.1-.75 2.100-.75z" fill="#ffc25c" />
         </symbol>
         <symbol id="i-home" viewBox="0 0 24 24">
           <path d="M12 3.1 4.9 6.1v5.2c0 4.4 2.9 7.6 7.1 9.2 4.2-1.6 7.1-4.8 7.1-9.2V6.1z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" />
@@ -194,25 +193,21 @@
               <!-- Sculpted Celestial Gold Hero Stage -->
               <div class="card hero-card" id="hero-cockpit" data-phase="idle">
                 <div class="hero-stage">
-                  <div class="hero-orbit" aria-hidden="true"></div>
-                  <div class="hero-glow" aria-hidden="true"></div>
+                  <div class="sky" aria-hidden="true"></div>
+                  <div class="hero-kicker" data-i18n="hero_kicker">وضعیت هسته و نشست</div>
 
-                  <div class="hero-top">
-                    <div class="hero-status-block">
-                      <div class="hero-emblem" aria-hidden="true">
-                        <svg><use href="#i-shield" /></svg>
-                      </div>
-                      <div class="hero-readout">
-                        <div class="hero-kicker" data-i18n="hero_kicker">وضعیت هسته و نشست</div>
-                        <div class="state" id="state" aria-live="polite">—</div>
-                        <div class="msg" id="msg" aria-live="polite"></div>
-                      </div>
-                    </div>
-
-                    <button type="button" id="btn-connect" class="power-capsule" aria-label="connect">
-                      <span class="power-icon"><svg><use href="#i-power" /></svg></span>
+                  <div class="orb">
+                    <div class="orb-ring" aria-hidden="true"></div>
+                    <div class="orb-arc" aria-hidden="true"></div>
+                    <button type="button" id="btn-connect" class="power-core" aria-label="connect">
+                      <svg aria-hidden="true"><use href="#i-power" /></svg>
                       <span class="power-label" id="btn-connect-label" data-i18n="btn_connect">اتصال</span>
                     </button>
+                  </div>
+
+                  <div class="hero-readout">
+                    <div class="state" id="state" aria-live="polite">—</div>
+                    <div class="msg" id="msg" aria-live="polite"></div>
                   </div>
 
                   <div class="sw-row hero-actions" id="sw-row">
@@ -237,18 +232,22 @@
                   </div>
                   <div class="mode-grid" id="seg-mode" role="radiogroup">
                     <button type="button" role="radio" data-v="aether">
+                      <span class="mode-ico" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24"><use href="#i-shield" /></svg></span>
                       <span class="mode-title" data-i18n="mode_aether">اتر خالی</span>
                       <span class="mode-sub" data-i18n="mode_aether_s">ضد DPI نامحدود</span>
                     </button>
                     <button type="button" role="radio" data-v="chain">
+                      <span class="mode-ico" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24"><use href="#i-layers" /></svg></span>
                       <span class="mode-title" data-i18n="mode_chain">اتر + سایفون</span>
                       <span class="mode-sub" data-i18n="mode_chain_s">انتخاب کشور خروج</span>
                     </button>
                     <button type="button" role="radio" data-v="windscribe">
+                      <span class="mode-ico" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24"><use href="#i-globe" /></svg></span>
                       <span class="mode-title" data-i18n="mode_windscribe">ویندسکرایب خالی</span>
                       <span class="mode-sub" data-i18n="mode_windscribe_s">مستقیم · WG / IKEv2</span>
                     </button>
                     <button type="button" role="radio" data-v="aether_windscribe">
+                      <span class="mode-ico" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24"><use href="#i-route" /></svg></span>
                       <span class="mode-title" data-i18n="mode_aether_windscribe">اتر + ویندسکرایب</span>
                       <span class="mode-sub" data-i18n="mode_aether_windscribe_s">۳ مسیره هوشمند</span>
                     </button>

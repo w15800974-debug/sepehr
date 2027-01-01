@@ -11,10 +11,13 @@
     <!-- Inline geometric SVG icon sprite (unselectable, currentColor) -->
     <svg class="svg-sprite" width="0" height="0" aria-hidden="true" focusable="false">
       <defs>
+        <symbol id="i-layers" viewBox="0 0 24 24">
+          <path d="m12 3 8 4.5-8 4.5-8-4.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+          <path d="m4 12 8 4.5 8-4.5M4 16.5 12 21l8-4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+        </symbol>
         <symbol id="i-logo" viewBox="0 0 24 24">
-          <circle cx="12" cy="12" r="9.2" fill="none" stroke="currentColor" stroke-width="1.65" />
-          <ellipse cx="12" cy="12" rx="4.3" ry="9.2" fill="none" stroke="currentColor" stroke-width="1.25" opacity="0.82" />
-          <path d="M3.4 9.1h17.2M3.4 14.9h17.2" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.6" />
+          <path d="M16.4 7.3C15.5 5.6 13.9 4.7 11.9 4.7c-2.6 0-4.5 1.5-4.5 3.6 0 2.300 2.2 3 4.600 3.600 2.5.600 4.6 1.4 4.6 3.800 0 2.100-1.9 3.6-4.600 3.6-2.1 0-3.800-1-4.700-2.700" fill="none" stroke="currentColor" stroke-width="2.600" stroke-linecap="round" />
+          <path d="M19.4 2.4l.75 2.1 2.1.75-2.1.75-.75 2.1-.75-2.1-2.1-.75 2.100-.75z" fill="#ffc25c" />
         </symbol>
         <symbol id="i-home" viewBox="0 0 24 24">
           <path d="M12 3.1 4.9 6.1v5.2c0 4.4 2.9 7.6 7.1 9.2 4.2-1.6 7.1-4.8 7.1-9.2V6.1z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" />
@@ -109,7 +112,7 @@
           </span>
           <div class="brand-tx">
             <strong data-i18n="app_name">سپهر</strong>
-            <small id="ver" dir="ltr">0.13.0 · Android</small>
+            <small id="ver" dir="ltr">0.14.0 · Android</small>
           </div>
         </div>
         <div class="top-acts">
@@ -146,12 +149,13 @@
         <section id="view-home" class="view active">
           <div id="hero-cockpit" class="card hero" data-phase="idle">
             <div class="hero-stage">
-              <div class="hero-arc" aria-hidden="true"></div>
+              <div class="sky" aria-hidden="true"></div>
               <span class="kicker" data-i18n="hero_kicker">وضعیت هسته و نشست</span>
 
-              <div class="power-wrap">
-                <div class="power-halo" aria-hidden="true"></div>
-                <button id="btn-connect" type="button" class="power-btn" aria-label="اتصال">
+              <div class="orb">
+                <div class="orb-ring" aria-hidden="true"></div>
+                <div class="orb-arc" aria-hidden="true"></div>
+                <button id="btn-connect" type="button" class="power-core" aria-label="اتصال">
                   <svg class="ic power-ic" viewBox="0 0 24 24"><use href="#i-power" /></svg>
                   <span id="btn-connect-label" class="power-lbl" data-i18n="btn_connect">اتصال</span>
                 </button>
@@ -188,18 +192,22 @@
             </div>
             <div id="seg-mode" class="mode-grid" role="radiogroup">
               <button type="button" role="radio" data-v="aether">
+                <span class="mode-ico" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24"><use href="#i-shield" /></svg></span>
                 <b data-i18n="mode_aether">اتر تنها</b>
                 <small data-i18n="mode_aether_s">ضد DPI آزاد و نامحدود</small>
               </button>
               <button type="button" role="radio" data-v="chain">
+                <span class="mode-ico" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24"><use href="#i-layers" /></svg></span>
                 <b data-i18n="mode_chain">اتر + سایفون</b>
                 <small data-i18n="mode_chain_s">اتر ← سایفون (انتخاب کشور)</small>
               </button>
               <button type="button" role="radio" data-v="windscribe">
+                <span class="mode-ico" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24"><use href="#i-globe" /></svg></span>
                 <b data-i18n="mode_windscribe">ویندسکرایب تنها</b>
                 <small data-i18n="mode_ws_s">WireGuard کاربری بدون روت</small>
               </button>
               <button type="button" role="radio" data-v="aether_windscribe">
+                <span class="mode-ico" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24"><use href="#i-route" /></svg></span>
                 <b data-i18n="mode_aether_windscribe">اتر + ویندسکرایب</b>
                 <small data-i18n="mode_aws_s">۳ مسیره + عبور از فیلترینگ</small>
               </button>

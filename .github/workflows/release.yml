@@ -148,7 +148,7 @@ jobs:
       - name: Release notes from CHANGELOG.md
         run: |
           v="${GITHUB_REF_NAME#v}"
-          awk -v v="$v" '$0 == "## "v || index($0, "## "v" ") == 1 {on=1; next} /^## / {on=0} on' CHANGELOG.md > RELEASE_NOTES.md
+          awk -v v="$v" '{h=$0; sub(/^## v/, "## ", h)} h == "## "v || index(h, "## "v" ") == 1 {on=1; next} /^## / {on=0} on' CHANGELOG.md > RELEASE_NOTES.md
           test -s RELEASE_NOTES.md || echo "Sepehr $v" > RELEASE_NOTES.md
       - uses: actions/download-artifact@v4
         with:

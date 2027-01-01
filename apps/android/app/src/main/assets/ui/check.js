@@ -76,18 +76,18 @@ if (/id="ws-via-aether"[^>]*\bchecked\b/i.test(html)) {
 if (!/id="ws-hash"[^>]*type="password"/i.test(html)) {
   fail("#ws-hash must use type=\"password\"");
 }
-if (!/id="ver"[^>]*>0\.13\.0\b/.test(html)) {
-  fail("#ver fallback must be 0.13.0");
+if (!/id="ver"[^>]*>0\.14\.0\b/.test(html)) {
+  fail("#ver fallback must be 0.14.0");
 }
-// v0.12.0: Celestial Gold tokens, routing pill sub-tabs, and synced theme/lang controls
+// v0.14.0: Lapis & Turquoise tokens, routing pill sub-tabs, and synced theme/lang controls
 for (const id of ["routing-subtabs", "rpanel-smart", "rpanel-rules", "rpanel-apps", "seg-theme", "seg-lang"]) {
   if (!htmlIds.has(id)) fail("index.html lacks v0.12.0 element #" + id);
 }
-if (!/#e5b85b/i.test(cssClean) || !/#2dd4bf/i.test(cssClean) || !/#0a0d14/i.test(cssClean)) {
-  fail("style.css missing Celestial Gold dark theme tokens");
+if (!/#8f9bff/i.test(cssClean) || !/#2ee6c5/i.test(cssClean) || !/#070a1c/i.test(cssClean)) {
+  fail("style.css missing Lapis & Turquoise dark theme tokens");
 }
-if (!/#f6f3ec/i.test(cssClean) || !/#9a6b16/i.test(cssClean)) {
-  fail("style.css missing Celestial Gold light theme tokens");
+if (!/#eef1fc/i.test(cssClean) || !/#3a45d4/i.test(cssClean)) {
+  fail("style.css missing Lapis & Turquoise light theme tokens");
 }
 if (/\.apps-list\s*\{[^}]*max-height\s*:/i.test(cssClean)) {
   fail(".apps-list must not trap touch scrolling with max-height");

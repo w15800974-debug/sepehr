@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## v0.14.0 — 2027-01-01 — "Lapis & Turquoise" redesign, faster connects and audit fixes
+
+### New look (Linux, Windows and Android)
+* A completely new identity: a lapis night sky with indigo-violet actions, turquoise for "connected" and saffron for transitions, in a matching dark and light theme.
+* The Connect screen is built around one large orbital button with an astrolabe ring: a comet turns only while connecting or disconnecting, and the ring turns turquoise once connected.
+* Desktop: a slim floating navigation rail, connection modes as icon tiles beside the button, and rounded cards for the exit passport, AI Mode, live path, lanes and speeds.
+* Android: a floating touch dock, a larger connect button and 2×2 mode tiles.
+* New app icon, tray icons, Android adaptive icon and quick-settings tile: an orbital "S" with a saffron star.
+* Persian (RTL, bundled Vazirmatn) and English (LTR) checked on both platforms. Everything stays offline.
 
 ### Performance: connect and reconnect
 * When the tactic this network already proved is ready first, the race no longer waits 2.5–3.5 s for the other lane. If that lane then fails the connection gate, the stopped rival gets its turn.

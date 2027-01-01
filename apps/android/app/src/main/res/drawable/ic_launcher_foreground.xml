@@ -1,30 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Sepehr 0.14: orbital S, tilted orbit and a saffron star (inside the 66dp safe zone). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <!-- Outer celestial sphere in brushed brass-gold -->
-    <path
-        android:fillColor="@android:color/transparent"
-        android:pathData="M54,28A26,26 0,1 0,80 54A26,26 0,0 0,54 28Z"
-        android:strokeColor="#E5B85B"
-        android:strokeWidth="4.0" />
-    <!-- Subtle inner golden meridian -->
-    <path
-        android:fillColor="@android:color/transparent"
-        android:pathData="M54,28C61.2,28 66.8,39.6 66.8,54C66.8,68.4 61.2,80 54,80C46.8,80 41.2,68.4 41.2,54C41.2,39.6 46.8,28 54,28Z"
-        android:strokeColor="#C9993E"
-        android:strokeWidth="2.8" />
-    <!-- Twin horizon latitudes in cobalt-tinted light gold / cobalt complement -->
-    <path
-        android:fillColor="@android:color/transparent"
-        android:pathData="M29.5,46.4H78.5M29.5,61.6H78.5"
-        android:strokeColor="#E5B85B"
-        android:strokeAlpha="0.62"
-        android:strokeWidth="2.6" />
-    <!-- Protective serene turquoise core beacon -->
-    <path
-        android:fillColor="#2DD4BF"
-        android:pathData="M54,48.5A5.5,5.5 0,1 0,59.5 54A5.5,5.5 0,0 0,54 48.5Z" />
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <group
+        android:pivotX="512"
+        android:pivotY="512"
+        android:scaleX="0.74"
+        android:scaleY="0.74">
+        <group
+            android:pivotX="512"
+            android:pivotY="512"
+            android:rotation="-27">
+            <path
+                android:pathData="M126,512a386,142 0,1 0,772 0a386,142 0,1 0,-772 0"
+                android:strokeColor="#2EE6C5"
+                android:strokeAlpha="0.7"
+                android:strokeWidth="24" />
+        </group>
+        <path
+            android:pathData="M662,342C628,276 576,244 508,244C419,244 356,296 356,368C356,450 432,478 514,498C602,520 670,553 670,648C670,732 602,782 512,782C438,782 382,747 350,686"
+            android:strokeColor="#FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeWidth="112" />
+        <path
+            android:fillColor="#FFC25C"
+            android:pathData="M766,148C779,219 803,243 874,256C803,269 779,293 766,364C753,293 729,269 658,256C729,243 753,219 766,148Z" />
+    </group>
 </vector>

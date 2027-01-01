@@ -33,7 +33,7 @@ if (!/wsCountry/.test(js) || !/faName\(\(loc\.cc/.test(js)) fail("Windscribe loc
 if (!/invoke\("ws_login"/.test(js) || !/need_2fa/.test(js)) fail("the login form must support the 2FA step");
 if (!/layoutChain/.test(js)) fail("the chain topology must adapt to the direct Windscribe mode");
 for (const k of ["mode_windscribe", "mode_aether_windscribe", "ws_via_aether", "ws_unlimited"]) if (!fa.includes(k)) fail("missing i18n key " + k);
-// Desktop targets Linux & Windows with the shared Celestial Gold UI
+// Desktop targets Linux & Windows with the shared Lapis & Turquoise UI
 if (/darwin|macos/i.test(js)) fail("no macOS code in the desktop UI");
 
 // v0.4.0+: `hidden` must always win over class display rules
@@ -223,15 +223,15 @@ for (const wb of waveBlocks) {
   }
 }
 
-// v0.12.0: Celestial Gold UI guards (rail live mini-card, balanced header, brand palette)
+// v0.14.0: Lapis & Turquoise UI guards (rail live mini-card, balanced header, brand palette)
 for (const id of ["rail-status", "rail-dot", "rail-st-txt", "rail-flag", "rail-sub", "topbar-view-title"]) {
   if (!ids.has(id)) fail("index.html lacks v0.12.0 element #" + id);
 }
-if (!/#e5b85b/i.test(css) || !/#2dd4bf/i.test(css) || !/#0a0d14/i.test(css)) {
-  fail("style.css missing Celestial Gold dark theme tokens");
+if (!/#8f9bff/i.test(css) || !/#2ee6c5/i.test(css) || !/#070a1c/i.test(css)) {
+  fail("style.css missing Lapis & Turquoise dark theme tokens");
 }
-if (!/#f6f3ec/i.test(css) || !/#9a6b16/i.test(css)) {
-  fail("style.css missing Celestial Gold light theme tokens");
+if (!/#eef1fc/i.test(css) || !/#3a45d4/i.test(css)) {
+  fail("style.css missing Lapis & Turquoise light theme tokens");
 }
 
 // telemetry, quick ping, domain route tester, quick theme/lang & copy IP
