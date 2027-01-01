@@ -38,7 +38,7 @@ const NAMES: [&str; 56] = [
     "Croatia",
     "Hungary",
     "Ireland",
-    "Israel",
+    "Occupied Palestine",
     "India",
     "Iceland",
     "Italy",
@@ -137,5 +137,10 @@ mod tests {
     fn flags() {
         assert_eq!(flag("DE"), "🇩🇪");
         assert_eq!(flag(""), "🌐");
+    }
+
+    #[test]
+    fn il_is_named_occupied_palestine() {
+        assert_eq!(name("il"), "Occupied Palestine");
     }
 }

@@ -367,6 +367,11 @@ mod win {
                 key: "ProxyOverride".into(),
                 value: read_sz(hkey, "ProxyOverride"),
             },
+            Entry {
+                scope: "sz".into(),
+                key: "AutoConfigURL".into(),
+                value: read_sz(hkey, "AutoConfigURL"),
+            },
         ];
         unsafe { RegCloseKey(hkey) };
         Ok(Backup {
@@ -377,9 +382,12 @@ mod win {
     }
 
     pub fn apply_proxy(host: &str, http_port: u16) -> Result<()> {
-        let hkey = open(KEY_SET_VALUE)?;
+        let hkey = open(KEY_READ | KEY_SET_VALUE)?;
         let server = format!("{host}:{http_port}");
-        let ok = write_sz(hkey, "ProxyServer", &server)
+        // a PAC script wins over the manual proxy: switch it off (it is in the backup)
+        let no_pac = read_sz(hkey, "AutoConfigURL").is_none() || delete_val(hkey, "AutoConfigURL");
+        let ok = no_pac
+            && write_sz(hkey, "ProxyServer", &server)
             && write_sz(hkey, "ProxyOverride", WINDOWS_BYPASS)
             && write_dword(hkey, "ProxyEnable", 1);
         unsafe { RegCloseKey(hkey) };
@@ -426,7 +434,16 @@ fn write_backup(b: &Backup) -> Result<()> {
 /// (for the same desktop), otherwise what is configured now.
 fn original_values(stale: Option<Backup>, desktop: Desktop, current: Vec<Entry>) -> Vec<Entry> {
     match stale {
-        Some(b) if b.desktop == desktop => b.entries,
+        Some(b) if b.desktop == desktop => {
+            // a key an older version did not back up yet keeps its current value
+            let mut entries = b.entries;
+            let missing: Vec<Entry> = current
+                .into_iter()
+                .filter(|c| !entries.iter().any(|e| e.scope == c.scope && e.key == c.key))
+                .collect();
+            entries.extend(missing);
+            entries
+        }
         _ => current,
     }
 }
@@ -693,6 +710,15 @@ mod tests {
             now
         );
         assert_eq!(original_values(None, gnome, now.clone()), now);
+        // a key the old backup never knew is not lost
+        let pac = Entry {
+            key: "AutoConfigURL".into(),
+            ..entry("http://pac.example")
+        };
+        assert_eq!(
+            original_values(stale(gnome), gnome, vec![entry("'manual'"), pac.clone()]),
+            vec![entry("'none'"), pac]
+        );
     }
 
     #[test]

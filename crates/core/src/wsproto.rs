@@ -268,7 +268,10 @@ pub async fn probe_ike(ip: Ipv4Addr, wait: Duration) -> Option<u64> {
                     }
                 }
                 Ok(Ok(_)) => continue,
-                _ => break,
+                // Windows reports an ICMP "port unreachable" (say, for 4500) as a receive
+                // error; the answer from the other port may still be on its way
+                Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(10)).await,
+                Err(_) => break,
             }
         }
     }

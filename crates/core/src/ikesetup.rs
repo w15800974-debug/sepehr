@@ -82,7 +82,9 @@ pub fn install_script(pm: PackageManager) -> String {
     let pk = pm.packages();
     let install = match pm {
         PackageManager::Apt => format!(
-            "apt-get install -y -o DPkg::Lock::Timeout=120 {pk} || {{ apt-get update -o DPkg::Lock::Timeout=120 && apt-get install -y -o DPkg::Lock::Timeout=120 {pk}; }}"
+            // `;`, not `&&`: `set -e` ignores a failure left of `&&`, and a failed `update`
+            // would then skip the retry and still exit 0. The retry's own status decides.
+            "apt-get install -y -o DPkg::Lock::Timeout=120 {pk} || {{ apt-get update -o DPkg::Lock::Timeout=120 || true; apt-get install -y -o DPkg::Lock::Timeout=120 {pk}; }}"
         ),
         PackageManager::Dnf => format!("dnf install -y {pk}"),
         PackageManager::Pacman => format!("pacman -S --needed --noconfirm {pk}"),
@@ -417,5 +419,17 @@ mod tests {
     fn tail_keeps_the_end() {
         assert_eq!(tail("  abcdef  ", 3), "def");
         assert_eq!(tail("ab", 10), "ab");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_install_is_not_reported_as_success() {
+        // every apt-get call fails (offline / blocked mirror): the script must fail too
+        let s = install_script(PackageManager::Apt).replace("apt-get", "false");
+        let st = std::process::Command::new("sh")
+            .args(["-c", &s])
+            .status()
+            .unwrap();
+        assert!(!st.success(), "{s}");
     }
 }

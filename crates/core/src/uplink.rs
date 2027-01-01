@@ -230,8 +230,10 @@ pub async fn run_controller<F, Fut>(
             return;
         }
         tokio::select! {
-            _ = stop.changed() => {
-                if *stop.borrow() {
+            r = stop.changed() => {
+                // a dropped sender (a connect that failed half-way) is a stop too: `changed()`
+                // then fails at once, forever, and would spin a whole CPU core
+                if r.is_err() || *stop.borrow() {
                     return;
                 }
                 continue;
@@ -260,8 +262,8 @@ pub async fn run_controller<F, Fut>(
         // probe only while upload is loaded (that is when bufferbloat shows) and every 5 s for the baseline
         if ctl.loaded(bps) || ticks % crate::probe_period(bps) == 1 {
             let rtt = tokio::select! {
-                _ = stop.changed() => {
-                    if *stop.borrow() {
+                r = stop.changed() => {
+                    if r.is_err() || *stop.borrow() {
                         return;
                     }
                     None
@@ -378,5 +380,17 @@ mod tests {
             .expect("controller must stop without waiting for probe")
             .unwrap();
         assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn controller_exits_when_the_stop_sender_is_dropped() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let h = tokio::spawn(run_controller(Uplink::new(), || async { None }, rx));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(2), h)
+            .await
+            .expect("no sender left: the controller must end, not spin")
+            .unwrap();
     }
 }

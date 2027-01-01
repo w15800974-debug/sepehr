@@ -413,9 +413,7 @@ impl Stored {
     }
     /// Save the active session and mirror it into the account vault (v0.5.0).
     pub fn save(&self) -> std::io::Result<()> {
-        self.write_session()?;
-        crate::wsaccounts::sync(self);
-        Ok(())
+        crate::wsaccounts::save_session(self, false)
     }
     /// Is this still the signed-in account? A request takes seconds; the user may have logged
     /// out or switched in the meantime.
@@ -425,16 +423,11 @@ impl Stored {
     /// Save what a request brought back, without bringing a logged-out account back to disk or
     /// undoing an account switch.
     pub fn save_if_current(&self) -> std::io::Result<()> {
-        if self.is_current() {
-            self.save()
-        } else {
-            Ok(())
-        }
+        crate::wsaccounts::save_session(self, true)
     }
     /// Forget the active account (session file, location cache and its vault entry).
     pub fn clear() {
         crate::wsaccounts::forget_active();
-        Self::clear_files();
     }
     /// Remove the active-session files only.
     pub fn clear_files() {
@@ -1614,17 +1607,12 @@ impl Api {
             }
             Err(WsError::SessionInvalid) => {
                 // keep the entry (flagged) so the user can see which account expired
-                if st.is_current() {
-                    crate::wsaccounts::mark_invalid_active();
-                    Stored::clear_files();
-                }
+                crate::wsaccounts::invalidate(&st, true);
                 Err(WsError::SessionInvalid)
             }
             Err(WsError::Disabled(m)) => {
                 // Keep windscribe.json for single-account error context while flagging vault entry.
-                if st.is_current() {
-                    crate::wsaccounts::mark_invalid_active();
-                }
+                crate::wsaccounts::invalidate(&st, false);
                 Err(WsError::Disabled(m))
             }
             Err(e) => Err(e),

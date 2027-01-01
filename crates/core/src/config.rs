@@ -214,6 +214,7 @@ impl Settings {
         if self.lan_share && self.lan_password.trim().len() < 6 {
             self.lan_password = random_password();
         }
+        crate::log::add_secret(&self.lan_password);
         let mut seen_cidr = std::collections::HashSet::new();
         self.split_bypass_cidrs = self
             .split_bypass_cidrs
@@ -319,7 +320,10 @@ impl Settings {
                 crate::log::error(
                     "config",
                     &format!(
-                        "settings.json could not be parsed ({e}); backed up to {}",
+                        // position only: the parser's message can quote a value (a password)
+                        "settings.json could not be parsed (line {}, column {}); backed up to {}",
+                        e.line(),
+                        e.column(),
                         bak.display()
                     ),
                 );

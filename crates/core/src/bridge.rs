@@ -150,9 +150,14 @@ async fn start_with(cfg: BridgeConfig, direct: bool) -> anyhow::Result<BridgeHan
                     };
                     s.set_nodelay(true).ok();
                     let ctx = ctx.clone();
+                    let mut stop = rx.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        handle(ctx, s, peer).await;
+                        // stopping the bridge (disconnect, sharing off) ends its connections too
+                        tokio::select! {
+                            _ = stop.changed() => {}
+                            _ = handle(ctx, s, peer) => {}
+                        }
                     });
                 }
             }
@@ -217,6 +222,13 @@ fn lane_failure_is_ours(rep: u8) -> bool {
 
 /// Decide and connect. Err(rep) is a SOCKS5 reply code.
 async fn open(ctx: &Ctx, target: &Target, from_lan: bool) -> Result<TcpStream, u8> {
+    // an address sent as a "domain name" (SOCKS5 ATYP 3) is still an address: the LAN guard
+    // and the IP routes must see it
+    let literal = match target {
+        Target::Domain(d, p) => d.parse().ok().map(|ip| Target::Ip(SocketAddr::new(ip, *p))),
+        Target::Ip(_) => None,
+    };
+    let target = literal.as_ref().unwrap_or(target);
     let routes = &ctx.cfg.routes;
     let verdict = match target {
         Target::Domain(d, _) => routes.judge_host(d),
@@ -1179,5 +1191,49 @@ mod tests {
                 "{pub_ip} must be public"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_ip_sent_as_a_domain_name_is_guarded_like_an_ip() {
+        let b = bridge(fake_egress(0).await, None, None).await;
+        let ctx = Ctx {
+            cfg: BridgeConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                egress: Arc::new(RwLock::new(b.addr)),
+                aether: Default::default(),
+                routes: Arc::new(RouteIndex::load(false, false)),
+                auth: None,
+                shim: None,
+                uplink: Uplink::new(),
+                stats: Arc::new(Stats::default()),
+                health: None,
+            },
+            direct: false,
+            gate: Arc::new(Semaphore::new(1)),
+            started: Instant::now(),
+            aether_fails: AtomicU32::new(0),
+            aether_open_until_ms: AtomicU64::new(0),
+        };
+        for host in ["127.0.0.1", "192.168.1.1", "::1"] {
+            let t = Target::Domain(host.into(), 80);
+            assert_eq!(open(&ctx, &t, true).await.err(), Some(0x02), "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_the_bridge_closes_open_connections() {
+        let b = bridge(fake_egress(0).await, None, None).await;
+        let t = Target::Domain("example.com".into(), 443);
+        let mut c = socks::connect_via(b.addr, &t, Duration::from_secs(10))
+            .await
+            .unwrap();
+        c.write_all(b"ping").await.unwrap();
+        let mut r = [0u8; 4];
+        c.read_exact(&mut r).await.unwrap();
+        b.stop();
+        let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut r))
+            .await
+            .expect("the connection must be closed with the bridge");
+        assert!(matches!(n, Ok(0) | Err(_)), "{n:?}");
     }
 }

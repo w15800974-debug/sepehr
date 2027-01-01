@@ -33,9 +33,7 @@ use crate::wgudp::{Relay, Upstream};
 use crate::wsmode::{self, WsLive};
 #[cfg(target_os = "linux")]
 use crate::LOCAL_DNS_PORT;
-use crate::{
-    log, netwatch, paths, probe_period, procguard, regions, SHIM_PORT, STAGE1_PORT, TUN_MTU,
-};
+use crate::{log, netwatch, paths, probe_period, procguard, SHIM_PORT, STAGE1_PORT, TUN_MTU};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::{FWMARK, TUN_NAME};
 use anyhow::{anyhow, bail, Result};
@@ -1838,9 +1836,14 @@ async fn establish(
         say(
             tx,
             Phase::Connecting,
+            // the country code, not its English name: the UIs translate it (IL in particular)
             &format!(
                 "stage 2: Psiphon (exit {})…",
-                regions::name(&settings.region)
+                if settings.region.is_empty() {
+                    "Automatic"
+                } else {
+                    &settings.region
+                }
             ),
         );
         let mut p = Psiphon::new(PsiphonSpec {

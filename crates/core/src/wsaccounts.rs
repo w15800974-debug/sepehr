@@ -77,26 +77,67 @@ fn vault_guard() -> std::sync::MutexGuard<'static, ()> {
     VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-impl Vault {
-    /// Read the vault; a pre-0.5.0 `windscribe.json` is imported as the first, active account.
-    pub fn load() -> Vault {
-        let mut v: Vault = std::fs::read(vault_file())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        if v.accounts.is_empty() {
-            if let Some(st) = Stored::load() {
-                let id = id_for(&st.auth_hash);
-                v.accounts.push(Account {
-                    id: id.clone(),
-                    stored: st,
-                    ..Default::default()
-                });
-                v.active = id;
-                v.save();
-            }
+/// Read a vault file. `None`: it is there but cannot be read, so it must not be written over.
+/// A damaged file is moved aside first (it holds every saved account).
+fn read_vault(path: &std::path::Path) -> Option<Vault> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vault::default()),
+        Err(e) => {
+            log::warn(TAG, &format!("cannot read the account list: {e}"));
+            return None;
         }
-        v
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            let bak = path.with_extension("json.corrupt");
+            // position only: the parser's message can quote a value of the file
+            log::error(
+                TAG,
+                &format!(
+                    "the account list is damaged (line {}, column {}); moving it to {}",
+                    e.line(),
+                    e.column(),
+                    bak.display()
+                ),
+            );
+            write_private(&bak, &bytes).ok()?;
+            let _ = std::fs::remove_file(path);
+            Some(Vault::default())
+        }
+    }
+}
+
+/// [`read_vault`] plus the import of a pre-0.5.0 `windscribe.json` as the first, active account.
+/// The caller holds [`VAULT_LOCK`].
+fn load_locked() -> Option<Vault> {
+    let mut v = read_vault(&vault_file())?;
+    if v.accounts.is_empty() {
+        if let Some(st) = Stored::load() {
+            v.adopt(&st);
+            v.save();
+        }
+    }
+    Some(v)
+}
+
+impl Vault {
+    /// Read the vault (see [`load_locked`]). Never call this while holding the vault lock.
+    pub fn load() -> Vault {
+        let _g = vault_guard();
+        load_locked().unwrap_or_default()
+    }
+
+    /// `st` is the signed-in session now: store it and make it the active account. When the vault
+    /// has no room for it nothing is active, so no other account can take its place.
+    fn adopt(&mut self, st: &Stored) {
+        let id = self.upsert(st, None);
+        if self.find(&id).is_some() {
+            self.active = id;
+        } else {
+            self.active.clear();
+        }
     }
 
     pub fn save(&self) {
@@ -219,18 +260,21 @@ pub fn take_switch_notice() -> Option<String> {
     SWITCHED.lock().ok().and_then(|mut g| g.take())
 }
 
-/// Mirror a session that was just saved into the vault (becomes / stays the active account).
-pub fn sync(st: &Stored) {
-    if st.auth_hash.is_empty() {
-        return;
-    }
+/// Write the session file and mirror it into the vault, as one step. With `only_if_current`
+/// nothing happens unless `st` is still the signed-in account (no logout or switch in between).
+pub(crate) fn save_session(st: &Stored, only_if_current: bool) -> std::io::Result<()> {
     let _g = vault_guard();
-    let mut v = Vault::load_raw();
-    let id = v.upsert(st, None);
-    if v.accounts.iter().any(|a| a.id == id) {
-        v.active = id;
+    if only_if_current && !st.is_current() {
+        return Ok(());
     }
-    v.save();
+    st.write_session()?;
+    if !st.auth_hash.is_empty() {
+        if let Some(mut v) = read_vault(&vault_file()) {
+            v.adopt(st);
+            v.save();
+        }
+    }
+    Ok(())
 }
 
 /// A login that used / created a hash: remember the account kind (applied by the next [`sync`]).
@@ -239,7 +283,9 @@ pub fn mark_hashed(auth_hash: &str) {
         return;
     }
     let _g = vault_guard();
-    let mut v = Vault::load();
+    let Some(mut v) = load_locked() else {
+        return;
+    };
     let id = id_for(auth_hash);
     if let Some(a) = v.accounts.iter_mut().find(|a| a.id == id) {
         a.kind = Kind::Hashed;
@@ -258,42 +304,52 @@ pub fn mark_hashed(auth_hash: &str) {
     }
 }
 
-impl Vault {
-    /// Like [`Vault::load`] but without the import of an old session file (used while saving it).
-    fn load_raw() -> Vault {
-        std::fs::read(vault_file())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
-    }
-}
-
 /// The active session expired on the server: flag it, keep the entry.
 pub fn mark_invalid_active() {
     let _g = vault_guard();
-    let mut v = Vault::load_raw();
-    let id = v.active.clone();
+    mark_invalid_locked();
+}
+
+fn mark_invalid_locked() {
+    let Some(mut v) = read_vault(&vault_file()) else {
+        return;
+    };
+    let id = std::mem::take(&mut v.active);
     if let Some(a) = v.accounts.iter_mut().find(|a| a.id == id) {
         a.invalid = true;
     }
-    v.active.clear();
     v.save();
 }
 
-/// Remove the active account from the vault (logout).
-pub fn forget_active() {
+/// The server rejected `st`: flag it if it is still the signed-in account.
+pub(crate) fn invalidate(st: &Stored, clear_session: bool) {
     let _g = vault_guard();
-    let mut v = Vault::load_raw();
-    let id = std::mem::take(&mut v.active);
-    v.accounts.retain(|a| a.id != id);
-    v.save();
+    if !st.is_current() {
+        return;
+    }
+    mark_invalid_locked();
+    if clear_session {
+        Stored::clear_files();
+    }
+}
+
+/// Logout: drop the active account and its session files in one step, so that nothing can
+/// import the session again in between.
+pub(crate) fn forget_active() {
+    let _g = vault_guard();
+    if let Some(mut v) = read_vault(&vault_file()) {
+        let id = std::mem::take(&mut v.active);
+        v.accounts.retain(|a| a.id != id);
+        v.save();
+    }
+    Stored::clear_files();
 }
 
 /// Make `id` the active account: its session replaces `windscribe.json` and the location cache
 /// (a free and a Pro account see different locations).
 pub fn activate(id: &str) -> Result<Stored, String> {
     let _g = vault_guard();
-    let mut v = Vault::load();
+    let mut v = load_locked().ok_or("cannot read the account list")?;
     let st = {
         let a = v.find(id).ok_or("no such account")?;
         if a.invalid {
@@ -317,7 +373,9 @@ pub fn activate(id: &str) -> Result<Stored, String> {
 /// Delete one account. If it was the active one, the session files go too.
 pub fn remove(id: &str) {
     let _g = vault_guard();
-    let mut v = Vault::load();
+    let Some(mut v) = load_locked() else {
+        return;
+    };
     let was_active = v.active == id;
     v.accounts.retain(|a| a.id != id);
     if was_active {
@@ -385,14 +443,11 @@ pub async fn refresh_all(api: &crate::windscribe::Api) -> usize {
     use std::sync::Arc;
     use tokio::sync::Semaphore;
 
-    let snapshot: Vec<(String, Stored)> = {
-        let _g = vault_guard();
-        Vault::load()
-            .accounts
-            .into_iter()
-            .map(|a| (a.id, a.stored))
-            .collect()
-    };
+    let snapshot: Vec<(String, Stored)> = Vault::load()
+        .accounts
+        .into_iter()
+        .map(|a| (a.id, a.stored))
+        .collect();
     if snapshot.is_empty() {
         return 0;
     }
@@ -420,7 +475,9 @@ pub async fn refresh_all(api: &crate::windscribe::Api) -> usize {
         }
     }
     let _g = vault_guard();
-    let mut v = Vault::load();
+    let Some(mut v) = load_locked() else {
+        return failed;
+    };
     let mut clear_active_files = false;
     for (id, info, res) in results {
         let Some(a) = v.accounts.iter_mut().find(|a| a.id == id) else {
@@ -627,5 +684,37 @@ mod tests {
         assert!(is_account_limit(&WsError::Disabled("1700".into()).into()));
         assert!(!is_account_limit(&WsError::Network("x".into()).into()));
         assert!(!is_account_limit(&anyhow::anyhow!("no server")));
+    }
+
+    #[test]
+    fn a_damaged_vault_is_moved_aside_instead_of_being_overwritten() {
+        let dir = std::env::temp_dir().join(format!("sepehr-vault-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = dir.join("windscribe-accounts.json");
+        assert!(read_vault(&f).is_some(), "no file is an empty vault");
+        write_private(&f, b"{\"accounts\": [ truncated").unwrap();
+        assert!(read_vault(&f).unwrap().accounts.is_empty());
+        assert!(!f.exists());
+        let kept = std::fs::read(f.with_extension("json.corrupt")).unwrap();
+        assert_eq!(kept, b"{\"accounts\": [ truncated");
+        // unreadable (here: a directory) is not the same as empty
+        std::fs::create_dir_all(&f).unwrap();
+        assert!(read_vault(&f).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_login_that_does_not_fit_leaves_no_other_account_active() {
+        let mut v = Vault::default();
+        for i in 0..MAX_ACCOUNTS {
+            v.adopt(&acct(&format!("hash-number-{i:02}"), 0, 10 << 30, false).stored);
+        }
+        assert!(!v.active.is_empty());
+        v.adopt(&acct("one-too-many-hash", 0, 10 << 30, false).stored);
+        assert_eq!(v.accounts.len(), MAX_ACCOUNTS);
+        assert_eq!(
+            v.active, "",
+            "the previous account must not stand in for the new one"
+        );
     }
 }

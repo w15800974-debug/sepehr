@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed (shared core audit, second pass)
+* A connect that failed at the connection check left the uplink controller spinning on a CPU core.
+* IKEv2 one-click install (apt) reported success when both the install and `apt-get update` failed.
+* Account vault: a damaged file is moved aside instead of overwritten; logout, save and "session expired" are atomic; logging in with a full vault no longer leaves the previous account active.
+* Bridge: an IP address sent as a SOCKS5 domain name follows the IP rules and the LAN guard; stopping the bridge closes its open connections.
+* Windows: a PAC script (`AutoConfigURL`) no longer overrides the system proxy (restored on disconnect).
+* A damaged `settings.json` can no longer put a password into the log through the parser's message.
+* Persian status text shows the translated exit country (IL: «فلسطین اشغالی»); the English name of IL is "Occupied Palestine".
+
 ### Security (shared core audit)
 * **Kill switch stays up while reconnecting** (crash, network change, sleep, mode change, live switch). Before, the rules were removed until the new tunnel was up. The helper now holds traffic (`Hold`): only loopback, the LAN, DHCP, Aether's marked sockets / Sepehr's programs and the reconnect's own destinations get out. Android keeps the VPN interface open and replaces it without a gap.
 * The upstream bridge's loopback port requires a random per-session login, passed to Aether through the environment.
