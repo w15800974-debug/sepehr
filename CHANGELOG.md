@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Security (shared core audit)
+* **Kill switch stays up while reconnecting** (crash, network change, sleep, mode change, live switch). Before, the rules were removed until the new tunnel was up. The helper now holds traffic (`Hold`): only loopback, the LAN, DHCP, Aether's marked sockets / Sepehr's programs and the reconnect's own destinations get out. Android keeps the VPN interface open and replaces it without a gap.
+* The upstream bridge's loopback port requires a random per-session login, passed to Aether through the environment.
+* Users outside the `sepehr` group get a Polkit prompt instead of "not authorized".
+* `connect --detach` no longer puts the LAN share password on the command line.
+* Windscribe: a late API answer can no longer restore a logged-out account or clear the newly selected one.
+* Updater: a URL with userinfo can no longer pose as GitHub. Logs: quoted secrets with spaces are hidden whole.
+
+### Fixed (shared core audit)
+* Userspace WireGuard: an expired session was reported as "no handshake yet", so a dead tunnel stayed "connected".
+* Engine output with invalid UTF-8 no longer closes the engine's pipe.
+* Disconnect interrupts a running mode switch or Psiphon rotation.
+* Windows: a UDP reset no longer ends the TUN's UDP/DNS relay.
+* A failed CLI session exits with status 1.
+
 ### Added
 * **Serverless emergency mode** (desktop, Android, `--emergency`): MASQUE H2/H3, `--handshake-via` through Psiphon, gool over NAT64, mim, thorough scan, `gfw` noise and patient timeouts; raw WireGuard is left out. In Aether-only proxy mode (and on Android) Psiphon alone is the last resort. Off by default.
 * **Upstream bridge server** with fallback list: built-in SSH tunnel (password login, host key pinned on first use), SOCKS5 and HTTP(S) proxies. TCP only; UDP ASSOCIATE is refused so nothing leaks around the bridge. Passwords are redacted from logs and reports.

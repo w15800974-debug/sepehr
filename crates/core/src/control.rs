@@ -116,8 +116,10 @@ pub async fn serve(
             let cmds = cmds.clone();
             tokio::spawn(async move {
                 let (r, mut w) = s.into_split();
-                let mut lines = BufReader::new(r).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                // bounded lines: a local client cannot grow our memory without end
+                let mut r = BufReader::new(r);
+                let mut raw = Vec::new();
+                while let Some(line) = crate::next_lossy_line(&mut r, &mut raw).await {
                     let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
                     let out = handle_cmd(v, &status, &cancel, &cmds).await;
                     let mut b = out.to_string().into_bytes();
@@ -162,8 +164,10 @@ pub async fn serve(
             let token = token.clone();
             tokio::spawn(async move {
                 let (r, mut w) = s.into_split();
-                let mut lines = BufReader::new(r).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                // bounded lines: a local client cannot grow our memory without end
+                let mut r = BufReader::new(r);
+                let mut raw = Vec::new();
+                while let Some(line) = crate::next_lossy_line(&mut r, &mut raw).await {
                     let v: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
                     let got = v.get("token").and_then(|t| t.as_str()).unwrap_or("");
                     let out = if got != token {

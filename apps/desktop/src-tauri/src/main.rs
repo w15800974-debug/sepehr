@@ -374,7 +374,7 @@ async fn live_mode_inner(app: &App, handle: &AppHandle, mode: Mode) -> Result<()
     let h = handle.clone();
     tauri::async_runtime::spawn(async move {
         let mut saw_switch = false;
-        for _ in 0..135 {
+        for _ in 0..600 {
             tokio::time::sleep(Duration::from_millis(300)).await;
             let state = h.state::<App>();
             if state.mode_watch_seq.load(Ordering::SeqCst) != watch_seq {

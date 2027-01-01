@@ -44,7 +44,12 @@ and refuses any non-loopback relay.
 * **Psiphon + TUN trap**: Psiphon only understands SOCKS `CONNECT`. hev sends all UDP (hence DNS) as `UDP ASSOCIATE`. The *shim* (`tunshim.rs`) answers it:
   UDP :53 → DNS-over-TCP **inside** Psiphon (no leak, small cache), `AAAA` → NODATA, ads → NXDOMAIN, UDP :443 dropped (plus an nft `reject` for an instant ICMP unreachable) so browsers fall back to TCP.
   IPv6 is rejected by nftables on the TUN path. The system resolver is pointed at 198.18.0.2 (in the TUN subnet) via `resolvectl`, with a `/etc/resolv.conf` fallback that is restored afterwards.
-* Optional kill switch: dedicated nft table, allows only `lo`, `sepehr0`, mark 0xff, LAN and DHCP. Anti-WebRTC (proxy mode): STUN/TURN ports refused for the user.
+* Optional kill switch: dedicated nft table, allows only `lo`, `sepehr0`, mark 0xff, LAN and DHCP.
+* **Kill switch between two tunnels** (`Request::Hold { permit, dns }`). On a reconnect the session keeps its helper connection and asks it to swap the kill switch for the *hold* rules in one nft transaction and then remove the tunnel. Out: `lo`, split-tunnelled users, Aether's mark, the `permit` addresses (bridge server, direct Windscribe API and node), LAN, DHCP. Port 53 is dropped (LAN router included) unless a name has to be resolved (bridge host name, Windscribe alone) or two attempts have failed. Windows uses a second dynamic WFP session that permits Sepehr's programs; Android keeps the `VpnService` interface open. `Up` lifts the hold, `Down` or a closed connection lifts everything.
+  Limits: the rules are a lease, so they go when Sepehr or the helper exits or crashes, and when a session gives up (auto-reconnect off). On Linux, Psiphon's own sockets (a carrier of emergency mode) carry no mark and stay blocked during a reconnect; the other carriers work. Addresses are resolved while connecting: if the Windscribe API or a bridge host moves to new addresses during an outage, disconnect and connect again.
+* **Bridge loopback port:** SOCKS5 username/password, random per session (`AETHER_UPSTREAM`, never argv).
+* **Polkit fallback:** `pkexec sepehr-helper authorize` admits the authenticated user to the running helper until it restarts.
+* Anti-WebRTC (proxy mode): STUN/TURN ports refused for the user.
 * **Both modes** now route hev through the shim (0.1.0 skipped it for Aether-only, which left `198.18.0.2:53` unanswered — a system-wide DNS black hole).
   In Aether-only mode the shim answers DNS itself and relays every other UDP datagram, unchanged, to Aether's own SOCKS5 `UDP ASSOCIATE` (QUIC keeps working).
 

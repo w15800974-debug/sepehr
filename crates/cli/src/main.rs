@@ -459,8 +459,17 @@ macro_rules! out_raw {
     }};
 }
 
+/// How `--detach` hands the LAN share password to the background process.
+const LAN_PASSWORD_ENV: &str = "SEPEHR_LAN_PASSWORD";
+
 async fn connect(args: &[String]) -> Result<i32> {
-    let (settings, detach, save) = parse_connect(args)?;
+    let (mut settings, detach, save) = parse_connect(args)?;
+    if let Ok(p) = std::env::var(LAN_PASSWORD_ENV) {
+        std::env::remove_var(LAN_PASSWORD_ENV); // not for the engines
+        if p.len() >= 6 {
+            settings.lan_password = p;
+        }
+    }
     if settings.mode.uses_windscribe() && sepehr_core::windscribe::Stored::load().is_none() {
         bail!("this mode needs a Windscribe account — run `sepehr windscribe login --user NAME` first");
     }
@@ -547,9 +556,11 @@ async fn connect(args: &[String]) -> Result<i32> {
             _ = tokio::time::sleep(Duration::from_millis(500)), if session.is_finished() => break,
         }
     }
+    let failed = session.status().phase == Phase::Error;
     session.stop().await;
     out!("disconnected");
-    Ok(0)
+    // scripts must see that the session ended on an error
+    Ok(i32::from(failed))
 }
 
 async fn detach_and_wait(args: &[String], settings: &Settings) -> Result<i32> {
@@ -568,15 +579,13 @@ async fn detach_and_wait(args: &[String], settings: &Settings) -> Result<i32> {
         if a == "--detach" {
             continue;
         }
-        if a == "--lan-password" && settings.lan_share {
+        if a == "--lan-password" {
             skip_next = true;
             continue;
         }
         child_args.push(a.clone());
     }
     if settings.lan_share {
-        child_args.push("--lan-password".into());
-        child_args.push(settings.lan_password.clone());
         println!(
             "LAN share password: {}  (user: sepehr, port {})",
             settings.lan_password,
@@ -596,6 +605,10 @@ async fn detach_and_wait(args: &[String], settings: &Settings) -> Result<i32> {
         .stdout(log)
         .stderr(log2)
         .env("SEPEHR_LOG_STDERR", "1");
+    // through the environment: other users of this machine can read a command line
+    if settings.lan_share {
+        cmd.env(LAN_PASSWORD_ENV, &settings.lan_password);
+    }
     #[cfg(unix)]
     // SAFETY: setsid between fork and exec is async-signal-safe.
     unsafe {
